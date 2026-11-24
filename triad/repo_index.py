@@ -23,6 +23,15 @@ import uuid
 from urllib.parse import urlsplit
 from urllib.request import Request
 
+
+def _run(args, **kwargs):
+    # git.exe is a console program. With Windows Terminal as the default host,
+    # each call from the background watcher opens a window.
+    if os.name == "nt":
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
+    return subprocess.run(args, **kwargs)
+
+
 DEFAULT_STATE = Path.home() / ".local" / "share" / "repo-knowledge"
 DEFAULT_URL = "http://127.0.0.1:8081"
 EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".md", ".rst", ".toml",
@@ -109,8 +118,8 @@ class RepoIndex:
         self.lock_timeout = lock_timeout
         self.repo = Path(repo).resolve(strict=True)
         # A subdirectory must never silently inherit its parent's scope.
-        top = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--show-toplevel"],
-                             check=True, capture_output=True, text=True, timeout=15).stdout.strip()
+        top = _run(["git", "-C", str(self.repo), "rev-parse", "--show-toplevel"],
+                   check=True, capture_output=True, text=True, timeout=15).stdout.strip()
         if Path(top).resolve() != self.repo:
             raise ValueError("Choose the Git checkout root, not a subdirectory")
         parsed = urlsplit(embed_url)
@@ -165,8 +174,8 @@ class RepoIndex:
             con.close()
 
     def _paths(self):
-        result = subprocess.run(["git", "-C", str(self.repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                                check=True, capture_output=True, timeout=30)
+        result = _run(["git", "-C", str(self.repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                      check=True, capture_output=True, timeout=30)
         return set(result.stdout.decode("utf8", errors="surrogateescape").split("\0")) - {""}
 
     def _read(self, rel):
