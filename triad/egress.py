@@ -65,22 +65,26 @@ def filter_diff(text, root=None):
     return "".join(result)
 
 
-_SECRET_ASSIGNMENT = re.compile(
-    r'''(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*(?:["']\s*)?[:=]\s*''',
+_SECRET_FIELD = re.compile(
+    r"(?:api[_-]?key|(?:access|refresh)[_-]?token|token|secret|password|authorization)",
     re.IGNORECASE,
 )
+_ASSIGNMENT_SEPARATOR = re.compile(r'''\s*(?:["']\s*)?[:=]\s*''')
 _SECRET_VALUE = re.compile(r'''(?:"[^"]*"|'[^']*'|[^\s`,;}]+)''')
 
 
 def _redact_assignments(text):
     fragments = []
     previous_end = 0
-    for assignment in _SECRET_ASSIGNMENT.finditer(text):
-        if assignment.start() < previous_end:
+    for field in _SECRET_FIELD.finditer(text):
+        if field.start() < previous_end:
             continue
-        value = _SECRET_VALUE.match(text, assignment.end())
+        separator = _ASSIGNMENT_SEPARATOR.match(text, field.end())
+        if separator is None:
+            continue
+        value = _SECRET_VALUE.match(text, separator.end())
         if value is not None:
-            fragments.extend((text[previous_end:assignment.end()], "[REDACTED]"))
+            fragments.extend((text[previous_end:separator.end()], "[REDACTED]"))
             previous_end = value.end()
     fragments.append(text[previous_end:])
     return "".join(fragments)
