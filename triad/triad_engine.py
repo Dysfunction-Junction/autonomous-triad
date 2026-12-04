@@ -1318,7 +1318,7 @@ def _has_top_level_return(content: str) -> bool:
         if not code_part:
             continue
 
-        if re.search(r"(?:function\s+\w+|\w+\s*\(\s*\))\s*\{?", code_part):
+        if re.search(r"\b(?:function\s+\w+|\w+\s*\(\s*\))", code_part):
             in_func_header = True
 
         for char in code_part:
@@ -1396,12 +1396,18 @@ def _unwrap_triad_user_body(content: str) -> str:
                 res += "\n"
             return res
 
-    # Fallback to regex for legacy wrapper format without explicit body markers
-    wrapper_regex = re.compile(
-        r"# --- Triad Execution Wrapper \[START\] ---\n.*?\(\n(?::\n)?(.*?)\n\)\nUSER_EXIT=\$\?\n.*?\n# --- Triad Execution Wrapper \[END\] ---\n?",
-        flags=re.DOTALL
-    )
-    res = wrapper_regex.sub(r"\1\n", content)
+    # Legacy wrappers have a subshell body and a status assignment after it.
+    chunks = content.split(TRIAD_USER_WRAPPER_START + "\n")
+    restored = [chunks[0]]
+    for chunk in chunks[1:]:
+        wrapper, marker, suffix = chunk.partition("\n" + TRIAD_USER_WRAPPER_END)
+        _, opening, body = wrapper.partition("(\n")
+        body, closing, _ = body.partition("\n)\nUSER_EXIT=$?\n")
+        if marker and opening and closing:
+            restored.append(body.removeprefix(":\n") + "\n" + suffix.removeprefix("\n"))
+        else:
+            restored.append(TRIAD_USER_WRAPPER_START + "\n" + chunk)
+    res = "".join(restored)
     if res and not res.endswith("\n"):
         res += "\n"
     return res

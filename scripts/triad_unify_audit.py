@@ -281,7 +281,8 @@ def main():
             files.extend(pathlib.Path(root, f) for f in fs)
 
     def blob(data):
-        return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        # Match Git SHA-1 blob IDs for object lookup, including normalized content.
+        return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
     hashes = {}
     for f in files:

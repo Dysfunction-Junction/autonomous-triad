@@ -15,6 +15,7 @@ Provides high-availability, zero-token-rent HTTP daemon for:
 
 import sys
 import os
+from ipaddress import ip_address
 import subprocess
 import threading
 import hmac
@@ -157,12 +158,9 @@ def _within_roots(path: str, roots: List[str]) -> bool:
 def _resolve_repo_path(repo_arg: Optional[str]) -> Optional[Path]:
     """Resolve repo_arg to its git toplevel. Raises RepoNotAllowed outside the allowed roots; None if not a repo."""
     roots = _allowed_repo_roots()
-    target = os.path.realpath(repo_arg) if repo_arg else os.path.realpath(os.getcwd())
-    # Containment first, before touching the filesystem.
+    target = os.path.realpath(repo_arg or os.getcwd())
     if not _within_roots(target, roots):
         raise RepoNotAllowed(target)
-    if not os.path.isdir(target):
-        return None
     top = _git_toplevel(target)
     if top is not None and not _within_roots(str(top), roots):
         raise RepoNotAllowed(str(top))
@@ -663,9 +661,16 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Origin")
 
     def _send_json(self, status_code: int, data: Any):
-        payload = json.dumps(data, indent=2).encode("utf-8")
+        body_str = (
+            json.dumps(data, indent=2)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+        )
+        payload = body_str.encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(payload)))
         if status_code >= 400:
             self.send_header("Connection", "close")
@@ -1475,7 +1480,15 @@ def start_server(host: str = "127.0.0.1", port: int = 8789) -> None:
     """Start Triad Ambient HTTP server listening until interrupted."""
     if not SERVER_TOKEN and os.environ.get("TRIAD_INSECURE_DEV") != "1":
         raise SystemExit("TRIAD_SERVER_TOKEN is required; TRIAD_INSECURE_DEV=1 permits explicit insecure development only")
-    server_address = (host, port)
+    bind_host = "127.0.0.1" if host.lower() == "localhost" else host
+    try:
+        address = ip_address(bind_host)
+        loopback = address.version == 4 and address.is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        raise SystemExit("Triad HTTP must bind to loopback. Use a TLS reverse proxy for remote access.")
+    server_address = (bind_host, port)
     try:
         httpd = ThreadingHTTPServer(server_address, TriadRequestHandler)
     except OSError as e:

@@ -459,26 +459,35 @@ def cmd_hook(args):
                 return None
 
             def _restore_backup_file(target_b: Path, dest_hook: Path, is_b_symlink: bool, b_mode: Optional[int]) -> None:
+                safe_parent = dest_hook.parent.resolve()
                 sidecar = _find_link_target_sidecar(target_b)
-                if sidecar and (is_b_symlink or target_b.is_symlink()):
-                    orig_link = sidecar.read_text(encoding="utf-8")
-                    tmp_symlink = dest_hook.parent / f".tmp_hook_restore_{uuid.uuid4().hex[:8]}"
+                if is_b_symlink or target_b.is_symlink():
+                    backup_link = os.readlink(target_b)
+                    backup_ref = target_b.parent / backup_link
+                    backup_target = backup_ref.resolve()
+                    orig_link = backup_link
+                    if sidecar is not None:
+                        if sidecar.is_symlink() or not sidecar.is_file():
+                            raise ValueError("Invalid hook backup sidecar")
+                        saved_link = sidecar.read_text(encoding="utf-8")
+                        if not saved_link or any(ord(ch) < 32 or ord(ch) == 127 for ch in saved_link):
+                            raise ValueError("Invalid saved hook target")
+                        if (safe_parent / saved_link).resolve() != backup_target:
+                            raise ValueError("Saved hook target does not match the backup")
+                        orig_link = saved_link
+                    elif not os.path.isabs(backup_link) and safe_parent != target_b.parent.resolve():
+                        try:
+                            orig_link = os.path.relpath(backup_ref, safe_parent)
+                        except ValueError:
+                            # A relative link cannot address a different Windows drive.
+                            orig_link = str(backup_ref)
+                    tmp_symlink = safe_parent / f".tmp_hook_restore_{uuid.uuid4().hex[:8]}"
                     try:
                         os.symlink(orig_link, str(tmp_symlink))
                         os.replace(str(tmp_symlink), str(dest_hook))
                         target_b.unlink(missing_ok=True)
-                        sidecar.unlink(missing_ok=True)
-                    except Exception:
-                        if tmp_symlink.is_symlink() or tmp_symlink.exists():
-                            tmp_symlink.unlink(missing_ok=True)
-                        raise
-                elif is_b_symlink or target_b.is_symlink():
-                    orig_link = os.readlink(str(target_b))
-                    tmp_symlink = dest_hook.parent / f".tmp_hook_restore_{uuid.uuid4().hex[:8]}"
-                    try:
-                        os.symlink(orig_link, str(tmp_symlink))
-                        os.replace(str(tmp_symlink), str(dest_hook))
-                        target_b.unlink(missing_ok=True)
+                        if sidecar is not None:
+                            sidecar.unlink(missing_ok=True)
                     except Exception:
                         if tmp_symlink.is_symlink() or tmp_symlink.exists():
                             tmp_symlink.unlink(missing_ok=True)

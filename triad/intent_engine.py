@@ -46,9 +46,9 @@ class IntentClassification:
 
 # Regex Patterns for Deterministic Classification
 DIFF_PATTERNS = [
-    re.compile(r"^diff --git\s+a/.+\s+b/", re.MULTILINE),
+    re.compile(r"^diff --git[ \t]+a/[^\r\n]+[ \t]b/", re.MULTILINE),
     re.compile(r"^@@\s+-\d+,\d+\s+\+\d+,\d+\s+@@", re.MULTILINE),
-    re.compile(r"^---\s+(a/|\S+)\s*\n\+\+\+\s+(b/|\S+)", re.MULTILINE),
+    re.compile(r"^---[ \t]+\S+[ \t]*\r?\n\+\+\+[ \t]+\S+", re.MULTILINE),
     re.compile(r"^index [0-9a-f]{7,}\.\.[0-9a-f]{7,}", re.MULTILINE),
 ]
 

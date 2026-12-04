@@ -570,10 +570,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
     entries = status(project=args.project)
     if not entries:
         print("No active claims.")
-        return 0
-    for c in entries:
-        print(format_claim(c))
-        print()
+    else:
+        for c in entries:
+            print(format_claim(c))
+            print()
     return 0
 
 

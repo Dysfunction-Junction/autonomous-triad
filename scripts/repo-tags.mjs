@@ -31,7 +31,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name);
@@ -64,31 +64,40 @@ const SKIP_PATH = /^(docs\/(REPO_TAGS\.md|TAG_VOCABULARY\.md|tags\/)|LICENSE)/;
 
 // The marker is required: a comment/quote prefix in code, or `**Tags:**` in Markdown.
 // A bare `tags:` line (YAML frontmatter, a fixture string, a legend paragraph) must not count.
-const FIELD = /^\s*(?:\/\*+|<!--|@rem\s+|\/\/+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}\s*:\s*(.*?)\s*$/i;
+const FIELD = /^(?:\/\*+|<!--|@rem\s+|\/\/+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}$/i;
 
 function normalizePath(p) {
   return p.replace(/\\/g, "/");
 }
 
+const gitCandidates = process.platform === "win32"
+  ? [process.env.ProgramFiles, process.env["ProgramFiles(x86)"]]
+      .filter(Boolean).map((dir) => join(dir, "Git", "cmd", "git.exe"))
+  : ["/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/opt/local/bin/git", "/bin/git"];
+const gitExecutable = process.env.TRIAD_GIT_PATH || gitCandidates.find(existsSync);
+if (!gitExecutable || !isAbsolute(gitExecutable)) {
+  throw new Error("Set TRIAD_GIT_PATH to the absolute path to Git");
+}
+
 function git(...args) {
-  return execFileSync("git", args, { encoding: "utf8" }).trim();
+  return execFileSync(gitExecutable, args, { encoding: "utf8" }).trim();
 }
 
 /** Split a header value into items. Quoted items win; otherwise split on commas. */
 function splitList(raw) {
   // Markdown bold closes after the colon (`**Tags:** a, b`), so strip the marker
   // remnants plus an HTML comment tail before splitting.
-  const value = raw
-    .replace(/\s*-->\s*$/, "")
-    .replace(/^\*+\s*/, "")
-    .replace(/\s*\*+$/, "")
+  const value = raw.trim()
+    .replace(/-->$/, "").trimEnd()
+    .replace(/^\*+/, "")
+    .replace(/(?<!\*)\*+$/, "")
     .trim();
   if (!value) return [];
   const quoted = [...value.matchAll(/"([^"]+)"/g)].map((m) => m[1].trim()).filter(Boolean);
   if (quoted.length) return quoted;
   return value
     .split(",")
-    .map((part) => part.trim().replace(/^[`'"]+|[`'"]+$/g, "").trim())
+    .map((part) => part.trim().replace(/^[`'"]+|(?<![`'"])[`'"]+$/g, "").trim())
     .filter(Boolean);
 }
 
@@ -103,17 +112,18 @@ function readHeader(path) {
   const lines = text.split(/\r?\n/, HEADER_SCAN_LINES);
   const header = { tags: [], links: [], queries: [] };
   for (const line of lines) {
-    const match = FIELD.exec(line);
+    const colon = line.indexOf(":");
+    const match = colon < 0 ? null : FIELD.exec(line.slice(0, colon).trim());
     if (!match) continue;
     const key = match[1].toLowerCase();
-    for (const item of splitList(match[2])) header[key].push(item);
+    for (const item of splitList(line.slice(colon + 1))) header[key].push(item);
   }
   if (!header.tags.length && !header.links.length && !header.queries.length) return null;
   return header;
 }
 
 const slugify = (tag) =>
-  tag.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "untitled";
+  tag.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "untitled";
 
 const areaOf = (path) => {
   const parts = path.split("/");
@@ -166,7 +176,7 @@ for (const entry of entries) {
     tagMap.get(slug).files.push({ path: entry.path, links: entry.links, queries: entry.queries });
   }
 }
-const tagSlugs = [...tagMap.keys()].sort();
+const tagSlugs = [...tagMap.keys()].sort((a, b) => (a < b ? -1 : Number(a > b)));
 
 // ---------------------------------------------------------------- render
 
@@ -226,12 +236,12 @@ function audit() {
         continue;
       }
       if (!anchor) continue;
-      const scope = target.endsWith("/") ? target : target;
-      const candidates = tracked.filter((path) => (scope.endsWith("/") ? path.startsWith(scope) : path === scope));
+      const candidates = tracked.filter((path) => (target.endsWith("/") ? path.startsWith(target) : path === target));
       const found = candidates.some((path) => {
         const text = readFileSync(path, "utf8");
-        for (const match of text.matchAll(/^#{1,6}\s+(.+)$/gm)) {
-          if (headingSlug(match[1]) === headingSlug(anchor)) return true;
+        for (const line of text.split("\n")) {
+          const match = /^#{1,6}[ \t]+(\S.*)$/.exec(line.trimEnd());
+          if (match && headingSlug(match[1]) === headingSlug(anchor)) return true;
         }
         return false;
       });
@@ -379,7 +389,7 @@ if (CHECK) {
         return line;
       })
       .join("\n")
-      .replace(/\n+$/, "");
+      .replace(/(?<!\n)\n+$/, "");
   };
   for (const [file, expected] of pending) {
     const actual = existsSync(file) ? readFileSync(file, "utf8") : null;

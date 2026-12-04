@@ -92,6 +92,7 @@ class TestTriadServer(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body.get("status"), "ok")
         self.assertEqual(body.get("service"), "autonomous-triad")
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
         self.assertIn("subsystems", body)
         self.assertIn("advisors", body)
         self.assertIn("circuits", body)

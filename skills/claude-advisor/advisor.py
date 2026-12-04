@@ -348,9 +348,17 @@ def main():
     if args.diff_file:
         if args.diff_file == "-":
             diff_content = sys.stdin.read()
-        elif os.path.exists(args.diff_file):
-            with open(args.diff_file, "r", encoding="utf-8", errors="replace") as f:
-                diff_content = f.read()
+        else:
+            try:
+                diff_path = Path(args.diff_file).expanduser().resolve(strict=True)
+                allowed_root = os.environ.get("TRIAD_CLI_PATH_ROOT")
+                if allowed_root and not diff_path.is_relative_to(Path(allowed_root).expanduser().resolve(strict=True)):
+                    raise ValueError("diff is outside TRIAD_CLI_PATH_ROOT")
+                if not diff_path.is_file():
+                    raise ValueError("expected a regular diff file")
+                diff_content = diff_path.read_text(encoding="utf-8", errors="replace")
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
 
     prompt = args.prompt
     if not prompt and not sys.stdin.isatty() and args.diff_file != "-":

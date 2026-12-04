@@ -24,6 +24,7 @@ if str(AGENTS) not in sys.path:
     sys.path.insert(0, str(AGENTS))
 os.environ.setdefault("PYTHONPATH", str(AGENTS))
 
+from triad.paths import resolve_cli_path  # noqa: E402
 from triad.prompt_rewriter import format_output, polish_with_llm, rewrite_prompt  # noqa: E402
 
 
@@ -41,6 +42,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--context", default="", help="Extra inline context")
     parser.add_argument("--constraint", action="append", default=[], help="Extra hard constraint")
     args = parser.parse_args(argv)
+    try:
+        output_path = resolve_cli_path(args.output) if args.output else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     prompt = " ".join(args.prompt).strip()
     if not prompt and not sys.stdin.isatty():
@@ -69,8 +74,8 @@ def main(argv: list[str] | None = None) -> int:
     if not text.endswith("\n"):
         text += "\n"
 
-    if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
+    if output_path is not None:
+        output_path.write_text(text, encoding="utf-8")
         print(f"[prw] wrote {args.output}", file=sys.stderr)
     else:
         sys.stdout.write(text)

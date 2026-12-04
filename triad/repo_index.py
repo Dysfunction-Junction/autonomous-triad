@@ -23,6 +23,11 @@ import uuid
 from urllib.parse import urlsplit
 from urllib.request import Request
 
+try:
+    from triad.paths import resolve_cli_path
+except ModuleNotFoundError:
+    from paths import resolve_cli_path
+
 
 def _run(args, **kwargs):
     # git.exe is a console program. With Windows Terminal as the default host,
@@ -47,7 +52,7 @@ SECRET = re.compile(
     r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b|"
     r"""(?im:^\s*(?:(?:const|let|var|export)\s+)?["']?(?:api[_-]?key|secret|password|access[_-]?token|private[_-]?key)["']?\s*[:=]\s*["'][^"'\r\n]{8,}["'])"""
 )
-HEADER = re.compile(r"^\s*(?:/\*+|<!--|//+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}\s*:\s*\*{0,2}(.*?)\s*(?:-->)?$", re.I)
+HEADER = re.compile(r"(?:/\*+|<!--|//+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}", re.I)
 SYMBOL = re.compile(r"\b(?:async\s+)?(?:def|class|function|interface|type|enum|struct|fn|func)\s+([\w$]+)|(?:export\s+)?(?:const|let)\s+([\w$]+)\s*=")
 MAX_BYTES = 1_000_000
 
@@ -70,9 +75,10 @@ def valid_vectors(vectors, count):
 def metadata(path, text):
     fields = {"tags": [], "links": [], "queries": []}
     for line in text.splitlines()[:40]:
-        match = HEADER.match(line)
+        label, colon, value = line.partition(":")
+        match = HEADER.fullmatch(label.strip()) if colon else None
         if match:
-            raw = match[2].strip().strip("*").strip()
+            raw = value.strip().removesuffix("-->").strip().strip("*").strip()
             quoted = re.findall(r'"([^"]+)"', raw)
             fields[match[1].lower()].extend(quoted or [x.strip(" *\x60'") for x in raw.split(",") if x.strip(" *\x60'")])
     language = {".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript",
@@ -410,6 +416,7 @@ def main(argv=None):
     parser = make_parser()
     args = parser.parse_args(argv)
     try:
+        args.state_dir = resolve_cli_path(args.state_dir, kind="directory")
         if args.command == "backfill":
             if not args.config:
                 parser.error("backfill needs --config")
@@ -442,7 +449,6 @@ def main(argv=None):
             log.addHandler(handler)
             # One watcher per state directory. File lock auto-releases on process death.
             lock_path = args.state_dir / "watch.lock"
-            args.state_dir.mkdir(parents=True, exist_ok=True)
             with lock_path.open("a+b") as lock:
                 if os.name == "nt":
                     import msvcrt

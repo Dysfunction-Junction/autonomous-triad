@@ -368,10 +368,10 @@ def _cmd_query(args: argparse.Namespace) -> int:
     )
     if not blocks:
         print("No matching blocks.")
-        return 0
-    for block in blocks:
-        print(format_block(block))
-        print()
+    else:
+        for block in blocks:
+            print(format_block(block))
+            print()
     return 0
 
 

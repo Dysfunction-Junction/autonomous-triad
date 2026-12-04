@@ -38,6 +38,7 @@ import tempfile
 import subprocess
 import urllib.request
 import urllib.error
+from urllib.parse import quote
 import threading
 import concurrent.futures
 from contextlib import nullcontext
@@ -59,6 +60,8 @@ if hasattr(sys.stderr, "reconfigure"):
 
 from triad_engine import query_advisory_council, query_claude, query_codex
 from triad.bench.run_bench import _codex_may_grade, _judge_response_failed, _keep_claude_as_judge
+from triad.patching import fenced_blocks
+from triad.paths import resolve_cli_path
 from triad.worktree import isolated_worktree, list_worktrees, get_repo_root, WarmWorktreePool
 
 DEFAULT_INSTANCES_FILE = Path(__file__).resolve().parent / "swebench_instances.json"
@@ -76,9 +79,7 @@ urllib.request.install_opener(urllib.request.build_opener(_NoRedirectHandler))
 
 def load_instances(file_path: Path) -> List[Dict[str, Any]]:
     """Loads SWE-bench instances from JSON file."""
-    if not file_path.exists():
-        raise FileNotFoundError(f"Instances file not found: {file_path}")
-    with open(file_path, "r", encoding="utf-8") as f:
+    with resolve_cli_path(file_path, kind="input").open(encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -179,10 +180,9 @@ def _split_git_diff_header(header_line: str) -> List[str]:
     if len(parts) == 2:
         return parts
 
-    m = re.match(r"^a/(.*?)\s+b/(.*)$", rest)
-    if m:
-        # Keep the a/ and b/ prefixes. _clean_git_diff_path strips exactly one.
-        return ["a/" + m.group(1), "b/" + m.group(2)]
+    delimiter = re.search(r"(?<!\s)\s+b/", rest)
+    if rest.startswith("a/") and delimiter:
+        return [rest[:delimiter.start()], rest[delimiter.end() - 2:]]
     return parts
 
 
@@ -388,7 +388,7 @@ def extract_proposed_patch(response: str, expected_files: Optional[List[str]] = 
     code_snippets = []
 
     # 1. Search for fenced code blocks with diff or patch tags
-    diff_blocks = re.findall(r"```(?:diff|patch)\s*\n(.*?)```", response, re.DOTALL)
+    diff_blocks = list(fenced_blocks(response, "diff", "patch"))
     if diff_blocks:
         patch_text = "\n\n".join(b.strip() for b in diff_blocks)
 
@@ -399,7 +399,7 @@ def extract_proposed_patch(response: str, expected_files: Optional[List[str]] = 
             patch_text = raw_diff_match.group(1).strip()
 
     # 3. Fallback: Search for generic python or unlabeled code blocks
-    other_blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", response, re.DOTALL)
+    other_blocks = list(fenced_blocks(response, "", "python", "py"))
     if other_blocks:
         code_snippets = [b.strip() for b in other_blocks]
 
@@ -444,7 +444,7 @@ def verify_git_patch_syntax(patch_text: str) -> Tuple[bool, str]:
 
     lines = [l for l in patch_text.splitlines() if l.strip()]
     has_header = any(l.startswith("---") or l.startswith("diff --git") for l in lines)
-    has_hunk = any(re.match(r"^@@\s+.*?\s+@@", l) for l in lines)
+    has_hunk = any(_hunk_span(line) is not None for line in lines)
     has_diff_op = any(l.startswith("+") or l.startswith("-") for l in lines)
 
     if not has_header:
@@ -489,8 +489,12 @@ def ensure_base_file(repo: str, base_commit: str, rel_path: str) -> Tuple[Option
     Enforces path containment and atomic write.
     Returns (cached_path, error_description).
     """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo):
+        return None, "Invalid GitHub repository"
+    if not re.fullmatch(r"[0-9A-Fa-f]{7,64}", base_commit):
+        return None, "Invalid Git commit ID"
     clean_rel = Path(rel_path)
-    if clean_rel.is_absolute() or ".." in clean_rel.parts:
+    if clean_rel.is_absolute() or clean_rel.drive or not clean_rel.parts or ".." in clean_rel.parts:
         return None, "Invalid path or traversal"
 
     cache_path = (CACHE_DIR / repo / base_commit / clean_rel).resolve()
@@ -504,8 +508,12 @@ def ensure_base_file(repo: str, base_commit: str, rel_path: str) -> Tuple[Option
 
     # 1. Hermetic local extraction. Prefer owner__repo.git; keep older repo.git clones.
     from triad.bench.docker_harness import resolve_bare_repo
-    bare_repo = resolve_bare_repo(CACHE_DIR / "repos", repo)
+    repos_dir = (CACHE_DIR / "repos").resolve()
+    bare_repo = resolve_bare_repo(repos_dir, repo)
     if bare_repo is not None:
+        bare_repo = bare_repo.resolve()
+        if not bare_repo.is_relative_to(repos_dir):
+            return None, "Bare repository is outside the cache"
         cmd = ["git", f"--git-dir={bare_repo}", "show", f"{base_commit}:{clean_rel.as_posix()}"]
         try:
             res = subprocess.run(cmd, capture_output=True, timeout=15)
@@ -529,11 +537,11 @@ def ensure_base_file(repo: str, base_commit: str, rel_path: str) -> Tuple[Option
             return None, f"Local bare-repository lookup failed: {exc}"
         return None, f"File or commit is unavailable in local bare repository {bare_repo}"
 
-    # 2. Fallback to network request if bare repo missing or object not found
-    url = f"https://raw.githubusercontent.com/{repo}/{base_commit}/{rel_path}"
+    # 2. Network fallback when no local bare repository exists.
+    url = f"https://raw.githubusercontent.com/{repo}/{base_commit}/{quote(clean_rel.as_posix())}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "TriadBench/1.0"})
-        if req.type not in ("http", "https"):
+        if req.type != "https":
             return None, f"Refusing non-HTTP(S) URL scheme: {req.type}"
         # B310 suppressed below: scheme validated above, redirects disabled via installed opener
         with urllib.request.urlopen(req, timeout=15) as resp:  # nosec B310
@@ -1335,7 +1343,11 @@ def main():
     )
 
     args = parser.parse_args()
-    instances_file = Path(args.dataset)
+    try:
+        instances_file = resolve_cli_path(args.dataset, kind="input")
+        out_path = resolve_cli_path(args.output) if args.output else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     resolved, total, results = run_swebench(
         instances_file=instances_file,
@@ -1349,9 +1361,8 @@ def main():
         docker_mode=args.docker,
     )
 
-    if args.output:
-        out_path = Path(args.output)
-        with open(out_path, "w", encoding="utf-8") as f:
+    if out_path is not None:
+        with out_path.open("w", encoding="utf-8") as f:
             json.dump({
                 "resolved": resolved,
                 "total": total,

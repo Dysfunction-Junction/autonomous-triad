@@ -38,6 +38,7 @@ for p in [str(REPO_ROOT), str(TRIAD_ROOT)]:
         sys.path.insert(0, p)
 
 from triad_engine import query_advisory_council, query_claude, query_codex
+from triad.paths import resolve_cli_path
 
 DEFAULT_CASES_DIR = Path(__file__).resolve().parent / "cases"
 
@@ -305,7 +306,11 @@ def main():
     parser.add_argument("--output", default="", help="Save JSON report to file")
 
     args = parser.parse_args()
-    cases_dir = Path(args.cases_dir)
+    try:
+        cases_dir = resolve_cli_path(args.cases_dir, kind="directory")
+        out_path = resolve_cli_path(args.output) if args.output else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     bugs_caught, pos_tot, fps, neg_tot, results = run_benchmark(
         cases_dir=cases_dir,
         engine=args.engine,
@@ -315,9 +320,8 @@ def main():
         verbose=args.verbose
     )
 
-    if args.output:
-        out_path = Path(args.output)
-        with open(out_path, "w", encoding="utf-8") as f:
+    if out_path is not None:
+        with out_path.open("w", encoding="utf-8") as f:
             json.dump({
                 "bugs_caught": bugs_caught,
                 "positive_total": pos_tot,

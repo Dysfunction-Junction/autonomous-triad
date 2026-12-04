@@ -862,76 +862,41 @@ def deprovision_worktree_dependencies(worktree_path: Union[str, Path]) -> None:
         elif isinstance(raw_data, list):
             entries = raw_data
 
-        # Filter and strictly validate lexical containment of every entry
-        validated_entries: List[Path] = []
-        for entry_str in entries:
-            if not isinstance(entry_str, str):
-                continue
-            p = Path(entry_str)
-            clean_p = _lexical_clean_path(p)
-
-            # Strict lexical containment check: must be inside wt / node_modules
-            if not (clean_p == clean_nm or clean_nm in clean_p.parents):
-                # Entry escapes provisioned dependency folder: ignore!
-                continue
-            if clean_wt not in clean_p.parents:
-                # Entry escapes worktree: ignore!
+        candidates = {
+            _lexical_clean_path(entry)
+            for entry in entries
+            if isinstance(entry, str)
+        }
+        for target in sorted(candidates, key=lambda path: len(path.parts), reverse=True):
+            if target != clean_nm and clean_nm not in target.parents:
                 continue
 
-            # Verify no ancestor between clean_wt and p (exclusive) is a link escaping wt
-            cur_parent = _lexical_clean_path(p.parent)
-            has_escaping_ancestor = False
-            while cur_parent != clean_wt and cur_parent != cur_parent.parent:
-                if is_reparse_or_link(cur_parent):
-                    # Symlink ancestor inside checkout (including clean_nm): reject
-                    has_escaping_ancestor = True
-                    break
-                cur_parent = cur_parent.parent
-            if has_escaping_ancestor:
+            parent = target.parent
+            while parent != clean_wt and not is_reparse_or_link(parent):
+                parent = parent.parent
+            if parent != clean_wt:
                 continue
 
-            if is_reparse_or_link(p) or p.exists():
-                validated_entries.append(p)
+            real_parent = target.parent.resolve()
+            if not real_parent.is_relative_to(wt):
+                raise OSError(f"Dependency parent escaped the worktree during cleanup: {target.parent}")
+            safe_target = real_parent / target.name
 
-        # Remove deepest paths first
-        validated_entries.sort(key=lambda p: len(p.parts), reverse=True)
-        for p in validated_entries:
-            clean_p = _lexical_clean_path(p)
-            # Recheck containment immediately before removal
-            if not (clean_p == clean_nm or clean_nm in clean_p.parents):
-                continue
-            if clean_wt not in clean_p.parents:
-                continue
-            cur_parent = _lexical_clean_path(p.parent)
-            has_linked_ancestor = False
-            while cur_parent != clean_wt and cur_parent != cur_parent.parent:
-                if is_reparse_or_link(cur_parent):
-                    has_linked_ancestor = True
-                    break
-                cur_parent = cur_parent.parent
-            if has_linked_ancestor:
-                continue
-
-            if is_reparse_or_link(p):
-                if os.name == "nt" and os.path.isdir(str(p)):
-                    try:
-                        os.rmdir(str(p))
-                    except OSError:
-                        subprocess.run(["cmd.exe", "/c", "rmdir", str(p)], capture_output=True)
+            if is_reparse_or_link(safe_target):
+                if os.name == "nt" and safe_target.is_dir():
+                    safe_target.rmdir()
                 else:
-                    p.unlink(missing_ok=True)
-                # A link that is still present means the removal failed: never continue.
-                if is_reparse_or_link(p):
-                    raise OSError(f"Failed to remove dependency link {p}; refusing to continue teardown")
-            elif p.is_file():
-                p.unlink(missing_ok=True)
-            elif p.is_dir():
-                # Real (non-link) directory: only removable when empty. A non-empty one holds
-                # ordinary files and no remaining manifest links (deepest entries went first).
+                    safe_target.unlink(missing_ok=True)
+                if is_reparse_or_link(safe_target):
+                    raise OSError(f"Failed to remove dependency link {safe_target}; refusing to continue teardown")
+            elif safe_target.is_file():
+                safe_target.unlink(missing_ok=True)
+            elif safe_target.is_dir():
+                # Real directories can only be removed when empty.
                 try:
-                    os.rmdir(str(p))
+                    safe_target.rmdir()
                 except OSError:
-                    if is_reparse_or_link(p):
+                    if is_reparse_or_link(safe_target):
                         raise
 
         target_manifest.unlink(missing_ok=True)

@@ -335,18 +335,25 @@ def parse_adversarial_verdict(synthesis: str) -> Optional[str]:
     cleaned = "\n".join(out)
 
     # 2. Strictly require exactly one authoritative Section 3
-    sec_pattern = re.compile(r"(?im)^###\s*3\.?\s*(?:Adversarial Arena )?Verdict\b[\s\S]*?(?=^###\s*4|\Z)")
-    sec_matches = list(sec_pattern.finditer(cleaned))
-    if len(sec_matches) != 1:
+    section_three = re.compile(r"###\s*3\.?\s*(?:Adversarial Arena )?Verdict\b", re.IGNORECASE)
+    section_four = re.compile(r"###\s*4")
+    lines = cleaned.splitlines()
+    headings = [i for i, line in enumerate(lines) if section_three.match(line)]
+    if len(headings) != 1:
         return None
-    target_text = sec_matches[0].group(0)
+    start = headings[0] + 1
+    end = next((i for i in range(start, len(lines)) if section_four.match(lines[i])), len(lines))
 
     # 3. Find standalone verdict declaration lines
     pattern = re.compile(
-        r"(?im)^\s*(?:[-*\u2022]\s*)?(?:\*{0,2}|_{0,2}|`{0,2})VERDICT\s*:\s*(?:\*{0,2}|_{0,2}|`{0,2})(RESILIENT|VULNERABLE)\b(?:\*{0,2}|_{0,2}|`{0,2})\s*[\.!]?\s*$"
+        r"(?:[-*\u2022]\s*)?[*_`]{0,2}VERDICT\s*:\s*[*_`]{0,2}(RESILIENT|VULNERABLE)\b[*_`]{0,2}(?:\s*[.!])?",
+        re.IGNORECASE,
     )
-    matches = pattern.findall(target_text)
-    unique_verdicts = set(m.upper() for m in matches)
+    unique_verdicts = {
+        match[1].upper()
+        for line in lines[start:end]
+        if (match := pattern.fullmatch(line.strip()))
+    }
     if len(unique_verdicts) != 1:
         return None
     candidate = unique_verdicts.pop()
@@ -369,8 +376,10 @@ _HIGH_SEVERITY_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _MINOR_NOTE_RE = re.compile(
-    r"^.*(?:\[(?:MINOR|NIT)\]|\b(?:MINOR|NIT)\s*[:\-\u2013\u2014|]|^[\s>*_`#\-\d.)]*(?:MINOR|NIT)\b).*$",
-    re.IGNORECASE | re.MULTILINE,
+    r"\[(?:MINOR|NIT)\]"
+    r"|\b(?:MINOR|NIT)\s*[:\-\u2013\u2014|]"
+    r"|^[\s>*_`#\-\d.)]*(?:MINOR|NIT)\b",
+    re.IGNORECASE,
 )
 
 
@@ -388,8 +397,10 @@ def _try_unanimous_approved_synthesis(resp1: str, resp2: str) -> Optional[str]:
     notes: List[str] = []
     seen = set()
     for resp in (resp1, resp2):
-        for m in _MINOR_NOTE_RE.finditer(resp):
-            line = m.group(0).strip()
+        for line in resp.splitlines():
+            line = line.strip()
+            if not _MINOR_NOTE_RE.search(line):
+                continue
             if line and line not in seen:
                 seen.add(line)
                 notes.append(line)

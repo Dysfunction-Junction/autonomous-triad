@@ -26,6 +26,20 @@ HOME: Path = Path.home()
 LOCAL_APPDATA: Path = Path(os.environ.get("LOCALAPPDATA", str(HOME / "AppData" / "Local")))
 
 
+def resolve_cli_path(raw: str | Path, *, kind: str = "output") -> Path:
+    """Resolve an operator path, optionally scoped by the automation launcher."""
+    given = Path(raw).expanduser()
+    resolved = given.resolve(strict=(kind == "input"))
+    root = os.environ.get("TRIAD_CLI_PATH_ROOT")
+    if root and not resolved.is_relative_to(Path(root).expanduser().resolve(strict=True)):
+        raise ValueError("path is outside TRIAD_CLI_PATH_ROOT")
+    if kind == "input" and not resolved.is_file():
+        raise ValueError("expected a regular input file")
+    if kind == "output" and (given.is_symlink() or (resolved.exists() and not resolved.is_file())):
+        raise ValueError("expected a regular output file")
+    return resolved
+
+
 def expand_path(raw: str) -> str:
     """Expand ``~``, ``{home}``, ``{localappdata}`` and ``$ENV``/``%ENV%`` tokens in a path string."""
     if not raw:

@@ -132,7 +132,7 @@ def _extract_constraints(text: str) -> List[str]:
     # Split on sentence ends and dash/semicolon clause breaks, then keep
     # only the clause that actually carries the constraint (avoids
     # "fix X — don't touch Y" becoming "X — don't touch Y").
-    parts = re.split(r"[.!?\n]+|(?:\s+[—–-]\s+)|;", text or "")
+    parts = re.split(r"[.!?\n;]+|(?<=\s)[\u2014\u2013-](?=\s)", text or "")
     for sentence in parts:
         s = sentence.strip(" \t\"'")
         if not s or len(s) < 3:

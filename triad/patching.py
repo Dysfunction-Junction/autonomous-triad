@@ -47,12 +47,18 @@ query_advisory_council = _eng_call("query_advisory_council")
 query_competition_council = _eng_call("query_competition_council")
 
 
+def fenced_blocks(text: str, *languages: str):
+    """Yield fenced bodies with one of the requested language tags."""
+    sections = text.split("```")
+    for section in sections[1:-1:2]:
+        header, newline, body = section.partition("\n")
+        if newline and header.rstrip() in languages:
+            yield body.strip()
+
+
 def apply_patch_text(patch_text: str, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None, allow_3way: bool = False) -> bool:
     """Extracts unified diff from model response, validates with git apply --check, and applies it."""
-    import re
-    # Extract fenced code blocks or raw diff
-    m = re.search(r"```(?:diff|patch)?\s*\n(.*?)```", patch_text, re.DOTALL)
-    raw_diff = m.group(1).strip() if m else patch_text.strip()
+    raw_diff = next(fenced_blocks(patch_text, "", "diff", "patch"), patch_text.strip())
 
     # Verify minimum diff headers
     has_diff_headers = (

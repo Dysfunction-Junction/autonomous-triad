@@ -11,7 +11,6 @@ Orchestrates multi-turn autonomous tool execution loops across the 3-tier zero-c
 # Queries: "how does the waterfall fall through", "what happens when a tier is exhausted", "how is a turn executed"
 
 import os
-import re
 import json
 import time
 import urllib.request
@@ -332,8 +331,13 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         """Extracts JSON tool call block from model response."""
         if text.startswith("[Model Thought]:"):
             return None
-        for match in re.finditer(r"```(?:(?:tool_call|json)\b)?\s*([\s\S]*?)\s*```", text):
-            block = match.group(1).strip()
+        for block in text.split("```")[1:-1:2]:
+            block = block.strip()
+            for label in ("tool_call", "json"):
+                remainder = block.removeprefix(label)
+                if remainder != block and remainder and (remainder[0].isspace() or remainder[0] == "{"):
+                    block = remainder.lstrip()
+                    break
             if not block.startswith("{"):
                 continue
             try:

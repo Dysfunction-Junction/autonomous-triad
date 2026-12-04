@@ -74,7 +74,7 @@ def redact(text):
     )
     text = re.sub(r"\bBearer\s+[^\s\"'`,;]+", "Bearer [REDACTED]", text, flags=re.I)
     text = re.sub(
-        r'''((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s`,;}]+)''',
+        r'''((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*(?:["']\s*)?[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s`,;}]+)''',
         r"\1[REDACTED]",
         text,
         flags=re.I,
@@ -82,7 +82,7 @@ def redact(text):
     text = re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+", "[REDACTED]", text)
     text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", text)
-    text = re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
+    text = re.sub(r"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
     text = re.sub(
         r"(?<!\w)(?:\+?\d[\d ().-]{5,}\d)(?!\w)",
         lambda m: "[PHONE]" if 7 <= sum(c.isdigit() for c in m[0]) <= 15 else m[0],

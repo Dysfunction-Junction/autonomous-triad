@@ -5,7 +5,6 @@
 # Queries: "what review modes exist", "how do I consult an advisor from the shell", "what does triage decide"
 
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -90,9 +89,8 @@ def _classify_diff_with_llama(diff_content: str) -> Optional[str]:
         resp = _eng("query_configured_advisor", query_configured_advisor)(
             "llama", triage_prompt, mode="passthrough", timeout=15, track_circuit=False
         )
-        text = (resp or "").strip()
-        exact = re.match(r"^\s*(TRIVIAL|NORMAL|HIGH)\s*\.?\s*$", text, re.IGNORECASE)
-        return exact.group(1).upper() if exact else None
+        verdict = (resp or "").strip().removesuffix(".").rstrip().upper()
+        return verdict if verdict in {"TRIVIAL", "NORMAL", "HIGH"} else None
     except Exception as e:
         if os.environ.get("TRIAD_DEBUG"):
             print(f"[Triage Debug] llama classification skipped: {e}", file=sys.stderr)
