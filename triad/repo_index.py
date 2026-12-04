@@ -52,7 +52,8 @@ SECRET = re.compile(
     r"\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b|"
     r"""(?im:^\s*(?:(?:const|let|var|export)\s+)?["']?(?:api[_-]?key|secret|password|access[_-]?token|private[_-]?key)["']?\s*[:=]\s*["'][^"'\r\n]{8,}["'])"""
 )
-HEADER = re.compile(r"(?:/\*+|<!--|//+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}", re.I)
+COMMENT_MARKER = re.compile(r"/\*+|<!--|//+|#+|--+|\*+|>")
+HEADER = re.compile(r"\*{0,2}(tags|links|queries)\*{0,2}", re.I)
 SYMBOL = re.compile(r"\b(?:async\s+)?(?:def|class|function|interface|type|enum|struct|fn|func)\s+([\w$]+)|(?:export\s+)?(?:const|let)\s+([\w$]+)\s*=")
 MAX_BYTES = 1_000_000
 
@@ -76,7 +77,9 @@ def metadata(path, text):
     fields = {"tags": [], "links": [], "queries": []}
     for line in text.splitlines()[:40]:
         label, colon, value = line.partition(":")
-        match = HEADER.fullmatch(label.strip()) if colon else None
+        label = label.strip()
+        marker = COMMENT_MARKER.match(label) if colon else None
+        match = HEADER.fullmatch(label[marker.end():].strip()) if marker else None
         if match:
             raw = value.strip().removesuffix("-->").strip().strip("*").strip()
             quoted = re.findall(r'"([^"]+)"', raw)

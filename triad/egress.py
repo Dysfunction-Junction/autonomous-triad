@@ -65,6 +65,27 @@ def filter_diff(text, root=None):
     return "".join(result)
 
 
+_SECRET_ASSIGNMENT = re.compile(
+    r'''(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*(?:["']\s*)?[:=]\s*''',
+    re.IGNORECASE,
+)
+_SECRET_VALUE = re.compile(r'''(?:"[^"]*"|'[^']*'|[^\s`,;}]+)''')
+
+
+def _redact_assignments(text):
+    fragments = []
+    previous_end = 0
+    for assignment in _SECRET_ASSIGNMENT.finditer(text):
+        if assignment.start() < previous_end:
+            continue
+        value = _SECRET_VALUE.match(text, assignment.end())
+        if value is not None:
+            fragments.extend((text[previous_end:assignment.end()], "[REDACTED]"))
+            previous_end = value.end()
+    fragments.append(text[previous_end:])
+    return "".join(fragments)
+
+
 def _redact_email_token(match):
     token = match[0]
     addresses = token.split("@")
@@ -86,12 +107,7 @@ def redact(text):
         flags=re.S,
     )
     text = re.sub(r"\bBearer\s+[^\s\"'`,;]+", "Bearer [REDACTED]", text, flags=re.I)
-    text = re.sub(
-        r'''((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*(?:["']\s*)?[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s`,;}]+)''',
-        r"\1[REDACTED]",
-        text,
-        flags=re.I,
-    )
+    text = _redact_assignments(text)
     text = re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+", "[REDACTED]", text)
     text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", text)

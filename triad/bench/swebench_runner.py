@@ -490,7 +490,7 @@ def ensure_base_file(repo: str, base_commit: str, rel_path: str) -> Tuple[Option
     Enforces path containment and atomic write.
     Returns (cached_path, error_description).
     """
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", repo):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/\w[\w.-]*", repo, re.ASCII):
         return None, "Invalid GitHub repository"
     if not re.fullmatch(r"[0-9A-Fa-f]{7,64}", base_commit):
         return None, "Invalid Git commit ID"
