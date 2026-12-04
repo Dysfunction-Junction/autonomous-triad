@@ -9,7 +9,7 @@ Reviewed 67 open issues across 19 rules. SonarCloud reports 37 vulnerability fin
 
 Priority uses Sonar impact labels. Legacy labels are 8 Blocker, 2 Critical, 54 Major, and 3 Minor. Eight legacy Major CLI path findings have High impact.
 
-The Exocortex vendor commit touches the same eight Triad blocker locations. Each canonical finding is still open at the scan revision above. This handoff records the audit only. [Exocortex vendor diff](https://github.com/Dysfunction-Junction/sovereign-exocortex/commit/44e50190bfc6f149d300ff91aa760bd650a70cb2).
+The Exocortex vendor commit touches the same eight Triad blocker locations. Each canonical finding is still open at the scan revision above. The issue inventory below records the audit baseline. [Exocortex vendor diff](https://github.com/Dysfunction-Junction/sovereign-exocortex/commit/44e50190bfc6f149d300ff91aa760bd650a70cb2).
 
 ## Blocker (8)
 
@@ -206,7 +206,9 @@ The server defaults to loopback and requires a token unless insecure dev is enab
 - [x] Ran the full suite with a fresh temporary directory. All 678 tests and 90 subtests passed, with 12 skips.
 - [x] Reran 31 focused tests after the advisory corrections to the hook, worktree, and server.
 - [x] Verified the tag audit and compared every touched Python file against baseline Ruff findings. No new Ruff findings were introduced.
-- [ ] Confirm issue closure after SonarCloud scans the published commit. The earlier scan remains open.
+- [x] Matched the first rescan at 9b87a98 against all 67 original issue IDs. It closed 62 and surfaced 282 additional findings.
+- [x] Followed up on the original hook, JSON, tag parser, and egress alerts and passed 35 focused tests.
+- [ ] Recheck the follow-up scan. The HTTP listener is intentionally IPv4 loopback-only behind a TLS proxy for remote traffic.
 - [ ] A separate baseline problem remains in the repo-wide lint and compile checks. `triad/metrics.py` contains unfenced prose at the scanned revision.
 
 Automation callers can set `TRIAD_CLI_PATH_ROOT` to constrain their CLI file arguments. For non-default Git installations, set `TRIAD_GIT_PATH` to the absolute Git executable. External access to the loopback-only Triad HTTP listener requires a TLS reverse proxy.

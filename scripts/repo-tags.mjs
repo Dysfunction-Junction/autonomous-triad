@@ -64,7 +64,8 @@ const SKIP_PATH = /^(docs\/(REPO_TAGS\.md|TAG_VOCABULARY\.md|tags\/)|LICENSE)/;
 
 // The marker is required: a comment/quote prefix in code, or `**Tags:**` in Markdown.
 // A bare `tags:` line (YAML frontmatter, a fixture string, a legend paragraph) must not count.
-const FIELD = /^(?:\/\*+|<!--|@rem\s+|\/\/+|#+|--+|\*+|>)\s*\*{0,2}(tags|links|queries)\*{0,2}$/i;
+const COMMENT_MARKER = /^(?:\/\*+|<!--|@rem(?=\s)|\/\/+|#+|--+|\*+|>)/i;
+const FIELD = /^\*{0,2}(tags|links|queries)\*{0,2}$/i;
 
 function normalizePath(p) {
   return p.replace(/\\/g, "/");
@@ -113,7 +114,10 @@ function readHeader(path) {
   const header = { tags: [], links: [], queries: [] };
   for (const line of lines) {
     const colon = line.indexOf(":");
-    const match = colon < 0 ? null : FIELD.exec(line.slice(0, colon).trim());
+    if (colon < 0) continue;
+    const label = line.slice(0, colon).trim();
+    const marker = COMMENT_MARKER.exec(label);
+    const match = marker && FIELD.exec(label.slice(marker[0].length).trim());
     if (!match) continue;
     const key = match[1].toLowerCase();
     for (const item of splitList(line.slice(colon + 1))) header[key].push(item);

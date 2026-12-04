@@ -65,6 +65,19 @@ def filter_diff(text, root=None):
     return "".join(result)
 
 
+def _redact_email_token(match):
+    token = match[0]
+    addresses = token.split("@")
+    for user, remainder in zip(addresses, addresses[1:]):
+        domain = re.match(r"[A-Za-z0-9.-]+", remainder)
+        if not user or not domain:
+            continue
+        host, dot, suffix = domain[0].rstrip(".").rpartition(".")
+        if host and dot and re.match(r"[A-Za-z]{2}", suffix):
+            return "[EMAIL]" + token[len(token.rstrip(".")):]
+    return token
+
+
 def redact(text):
     text = re.sub(
         r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z ]+ )?PRIVATE KEY-----",
@@ -82,7 +95,7 @@ def redact(text):
     text = re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+", "[REDACTED]", text)
     text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED]", text)
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", text)
-    text = re.sub(r"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[EMAIL]", text)
+    text = re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~@-]+", _redact_email_token, text)
     text = re.sub(
         r"(?<!\w)(?:\+?\d[\d ().-]{5,}\d)(?!\w)",
         lambda m: "[PHONE]" if 7 <= sum(c.isdigit() for c in m[0]) <= 15 else m[0],

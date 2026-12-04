@@ -21,6 +21,7 @@ import threading
 import hmac
 import hashlib
 import json
+from html import escape
 import time
 import socket
 import urllib.parse
@@ -662,10 +663,10 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status_code: int, data: Any):
         body_str = (
-            json.dumps(data, indent=2)
-            .replace("<", "\\u003c")
-            .replace(">", "\\u003e")
-            .replace("&", "\\u0026")
+            escape(json.dumps(data, indent=2), quote=False)
+            .replace("&lt;", "\\u003c")
+            .replace("&gt;", "\\u003e")
+            .replace("&amp;", "\\u0026")
         )
         payload = body_str.encode("utf-8")
         self.send_response(status_code)

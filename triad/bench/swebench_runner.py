@@ -180,9 +180,10 @@ def _split_git_diff_header(header_line: str) -> List[str]:
     if len(parts) == 2:
         return parts
 
-    delimiter = re.search(r"(?<!\s)\s+b/", rest)
-    if rest.startswith("a/") and delimiter:
-        return [rest[:delimiter.start()], rest[delimiter.end() - 2:]]
+    if rest.startswith("a/"):
+        for index in range(2, len(rest)):
+            if rest[index - 1].isspace() and rest.startswith("b/", index):
+                return [rest[:index].rstrip(), rest[index:]]
     return parts
 
 

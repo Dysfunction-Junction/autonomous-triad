@@ -474,8 +474,7 @@ def cmd_hook(args):
                             raise ValueError("Invalid saved hook target")
                         if (safe_parent / saved_link).resolve() != backup_target:
                             raise ValueError("Saved hook target does not match the backup")
-                        orig_link = saved_link
-                    elif not os.path.isabs(backup_link) and safe_parent != target_b.parent.resolve():
+                    if not os.path.isabs(backup_link) and safe_parent != target_b.parent.resolve():
                         try:
                             orig_link = os.path.relpath(backup_ref, safe_parent)
                         except ValueError:
