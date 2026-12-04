@@ -208,7 +208,8 @@ The server defaults to loopback and requires a token unless insecure dev is enab
 - [x] Verified the tag audit and compared every touched Python file against baseline Ruff findings. No new Ruff findings were introduced.
 - [x] Matched the first rescan at 9b87a98 against all 67 original issue IDs. It closed 62 and surfaced 282 additional findings.
 - [x] Followed up on the original hook, JSON, tag parser, and egress alerts and passed 35 focused tests.
-- [ ] Recheck the follow-up scan. The HTTP listener is intentionally IPv4 loopback-only behind a TLS proxy for remote traffic.
+- [x] Verified SonarCloud at ea1a233. It closed both remaining Blockers and 66 of the original 67 issues. The only original open issue is S5332 (Low), for the IPv4 loopback HTTP listener. Remote access uses a TLS reverse proxy.
+- [ ] The refreshed report contains 281 other findings and the quality gate remains red.
 - [ ] A separate baseline problem remains in the repo-wide lint and compile checks. `triad/metrics.py` contains unfenced prose at the scanned revision.
 
 Automation callers can set `TRIAD_CLI_PATH_ROOT` to constrain their CLI file arguments. For non-default Git installations, set `TRIAD_GIT_PATH` to the absolute Git executable. External access to the loopback-only Triad HTTP listener requires a TLS reverse proxy.
