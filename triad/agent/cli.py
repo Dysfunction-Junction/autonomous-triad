@@ -199,37 +199,39 @@ def _print_repl_help() -> None:
     print("  \033[1m/exit\033[0m               Exit Triad CLI (or Ctrl+C twice)\n")
 
 
+_REPL_SIMPLE_COMMANDS = {
+    "/status": lambda rt: print_status(rt),
+    "/clear": lambda rt: (setattr(rt, "history", []), print("\033[1;33m[Cleared]\033[0m Conversation history reset.")),
+    "/help": lambda _rt: _print_repl_help(),
+}
+
+
+def _handle_repl_concise(runtime: AgentRuntime) -> None:
+    runtime.concise = not runtime.concise
+    if runtime.history and runtime.history[0].get("role") == "system":
+        runtime.history[0]["content"] = runtime._get_system_prompt()
+    print(f"\033[1;33m[Concise Mode]\033[0m {'ON' if runtime.concise else 'OFF'}")
+
+
 def _dispatch_repl_command(runtime: AgentRuntime, user_input: str, force_tier: Optional[str]) -> tuple[bool, Optional[str], str]:
     """Handle slash commands. Returns (should_continue_loop, turn_force_tier, prompt_text)."""
     lowered = user_input.lower()
     if lowered in ("/cancel", "/abort"):
-        if runtime.abort_current_turn():
-            print("\033[1;33m[Canceled]\033[0m Active turn state cleared.")
-        else:
-            print("No active turn to cancel. (Press Ctrl+C during a running turn to cancel it)")
+        msg = "\033[1;33m[Canceled]\033[0m Active turn state cleared." if runtime.abort_current_turn() else "No active turn to cancel. (Press Ctrl+C during a running turn to cancel it)"
+        print(msg)
         return True, force_tier, user_input
-    if lowered == "/status":
-        print_status(runtime)
+    if lowered in _REPL_SIMPLE_COMMANDS:
+        _REPL_SIMPLE_COMMANDS[lowered](runtime)
         return True, force_tier, user_input
     if lowered == "/model" or lowered.startswith("/model "):
         _handle_model_cmd(runtime, user_input)
-        return True, force_tier, user_input
-    if lowered == "/clear":
-        runtime.history = []
-        print("\033[1;33m[Cleared]\033[0m Conversation history reset.")
         return True, force_tier, user_input
     if lowered == "/compact":
         res = runtime.compact_history()
         print(f"\033[1;33m[Compacted]\033[0m Removed {res['removed']} older messages ({res['chars_before']} -> {res['chars_after']} chars).")
         return True, force_tier, user_input
     if lowered == "/concise":
-        runtime.concise = not runtime.concise
-        if runtime.history and runtime.history[0].get("role") == "system":
-            runtime.history[0]["content"] = runtime._get_system_prompt()
-        print(f"\033[1;33m[Concise Mode]\033[0m {'ON' if runtime.concise else 'OFF'}")
-        return True, force_tier, user_input
-    if lowered == "/help":
-        _print_repl_help()
+        _handle_repl_concise(runtime)
         return True, force_tier, user_input
     if lowered.startswith(("/architect", "/council", "/ask-claude")):
         parts = user_input.split(maxsplit=1)
@@ -240,45 +242,63 @@ def _dispatch_repl_command(runtime: AgentRuntime, user_input: str, force_tier: O
     return False, force_tier, user_input
 
 
-def _run_repl(runtime: AgentRuntime, force_tier: Optional[str]) -> int:
+def _read_repl_input(last_sigint: float) -> tuple[Optional[str], float, bool]:
+    """Read one line from REPL stdin. Returns (user_input, new_last_sigint, should_exit)."""
+    try:
+        return input("\033[1;32mtriad\033[0m> ").strip(), last_sigint, False
+    except KeyboardInterrupt:
+        now = time.monotonic()
+        if now - last_sigint < 2.0:
+            print("\nExiting Triad Agent. Goodbye!")
+            return None, now, True
+        print("\n\033[1;30m(Press Ctrl+C again or type /exit to quit)\033[0m")
+        return None, now, False
+    except EOFError:
+        print("\nExiting Triad Agent. Goodbye!")
+        return None, last_sigint, True
+
+
+def _execute_repl_turn(runtime: AgentRuntime, prompt_text: str, turn_force_tier: Optional[str]) -> None:
+    """Execute one non-command turn in the REPL loop."""
+    try:
+        print()
+        reply = runtime.run_turn(user_input=prompt_text, force_tier=turn_force_tier, on_status=print)
+        if reply:
+            print(reply)
+        print()
+    except KeyboardInterrupt:
+        print("\n\033[1;33m[Turn Canceled by user (Ctrl+C)]\033[0m\n")
+        runtime.abort_current_turn()
+    except Exception as exc:
+        print(f"\n\033[1;31m[Error]\033[0m {exc}\n")
+
+
+def _run_repl(runtime: AgentRuntime, force_tier: Optional[str]) -> None:
     print_banner()
     last_sigint = 0.0
     while True:
-        try:
-            user_input = input("\033[1;32mtriad\033[0m> ").strip()
-        except KeyboardInterrupt:
-            now = time.monotonic()
-            if now - last_sigint < 2.0:
-                print("\nExiting Triad Agent. Goodbye!")
-                return 0
-            last_sigint = now
-            print("\n\033[1;30m(Press Ctrl+C again or type /exit to quit)\033[0m")
-            continue
-        except EOFError:
-            print("\nExiting Triad Agent. Goodbye!")
-            return 0
-
+        user_input, last_sigint, should_exit = _read_repl_input(last_sigint)
+        if should_exit:
+            return
         if not user_input:
             continue
         if user_input.lower() in ("/exit", "/quit", "exit", "quit"):
             print("Exiting Triad Agent. Goodbye!")
-            return 0
-
+            return
         handled, turn_force_tier, prompt_text = _dispatch_repl_command(runtime, user_input, force_tier)
-        if handled:
-            continue
+        if not handled:
+            _execute_repl_turn(runtime, prompt_text, turn_force_tier)
 
-        try:
-            print()
-            reply = runtime.run_turn(user_input=prompt_text, force_tier=turn_force_tier, on_status=print)
-            if reply:
-                print(reply)
-            print()
-        except KeyboardInterrupt:
-            print("\n\033[1;33m[Turn Canceled by user (Ctrl+C)]\033[0m\n")
-            runtime.abort_current_turn()
-        except Exception as exc:
-            print(f"\n\033[1;31m[Error]\033[0m {exc}\n")
+
+def _resolve_force_tier(args) -> Optional[str]:
+    """Map CLI flags to forced tier override, or None."""
+    if args.force_heavy:
+        return "architect"
+    if args.force_free:
+        return "free"
+    if args.force_local:
+        return "local"
+    return None
 
 
 def main(argv=None):
@@ -292,7 +312,7 @@ def main(argv=None):
         else:
             sys.stderr.write("\033[1;33m[Notice]\033[0m No prior session found to resume. Starting fresh session.\n")
 
-    force_tier = "architect" if args.force_heavy else ("free" if args.force_free else ("local" if args.force_local else None))
+    force_tier = _resolve_force_tier(args)
     piped_stdin = read_piped_stdin()
 
     if args.prompt or piped_stdin:
@@ -301,7 +321,8 @@ def main(argv=None):
             combined_prompt = f"{combined_prompt}\n\n[Piped Input]:\n{piped_stdin}" if combined_prompt else piped_stdin
         return _run_noninteractive(runtime, combined_prompt, force_tier)
 
-    return _run_repl(runtime, force_tier)
+    _run_repl(runtime, force_tier)
+    return 0
 
 
 if __name__ == "__main__":

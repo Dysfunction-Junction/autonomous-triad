@@ -177,15 +177,18 @@ _INTENT_FIXED_ACTIONS = {
     "GATE": "Run verification (types/tests/review) and report blockers.",
 }
 
+_ACTION_DIAGNOSE_FIX = "Diagnose root cause, apply a minimal fix, and verify."
+_ACTION_IMPLEMENT_TESTS = "Implement the requested behavior with tests or a verification step."
+
 _VERB_FIXED_ACTIONS = {
-    "fix": "Diagnose root cause, apply a minimal fix, and verify.",
-    "debug": "Diagnose root cause, apply a minimal fix, and verify.",
-    "diagnose": "Diagnose root cause, apply a minimal fix, and verify.",
-    "add": "Implement the requested behavior with tests or a verification step.",
-    "implement": "Implement the requested behavior with tests or a verification step.",
-    "create": "Implement the requested behavior with tests or a verification step.",
-    "build": "Implement the requested behavior with tests or a verification step.",
-    "write": "Implement the requested behavior with tests or a verification step.",
+    "fix": _ACTION_DIAGNOSE_FIX,
+    "debug": _ACTION_DIAGNOSE_FIX,
+    "diagnose": _ACTION_DIAGNOSE_FIX,
+    "add": _ACTION_IMPLEMENT_TESTS,
+    "implement": _ACTION_IMPLEMENT_TESTS,
+    "create": _ACTION_IMPLEMENT_TESTS,
+    "build": _ACTION_IMPLEMENT_TESTS,
+    "write": _ACTION_IMPLEMENT_TESTS,
     "refactor": "Refactor without changing external behavior; keep the diff surgical.",
     "explain": "Explain clearly with references to concrete code/paths; no edits.",
     "compare": "Compare options with tradeoffs and a recommendation.",
@@ -198,7 +201,7 @@ def _infer_action(text: str, classification: IntentClassification) -> str:
     verb = m.group(1).lower() if m else _INTENT_DEFAULT_VERBS.get(classification.intent, "implement")
 
     if classification.intent == "DEBUG" or _ERROR_HINT_RE.search(text or ""):
-        return "Diagnose root cause, apply a minimal fix, and verify."
+        return _ACTION_DIAGNOSE_FIX
     if classification.intent in _INTENT_FIXED_ACTIONS:
         return _INTENT_FIXED_ACTIONS[classification.intent]
     if _QUESTION_RE.search(text or "") and not _ACTION_RE.search(text or ""):

@@ -262,6 +262,22 @@ def _handle_nous_http_error(
     return last_error, False, None
 
 
+def _extract_nous_content(res_data: dict, candidate_model: str, task_category: str) -> Tuple[bool, str]:
+    choices = res_data.get("choices", [])
+    if choices:
+        finish_reason = choices[0].get("finish_reason")
+        content = ((choices[0].get("message") or {}).get("content") or "").strip()
+        if content and finish_reason != "length":
+            with _COOLDOWN_LOCK:
+                _MODEL_COOLDOWNS.pop(candidate_model, None)
+            return True, content
+        err = f"truncated response (finish_reason=length) from {candidate_model}" if content else f"empty content from {candidate_model}"
+    else:
+        err = f"no choices in response from {candidate_model}"
+    print(f"[Nous Failover] Model {candidate_model} response unusable ({err}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+    return False, err
+
+
 def _attempt_nous_model(
     candidate_model: str,
     prompt: str,
@@ -297,19 +313,8 @@ def _attempt_nous_model(
         # B310 suppressed below: INFERENCE_URL is a hardcoded https:// constant, no injection surface
         with urllib.request.urlopen(req, timeout=attempt_timeout) as response:  # nosec B310
             res_data = json.loads(response.read().decode("utf-8"))
-        choices = res_data.get("choices", [])
-        if choices:
-            finish_reason = choices[0].get("finish_reason")
-            content = ((choices[0].get("message") or {}).get("content") or "").strip()
-            if content and finish_reason != "length":
-                with _COOLDOWN_LOCK:
-                    _MODEL_COOLDOWNS.pop(candidate_model, None)
-                return True, content, False, False
-            err = f"truncated response (finish_reason=length) from {candidate_model}" if content else f"empty content from {candidate_model}"
-        else:
-            err = f"no choices in response from {candidate_model}"
-        print(f"[Nous Failover] Model {candidate_model} response unusable ({err}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
-        return False, err, False, False
+        ok, content_or_err = _extract_nous_content(res_data, candidate_model, task_category)
+        return ok, content_or_err, False, False
     except urllib.error.HTTPError as e:
         last_error, is_rl, auth_msg = _handle_nous_http_error(e, candidate_model, task_category)
         if auth_msg is not None:

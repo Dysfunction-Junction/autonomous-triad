@@ -323,6 +323,36 @@ def _compute_open_cooldown(kind: str, failures: int, threshold: int, prev: dict,
     return until, effective_reason
 
 
+def _build_failure_entry(
+    kind: str,
+    prev: dict,
+    now: float,
+    call_start: float,
+) -> dict:
+    last_failure = float(prev.get("last_failure") or 0)
+    prev_cooldown = cooldown_seconds(prev.get("reason") or kind)
+    failures = 1 if (last_failure > 0 and (now - last_failure) > max(prev_cooldown, 300)) else int(prev.get("failures") or 0) + 1
+    threshold = TRIP_AFTER.get(kind, 2)
+    base_fields = {
+        "failures": failures,
+        "last_failure": now,
+        "last_failure_start": call_start,
+        "last_success": prev.get("last_success"),
+        "last_success_start": prev.get("last_success_start"),
+    }
+    if failures < threshold and not _entry_open(prev, now=now):
+        return {"state": "closed", "reason": None, "until": 0, **base_fields}
+
+    until, effective_reason = _compute_open_cooldown(kind, failures, threshold, prev, now)
+    return {
+        "state": "open",
+        "reason": effective_reason,
+        "until": until,
+        "until_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
+        **base_fields,
+    }
+
+
 def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
     """
     Record an advisor failure. Opens the breaker on limits (1 failure) or after 2 consecutive
@@ -351,37 +381,7 @@ def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, cal
         if call_start_time is not None and last_succ_start > call_start:
             return
 
-        last_failure = float(prev.get("last_failure") or 0)
-        prev_cooldown = cooldown_seconds(prev.get("reason") or kind)
-        failures = 1 if (last_failure > 0 and (now - last_failure) > max(prev_cooldown, 300)) else int(prev.get("failures") or 0) + 1
-        threshold = TRIP_AFTER.get(kind, 2)
-
-        if failures < threshold and not _entry_open(prev, now=now):
-            data[key] = {
-                "state": "closed",
-                "reason": None,
-                "failures": failures,
-                "until": 0,
-                "last_failure": now,
-                "last_failure_start": call_start,
-                "last_success": prev.get("last_success"),
-                "last_success_start": prev.get("last_success_start"),
-            }
-            _save_unlocked(path, data)
-            return
-
-        until, effective_reason = _compute_open_cooldown(kind, failures, threshold, prev, now)
-        data[key] = {
-            "state": "open",
-            "reason": effective_reason,
-            "failures": failures,
-            "until": until,
-            "until_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
-            "last_failure": now,
-            "last_failure_start": call_start,
-            "last_success": prev.get("last_success"),
-            "last_success_start": prev.get("last_success_start"),
-        }
+        data[key] = _build_failure_entry(kind, prev, now, call_start)
         _save_unlocked(path, data)
 
 

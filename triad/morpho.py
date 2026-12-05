@@ -267,22 +267,12 @@ def _commit_morpho_worktree_file(wt_path: Path, target_path: Path, base_sha: str
     return sha.stdout.strip()
 
 
-def create_morpho_branch(
-    *,
+def _validate_morpho_branch_inputs(
     repo_root: Union[str, Path],
     base_commit: str,
     event: RuntimeFrictionEvent,
     survivor: MutationCandidate,
-    strategy: str = "unknown",
-    push: bool = False,
-) -> Dict[str, Any]:
-    """Commit the verified bytes of ``survivor`` onto ``morpho/<event_id>``.
-
-    Works in an ephemeral worktree off ``base_commit``; the caller's checkout
-    is never touched. The branch is created in the shared repo, so it survives
-    the worktree cleanup. Push (``push=True``) and the pull request are the
-    operator's explicit steps; :func:`render_gate_report` is the PR body.
-    """
+) -> tuple:
     if not survivor.survival_passed or not survivor.unified_diff:
         raise ValueError("create_morpho_branch needs a surviving candidate with a verified diff")
     eid = event.event_id or ""
@@ -299,8 +289,16 @@ def create_morpho_branch(
     resolved = _git(root, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
     if resolved.returncode != 0 or not resolved.stdout.strip():
         raise ValueError(f"base_commit does not resolve: {base_commit!r}")
-    base_sha = resolved.stdout.strip()
+    return root, eid, branch, resolved.stdout.strip()
 
+
+def _build_morpho_commit_body(
+    eid: str,
+    base_sha: str,
+    event: RuntimeFrictionEvent,
+    survivor: MutationCandidate,
+    strategy: str,
+) -> tuple:
     ctx = event.context or {}
     check_kind = ctx.get("check_kind", "failing_check")
     package = ctx.get("package", "")
@@ -318,6 +316,27 @@ def create_morpho_branch(
         f"Class: {patch_class}\n"
         f"Strategy: {strategy}\n"
     )
+    return body, added, deleted, patch_class
+
+
+def create_morpho_branch(
+    *,
+    repo_root: Union[str, Path],
+    base_commit: str,
+    event: RuntimeFrictionEvent,
+    survivor: MutationCandidate,
+    strategy: str = "unknown",
+    push: bool = False,
+) -> Dict[str, Any]:
+    """Commit the verified bytes of ``survivor`` onto ``morpho/<event_id>``.
+
+    Works in an ephemeral worktree off ``base_commit``; the caller's checkout
+    is never touched. The branch is created in the shared repo, so it survives
+    the worktree cleanup. Push (``push=True``) and the pull request are the
+    operator's explicit steps; :func:`render_gate_report` is the PR body.
+    """
+    root, eid, branch, base_sha = _validate_morpho_branch_inputs(repo_root, base_commit, event, survivor)
+    body, added, deleted, patch_class = _build_morpho_commit_body(eid, base_sha, event, survivor, strategy)
 
     with isolated_worktree(str(root), branch_or_commit=base_sha, prefix=f"morpho_branch_{eid}") as wt:
         wt_path = Path(wt)

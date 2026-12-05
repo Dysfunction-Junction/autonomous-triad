@@ -259,6 +259,26 @@ def _prepare_docker_checkout(
     return None
 
 
+def _build_docker_run_cmd(repo: str, container: str, checkout: Path, image: str, argv: List[str], tests: List[str]) -> List[str]:
+    """Build the restricted `docker run` command for repo-native test execution."""
+    base = [
+        "docker", "run", "--rm", "--name", container,
+        *DOCKER_SANDBOX_ARGS,
+        "-v", _docker_bind(checkout),
+        "-w", "/src",
+        image,
+    ]
+    if repo == "django/django":
+        labels = django_test_labels(tests)
+        inner = (
+            "import subprocess,sys; "
+            "setup=subprocess.call([sys.executable,'-m','pip','install','-q','-e','.']); "
+            "sys.exit(2 if setup else subprocess.call([sys.executable,'tests/runtests.py','--verbosity','1',*sys.argv[1:]]))"
+        )
+        return [*base, "python", "-c", inner, *labels]
+    return [*base, *argv]
+
+
 def try_native_docker_tests(
     repo: str,
     base_commit: str,
@@ -297,30 +317,7 @@ def try_native_docker_tests(
             return skipped
 
         container = f"triad-eval-{uuid.uuid4().hex[:12]}"
-        if repo == "django/django":
-            labels = django_test_labels(tests)
-            inner = (
-                "import subprocess,sys; "
-                "setup=subprocess.call([sys.executable,'-m','pip','install','-q','-e','.']); "
-                "sys.exit(2 if setup else subprocess.call([sys.executable,'tests/runtests.py','--verbosity','1',*sys.argv[1:]]))"
-            )
-            cmd = [
-                "docker", "run", "--rm", "--name", container,
-                *DOCKER_SANDBOX_ARGS,
-                "-v", _docker_bind(checkout),
-                "-w", "/src",
-                image,
-                "python", "-c", inner, *labels,
-            ]
-        else:
-            cmd = [
-                "docker", "run", "--rm", "--name", container,
-                *DOCKER_SANDBOX_ARGS,
-                "-v", _docker_bind(checkout),
-                "-w", "/src",
-                image,
-                *argv,
-            ]
+        cmd = _build_docker_run_cmd(repo, container, checkout, image, argv, tests)
         try:
             ran = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:

@@ -57,6 +57,13 @@ def norm(s):
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def _record_top_level_consts(src, n, out):
+    targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+    for t in targets:
+        if isinstance(t, ast.Name) and t.id.isupper():
+            out["const " + t.id] = (n.lineno, norm(ast.get_source_segment(src, n)))
+
+
 def _walk_ast_inventory(src, node, out, prefix=""):
     for n in getattr(node, "body", []):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -65,10 +72,7 @@ def _walk_ast_inventory(src, node, out, prefix=""):
             out[prefix + n.name] = (n.lineno, None)
             _walk_ast_inventory(src, n, out, prefix + n.name + ".")
         elif not prefix and isinstance(n, (ast.Assign, ast.AnnAssign)):
-            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-            for t in targets:
-                if isinstance(t, ast.Name) and t.id.isupper():
-                    out["const " + t.id] = (n.lineno, norm(ast.get_source_segment(src, n)))
+            _record_top_level_consts(src, n, out)
 
 
 def inventory(path):
@@ -165,29 +169,29 @@ def _section_tracked_files(md, summary):
     return sa, sb, diff
 
 
+def _append_file_definition_diff(md, p):
+    ia, ib = inventory(A / p), inventory(B / p)
+    a_only = sorted((k, ia[k][0]) for k in ia if k not in ib)
+    b_only = sorted((k, ib[k][0]) for k in ib if k not in ia)
+    changed = sorted((k, ia[k][0], ib[k][0]) for k in ia
+                     if k in ib and ia[k][1] is not None and ia[k][1] != ib[k][1])
+    md.append(f"### `{p}`\n")
+    md.append(f"A-only {len(a_only)}, B-only {len(b_only)}, changed {len(changed)}.\n")
+    if a_only:
+        md.append("- **A-only:** " + ", ".join(f"`{k}` (A:{la})" for k, la in a_only))
+    if b_only:
+        md.append("- **B-only:** " + ", ".join(f"`{k}` (B:{lb})" for k, lb in b_only))
+    if changed:
+        md.append("- **changed:** " + ", ".join(f"`{k}` (A:{la} / B:{lb})" for k, la, lb in changed))
+    md.append("")
+    return {"A_only": len(a_only), "B_only": len(b_only), "changed": len(changed)}
+
+
 def _section_definition_map(md, summary, diff):
     md.append("## 2. Definition-level map for diverged Python files\n")
     md.append("`A-only` and `B-only` are definitions present on one side. `changed` means both sides define it "
               "with different bodies. Line numbers are per side.\n")
-    func_summary = {}
-    for p in diff:
-        if not p.endswith(".py"):
-            continue
-        ia, ib = inventory(A / p), inventory(B / p)
-        a_only = sorted((k, ia[k][0]) for k in ia if k not in ib)
-        b_only = sorted((k, ib[k][0]) for k in ib if k not in ia)
-        changed = sorted((k, ia[k][0], ib[k][0]) for k in ia
-                         if k in ib and ia[k][1] is not None and ia[k][1] != ib[k][1])
-        func_summary[p] = {"A_only": len(a_only), "B_only": len(b_only), "changed": len(changed)}
-        md.append(f"### `{p}`\n")
-        md.append(f"A-only {len(a_only)}, B-only {len(b_only)}, changed {len(changed)}.\n")
-        if a_only:
-            md.append("- **A-only:** " + ", ".join(f"`{k}` (A:{la})" for k, la in a_only))
-        if b_only:
-            md.append("- **B-only:** " + ", ".join(f"`{k}` (B:{lb})" for k, lb in b_only))
-        if changed:
-            md.append("- **changed:** " + ", ".join(f"`{k}` (A:{la} / B:{lb})" for k, la, lb in changed))
-        md.append("")
+    func_summary = {p: _append_file_definition_diff(md, p) for p in diff if p.endswith(".py")}
     summary["definition_map"] = func_summary
 
 
@@ -223,21 +227,7 @@ def _remap_to_a(path):
     return (A, path[len(_PKG_TRIAD_PREFIX):]) if path.startswith(_PKG_TRIAD_PREFIX) else (A, None)
 
 
-def _section_branches(md, summary):
-    md.append("## 4. Change ledger since 2026-09-25\n")
-    md.append("### A (`triad/`, packaging, skills, bin)\n")
-    md.append("```")
-    md.append(git(A, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--",
-                  "triad", "pyproject.toml", "skills", "bin", "uv.lock").strip())
-    md.append("```\n")
-    md.append("### B (`packages/triad`)\n")
-    md.append("```")
-    md.append(git(EXO, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--", _PKG_TRIAD).strip())
-    md.append("```\n")
-
-    md.append("## 5. Branch content not on the default branch\n")
-    md.append("Share of each commit's added lines (8+ characters) found verbatim in the same file on the target "
-              "branch. Low numbers mean the change is probably not merged.\n")
+def _append_a_branches_section(md, summary):
     md.append("### A branches vs `master`\n")
     md.append("| Ref | Commit | Subject | Present on master |")
     md.append("|---|---|---|---|")
@@ -254,6 +244,8 @@ def _section_branches(md, summary):
             a_report.setdefault(ref, []).append([h, subj, pres, tot])
     summary["A_branches"] = a_report
 
+
+def _append_b_branches_section(md, summary):
     md.append("\n### B branches vs `origin/main` (commits touching `packages/triad`)\n")
     md.append("| Ref | Commit | Subject | Present on B main | Present on A master |")
     md.append("|---|---|---|---|---|")
@@ -274,6 +266,25 @@ def _section_branches(md, summary):
             b_report.setdefault(ref, []).append([h, subj, pb_, tb_, pa_, ta_])
     summary["B_branches"] = b_report
     md.append("")
+
+
+def _section_branches(md, summary):
+    md.append("## 4. Change ledger since 2026-09-25\n")
+    md.append("### A (`triad/`, packaging, skills, bin)\n")
+    md.append("```")
+    md.append(git(A, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--",
+                  "triad", "pyproject.toml", "skills", "bin", "uv.lock").strip())
+    md.append("```\n")
+    md.append("### B (`packages/triad`)\n")
+    md.append("```")
+    md.append(git(EXO, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--", _PKG_TRIAD).strip())
+    md.append("```\n")
+
+    md.append("## 5. Branch content not on the default branch\n")
+    md.append("Share of each commit's added lines (8+ characters) found verbatim in the same file on the target "
+              "branch. Low numbers mean the change is probably not merged.\n")
+    _append_a_branches_section(md, summary)
+    _append_b_branches_section(md, summary)
 
 
 def _git_blob_id(data):

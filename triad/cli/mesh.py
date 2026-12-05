@@ -90,6 +90,19 @@ def _collect_mesh_client_registrations() -> Dict[str, bool]:
     return config_status
 
 
+def _print_mesh_status(report: Dict[str, Any], server_path: Path, node_bin: Optional[str], config_status: Dict[str, bool]) -> None:
+    print("\n=== Agent Mesh MCP Subsystem Status ===")
+    print(f"  Directory:    {AGENT_MESH_DIR}")
+    print(f"  Server:       {server_path} ({'✓ Built' if server_path.exists() else '❌ Not Built'})")
+    print(f"  Node.js:      {node_bin or '❌ Missing'}")
+    print(f"  Active Tools: {report.get('tools_count', 'N/A')}")
+    print("\n  Client Mounts:")
+    for client, mounted in config_status.items():
+        mark = "✓ Mounted" if mounted else "❌ Not mounted"
+        print(f"    - {client:16s}: {mark}")
+    print(f"\n  Subsystem Health: {'✅ OPTIMAL' if report['status'] == 'ready' else '❌ DEGRADED'}\n")
+
+
 def _handle_mesh_status(report: Dict[str, Any], node_bin: Optional[str], server_path: Path, origin: str, mesh_action: str, as_json: bool) -> None:
     if node_bin and server_path.exists():
         try:
@@ -104,20 +117,8 @@ def _handle_mesh_status(report: Dict[str, Any], node_bin: Optional[str], server_
 
     if as_json:
         print(json.dumps(report, indent=2))
-        if mesh_action == "doctor" and report["status"] != "ready":
-            sys.exit(1)
-        return
-
-    print("\n=== Agent Mesh MCP Subsystem Status ===")
-    print(f"  Directory:    {AGENT_MESH_DIR}")
-    print(f"  Server:       {server_path} ({'✓ Built' if server_path.exists() else '❌ Not Built'})")
-    print(f"  Node.js:      {node_bin or '❌ Missing'}")
-    print(f"  Active Tools: {report.get('tools_count', 'N/A')}")
-    print("\n  Client Mounts:")
-    for client, mounted in config_status.items():
-        mark = "✓ Mounted" if mounted else "❌ Not mounted"
-        print(f"    - {client:16s}: {mark}")
-    print(f"\n  Subsystem Health: {'✅ OPTIMAL' if report['status'] == 'ready' else '❌ DEGRADED'}\n")
+    else:
+        _print_mesh_status(report, server_path, node_bin, config_status)
 
     if mesh_action == "doctor" and report["status"] != "ready":
         sys.exit(1)
@@ -141,17 +142,32 @@ def _handle_mesh_tools(node_bin: Optional[str], server_path: Path, origin: str, 
     print()
 
 
+def _parse_mesh_args(args) -> tuple:
+    if args is None or isinstance(args, str):
+        return "status", "antigravity", False
+    return (
+        getattr(args, "mesh_action", "status") or "status",
+        getattr(args, "origin", "antigravity") or "antigravity",
+        bool(getattr(args, "json", False)),
+    )
+
+
+def _run_mesh_serve(node_bin: Optional[str], server_path: Path, origin: str) -> None:
+    if not node_bin or not server_path.exists():
+        print("❌ Agent Mesh server not built or Node.js missing.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        res = subprocess.run([node_bin, str(server_path), "--origin", origin])
+        sys.exit(res.returncode)
+    except KeyboardInterrupt:
+        sys.exit(0)
+
+
 def cmd_mesh(args=None):
     """
     Agent Mesh MCP coordination, status, and health supervision.
     """
-    if args is None or isinstance(args, str):
-        mesh_action, origin, as_json = "status", "antigravity", False
-    else:
-        mesh_action = getattr(args, "mesh_action", "status") or "status"
-        origin = getattr(args, "origin", "antigravity") or "antigravity"
-        as_json = bool(getattr(args, "json", False))
-
+    mesh_action, origin, as_json = _parse_mesh_args(args)
     node_bin = shutil.which("node")
     server_path = AGENT_MESH_SERVER
     server_exists = server_path.exists()
@@ -171,11 +187,4 @@ def cmd_mesh(args=None):
     elif mesh_action == "tools":
         _handle_mesh_tools(node_bin, server_path, origin, as_json)
     elif mesh_action == "serve":
-        if not node_bin or not server_exists:
-            print("❌ Agent Mesh server not built or Node.js missing.", file=sys.stderr)
-            sys.exit(1)
-        try:
-            res = subprocess.run([node_bin, str(server_path), "--origin", origin])
-            sys.exit(res.returncode)
-        except KeyboardInterrupt:
-            sys.exit(0)
+        _run_mesh_serve(node_bin, server_path, origin)

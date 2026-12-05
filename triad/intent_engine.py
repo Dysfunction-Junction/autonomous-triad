@@ -293,12 +293,14 @@ _STATIC_EFFICIENCY_PROFILES = {
     "MESH": ("mesh", "local_tools_or_slm", "Agent Mesh MCP swarm and peer channel coordination executed locally."),
 }
 
+_COUNCIL_CODING_RATIONALE = "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."
+
 _COUNCIL_EFFICIENCY_PROFILES = {
     "ARCHITECT": ("architecture", "System architecture and structural invariants routed to Claude Code / Codex for maximum reasoning depth."),
     "REASONING": ("reasoning", "Formal algorithmic logic, state machines, and concurrency proofs routed to OpenAI Codex / Claude Code."),
-    "REVIEW": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
-    "GATE": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
-    "DEBUG": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
+    "REVIEW": ("coding", _COUNCIL_CODING_RATIONALE),
+    "GATE": ("coding", _COUNCIL_CODING_RATIONALE),
+    "DEBUG": ("coding", _COUNCIL_CODING_RATIONALE),
 }
 
 

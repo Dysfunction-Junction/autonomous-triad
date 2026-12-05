@@ -240,6 +240,26 @@ def _evaluate_benchmark_case(
         return "error", False, {"id": cid, "error": str(e)}
 
 
+def _collect_benchmark_totals(case_files: List[Path], engine: str, judge_engine: str, verbose: bool) -> Tuple[int, int, int, int, List[Dict[str, Any]]]:
+    """Evaluate all benchmark case_files and accumulate positive/negative counts."""
+    total = len(case_files)
+    positive_total = 0
+    bugs_caught = 0
+    negative_total = 0
+    false_positives = 0
+    results: List[Dict[str, Any]] = []
+    for idx, case_path in enumerate(case_files, 1):
+        kind, flag, res = _evaluate_benchmark_case(idx, total, case_path, engine, judge_engine, verbose)
+        results.append(res)
+        if kind == "positive":
+            positive_total += 1
+            bugs_caught += int(bool(flag))
+        elif kind == "negative":
+            negative_total += 1
+            false_positives += int(bool(flag))
+    return bugs_caught, positive_total, false_positives, negative_total, results
+
+
 def run_benchmark(
     cases_dir: Path = DEFAULT_CASES_DIR,
     engine: str = "auto",
@@ -256,21 +276,13 @@ def run_benchmark(
     case_files = sorted(cases_dir.glob("case_*.json"))
     if case_id:
         case_files = [f for f in case_files if case_id in f.stem]
-
     if not case_files:
         print(f"[Benchmark] No case files found in {cases_dir}")
         return 0, 0, 0, 0, []
-
     if limit > 0:
         case_files = case_files[:limit]
 
     total = len(case_files)
-    positive_total = 0
-    bugs_caught = 0
-    negative_total = 0
-    false_positives = 0
-    results = []
-
     judge_engine = _keep_claude_as_judge(engine, judge_engine)
     print(_SECTION_RULE)
     print(f"TRIAD ADVISORY BENCHMARK HARNESS (engine={engine}, cases={total})")
@@ -282,18 +294,9 @@ def run_benchmark(
         print("Judge baseline: Claude primary, same family as the 2026-10-04 scores. Docker scores are separate.")
     print(_SECTION_RULE)
 
-    for idx, case_path in enumerate(case_files, 1):
-        kind, flag, res = _evaluate_benchmark_case(idx, total, case_path, engine, judge_engine, verbose)
-        results.append(res)
-        if kind == "positive":
-            positive_total += 1
-            if flag:
-                bugs_caught += 1
-        elif kind == "negative":
-            negative_total += 1
-            if flag:
-                false_positives += 1
-
+    bugs_caught, positive_total, false_positives, negative_total, results = _collect_benchmark_totals(
+        case_files, engine, judge_engine, verbose,
+    )
     catch_rate = (bugs_caught / positive_total * 100) if positive_total > 0 else 0.0
     fp_rate = (false_positives / negative_total * 100) if negative_total > 0 else 0.0
 

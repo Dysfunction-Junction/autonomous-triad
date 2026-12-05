@@ -191,19 +191,26 @@ def _advisor_is_usable(adv: Dict[str, Any], open_circuits: set, claude: Dict[str
     return True
 
 
+def _collect_codex_warnings(codex: Dict[str, Any]) -> List[str]:
+    """Collect Codex authentication/subscription warnings."""
+    if not (codex["enabled"] and not codex["has_api_key"]):
+        return []
+    if codex["status"] == "expired":
+        return [f"Codex ChatGPT subscription appears expired (active until {codex['active_until']})."]
+    if codex["status"] == "missing":
+        return [f"Codex auth cache not found at {CODEX_AUTH}; run 'codex login' or set OPENAI_API_KEY."]
+    if codex["status"] == "unknown":
+        return ["Codex authentication is unverified; operating with session cache."]
+    return []
+
+
 def _collect_doctor_warnings(claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any], circuits: Dict[str, Any]) -> List[str]:
     warnings: List[str] = []
     if claude["probe"] == "limit" or is_circuit_open("claude"):
         warnings.append("Claude Code is at its session limit; failover to the next advisor is armed.")
     if claude["probe"] == "error":
         warnings.append(f"Claude Code probe failed: {claude['probe_detail']}")
-    if codex["enabled"] and not codex["has_api_key"]:
-        if codex["status"] == "expired":
-            warnings.append(f"Codex ChatGPT subscription appears expired (active until {codex['active_until']}).")
-        elif codex["status"] == "missing":
-            warnings.append(f"Codex auth cache not found at {CODEX_AUTH}; run 'codex login' or set OPENAI_API_KEY.")
-        elif codex["status"] == "unknown":
-            warnings.append("Codex authentication is unverified; operating with session cache.")
+    warnings.extend(_collect_codex_warnings(codex))
     if hermes["nous_enabled"] and not hermes["nous_authed"]:
         warnings.append("Nous advisor is enabled but no NOUS_API_KEY / Hermes auth.json token was found.")
     for name, entry in (circuits.get("advisors") or {}).items():
@@ -310,6 +317,47 @@ def _render_circuits_section(circ: Dict[str, Any]) -> None:
         print(f"    - State:        {circ['path']}")
 
 
+_SUBSYSTEM_LABELS = [
+    ("pieces_os", "PiecesOS"),
+    ("exocortex_daemon", "Exocortex Daemon"),
+    ("pieces_proxy", "Pieces Proxy"),
+    ("pieces_for_all", "Pieces Gateway"),
+    ("agent_mesh", "Agent Mesh MCP"),
+    ("neo4j", "Neo4j Graph"),
+    ("llama", "llama.cpp"),
+    ("triad_server", "Triad HTTP"),
+]
+
+
+def _render_hermes_section(h: Dict[str, Any]) -> None:
+    """Render Hermes Agent & Nous Research diagnostic section."""
+    print("\n[4] Hermes Agent & Nous Research (Device Specialist & Advisory Member)")
+    print(f"    - Binary:       {h['binary']} ({_ok_flag(h['present'])})")
+    if h["nous_lead_model"]:
+        print(f"    - Advisory Lead: {h['nous_lead_model']} (general cascade default, $0 cost)")
+    if h["nous_error"]:
+        print(f"    - Nous Auth:    ERROR ({h['nous_error']})")
+    else:
+        auth_state = "OK (token found)" if h["nous_authed"] else "MISSING (no NOUS_API_KEY / Hermes auth.json entry)"
+        print(f"    - Nous Auth:    {auth_state}")
+    advisory_status = "ONLINE" if (h["nous_enabled"] and h["nous_authed"]) else "OFFLINE"
+    prio = h["nous_priority"] if h["nous_priority"] is not None else "n/a"
+    print(f"    - Advisory:     {advisory_status} (advisors.json enabled={h['nous_enabled']}, priority {prio})")
+    relay = (
+        f"Port {h['relay_port']} LISTENING (Phone bridge connected)"
+        if h["relay_listening"]
+        else f"Port {h['relay_port']} STANDBY (Will accept connection from com.hermesandroid.bridge)"
+    )
+    print(f"    - Android Relay: {relay}")
+
+
+def _subsystem_state_label(key: str, online: bool) -> str:
+    """Return status label for a local subsystem entry."""
+    if key == "triad_server":
+        return "LISTENING" if online else "NOT RUNNING"
+    return "ONLINE" if online else "OFFLINE"
+
+
 def _render_doctor_report(report: Dict[str, Any]) -> None:
     print("================================================================================")
     print("           AUTONOMOUS MULTI-AGENT TRIAD: SYSTEM HEALTH & COST AUDIT              ")
@@ -336,37 +384,14 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
     print(f"    - Status:       {probe_text}")
 
     _render_codex_section(report["codex"])
-
-    h = report["hermes"]
-    print("\n[4] Hermes Agent & Nous Research (Device Specialist & Advisory Member)")
-    print(f"    - Binary:       {h['binary']} ({_ok_flag(h['present'])})")
-    if h["nous_lead_model"]:
-        print(f"    - Advisory Lead: {h['nous_lead_model']} (general cascade default, $0 cost)")
-    if h["nous_error"]:
-        print(f"    - Nous Auth:    ERROR ({h['nous_error']})")
-    else:
-        print(f"    - Nous Auth:    {'OK (token found)' if h['nous_authed'] else 'MISSING (no NOUS_API_KEY / Hermes auth.json entry)'}")
-    advisory_status = "ONLINE" if (h["nous_enabled"] and h["nous_authed"]) else "OFFLINE"
-    print(f"    - Advisory:     {advisory_status} (advisors.json enabled={h['nous_enabled']}, priority {h['nous_priority'] if h['nous_priority'] is not None else 'n/a'})")
-    relay = f"Port {h['relay_port']} LISTENING (Phone bridge connected)" if h["relay_listening"] else f"Port {h['relay_port']} STANDBY (Will accept connection from com.hermesandroid.bridge)"
-    print(f"    - Android Relay: {relay}")
+    _render_hermes_section(report["hermes"])
 
     loc = report["local"]
     print("\n[5] Local Subsystems (On-Device Local Memory & Execution)")
-    subsystem_labels = [
-        ("pieces_os", "PiecesOS"),
-        ("exocortex_daemon", "Exocortex Daemon"),
-        ("pieces_proxy", "Pieces Proxy"),
-        ("pieces_for_all", "Pieces Gateway"),
-        ("agent_mesh", "Agent Mesh MCP"),
-        ("neo4j", "Neo4j Graph"),
-        ("llama", "llama.cpp"),
-        ("triad_server", "Triad HTTP"),
-    ]
-    for key, label in subsystem_labels:
+    for key, label in _SUBSYSTEM_LABELS:
         sub = loc.get(key)
         if sub:
-            st = ("LISTENING" if sub["online"] else "NOT RUNNING") if key == "triad_server" else ("ONLINE" if sub["online"] else "OFFLINE")
+            st = _subsystem_state_label(key, sub["online"])
             print(f"    - {label:<17} {st:<11} (port {sub['port']})")
 
     _render_circuits_section(report.get("circuits") or {})

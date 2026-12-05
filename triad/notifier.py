@@ -50,6 +50,43 @@ def _post_json_endpoint(url: str, payload: bytes, headers: dict, timeout: float,
         return False
 
 
+def _build_bear_house_request(
+    full_title: str,
+    body: str,
+    status: str,
+    person: Optional[str],
+) -> tuple:
+    bear_house_url = os.environ.get("BEAR_HOUSE_URL", "http://localhost:5173").rstrip("/")
+    bearer_token = os.environ.get("BEAR_HOUSE_TOKEN", "")
+    headers = {"Content-Type": "application/json", "User-Agent": "Autonomous-Triad/1.0"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    payload_data = {"title": full_title, "body": body, "status": status, "source": "autonomous-triad"}
+    if person:
+        payload_data["person"] = person
+    return f"{bear_house_url}/api/triad-notify", headers, json.dumps(payload_data).encode("utf-8")
+
+
+def _try_post_ifttt(
+    ifttt_key: str,
+    full_title: str,
+    body: str,
+    status: str,
+    deadline: float,
+    outcome: Optional[list],
+) -> bool:
+    rem = deadline - time.monotonic()
+    if not ifttt_key or rem <= 0:
+        return False
+    ifttt_url = f"https://maker.ifttt.com/trigger/triad_alert/with/key/{ifttt_key}"
+    ifttt_payload = json.dumps({"value1": full_title, "value2": body, "value3": status}).encode("utf-8")
+    if _post_json_endpoint(ifttt_url, ifttt_payload, {"Content-Type": "application/json"}, rem):
+        if outcome is not None:
+            outcome[0] = True
+        return True
+    return False
+
+
 def _send_network_payload(
     title: str,
     body: str,
@@ -63,41 +100,22 @@ def _send_network_payload(
     if deadline is None:
         deadline = time.monotonic() + max(0.01, timeout)
     try:
-        bear_house_url = os.environ.get("BEAR_HOUSE_URL", "http://localhost:5173").rstrip("/")
-        bearer_token = os.environ.get("BEAR_HOUSE_TOKEN", "")
         icon = {"success": "✓", "error": "❌", "failed": "❌"}.get(status, "⚡")
         full_title = f"{icon} {title}"
-
-        headers = {"Content-Type": "application/json", "User-Agent": "Autonomous-Triad/1.0"}
-        if bearer_token:
-            headers["Authorization"] = f"Bearer {bearer_token}"
-        payload_data = {"title": full_title, "body": body, "status": status, "source": "autonomous-triad"}
-        if person:
-            payload_data["person"] = person
-        payload = json.dumps(payload_data).encode("utf-8")
+        notify_url, headers, payload = _build_bear_house_request(full_title, body, status, person)
 
         ifttt_key = os.environ.get("IFTTT_WEBHOOKS_KEY", "")
         rem = deadline - time.monotonic()
         if rem > 0:
             primary_timeout = max(0.02, min(rem * 0.5, rem - 0.05)) if ifttt_key else rem
-            if _post_json_endpoint(f"{bear_house_url}/api/triad-notify", payload, headers, primary_timeout, check_scheme=True):
+            if _post_json_endpoint(notify_url, payload, headers, primary_timeout, check_scheme=True):
                 if outcome is not None:
                     outcome[0] = True
                 return True
 
-        if ifttt_key:
-            rem = deadline - time.monotonic()
-            if rem > 0:
-                ifttt_url = f"https://maker.ifttt.com/trigger/triad_alert/with/key/{ifttt_key}"
-                ifttt_payload = json.dumps({"value1": full_title, "value2": body, "value3": status}).encode("utf-8")
-                if _post_json_endpoint(ifttt_url, ifttt_payload, {"Content-Type": "application/json"}, rem):
-                    if outcome is not None:
-                        outcome[0] = True
-                    return True
+        return _try_post_ifttt(ifttt_key, full_title, body, status, deadline, outcome)
     except Exception:
-        pass
-
-    return False
+        return False
 
 
 def _network_delivery_worker(

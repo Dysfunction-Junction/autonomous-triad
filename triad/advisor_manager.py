@@ -921,7 +921,7 @@ def _execute_single_advisor_raw(
 
     base_flags = [
         f.replace("{empty_mcp}", str(DEFAULT_EMPTY_MCP)).replace("{triad_dir}", str(TRIAD_DIR))
-        for f in list(advisor.get("execution_flags", []))
+        for f in advisor.get("execution_flags", [])
     ]
     resolved_bin = shutil.which(bin_path) or bin_path
     temp_prompt_path = _write_temp_prompt_file(full_prompt) if input_mode == "file" else None

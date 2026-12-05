@@ -225,6 +225,17 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             raise RuntimeError(f"CLI Error: {text[:200]}")
         return text.strip()
 
+    def _nous_candidate_models(self, decision: RoutingDecision) -> List[str]:
+        """Return ordered list of Nous model IDs to attempt for this turn."""
+        if self.model_override:
+            return [self.model_override]
+        lead = (
+            decision.model_name
+            if decision.selected_tier == ModelTier.TIER_2_CLOUD_FREE and decision.model_name
+            else DEFAULT_NOUS_MODEL
+        )
+        return list(dict.fromkeys([lead] + list(NOUS_MODEL_CASCADE)))
+
     def _call_tier_cloud_free(
         self,
         decision: RoutingDecision,
@@ -232,15 +243,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         on_status: Optional[Callable[[str], None]],
     ) -> str:
         key = self._get_nous_api_key()
-        if self.model_override:
-            candidates = [self.model_override]
-        else:
-            lead = (
-                decision.model_name
-                if decision.selected_tier == ModelTier.TIER_2_CLOUD_FREE and decision.model_name
-                else DEFAULT_NOUS_MODEL
-            )
-            candidates = list(dict.fromkeys([lead] + list(NOUS_MODEL_CASCADE)))
+        candidates = self._nous_candidate_models(decision)
 
         nous_exc: Optional[Exception] = None
         for idx, nous_model in enumerate(candidates):

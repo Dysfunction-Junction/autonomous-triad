@@ -189,6 +189,18 @@ class ToolRegistry:
                         return results
         return results
 
+    @staticmethod
+    def _collect_shallow_list(target_dir: Path, pattern: str) -> List[str]:
+        """List non-recursively up to 40 matching items in target_dir."""
+        results: List[str] = []
+        for item in target_dir.iterdir():
+            if fnmatch.fnmatch(item.name, pattern):
+                kind = "dir" if item.is_dir() else "file"
+                results.append(f"[{kind}] {item.name}")
+                if len(results) >= 40:
+                    break
+        return results
+
     def list_dir(self, path: str = ".", pattern: str = "*", recursive: bool = False) -> Dict[str, Any]:
         """List files and directories within a path."""
         try:
@@ -200,17 +212,7 @@ class ToolRegistry:
             return {"error": f"Directory not found: {target_dir}"}
 
         try:
-            if recursive:
-                results = self._collect_recursive_list(target_dir, pattern)
-            else:
-                results = []
-                for item in target_dir.iterdir():
-                    if fnmatch.fnmatch(item.name, pattern):
-                        kind = "dir" if item.is_dir() else "file"
-                        results.append(f"[{kind}] {item.name}")
-                        if len(results) >= 40:
-                            break
-
+            results = self._collect_recursive_list(target_dir, pattern) if recursive else self._collect_shallow_list(target_dir, pattern)
             return {
                 "path": str(target_dir.relative_to(self.workspace_root)) if target_dir != self.workspace_root else ".",
                 "count": len(results),
@@ -232,6 +234,16 @@ class ToolRegistry:
                     return True
         return False
 
+    def _iter_searchable_files(self, target_dir: Path):
+        for root, dirs, files in os.walk(target_dir):
+            dirs[:] = [d for d in dirs if d not in self._WALK_SKIP_DIRS]
+            for f in files:
+                if not f.endswith(self._CODE_EXTS):
+                    continue
+                full = Path(root) / f
+                if not self._is_secret_file(full):
+                    yield full
+
     def search_code(self, pattern: str, path: str = ".") -> Dict[str, Any]:
         """Search for text across files in the workspace."""
         try:
@@ -242,17 +254,9 @@ class ToolRegistry:
         matches: List[str] = []
         pattern_lower = pattern.lower()
         try:
-            for root, dirs, files in os.walk(target_dir):
-                dirs[:] = [d for d in dirs if d not in self._WALK_SKIP_DIRS]
-                for f in files:
-                    if not f.endswith(self._CODE_EXTS):
-                        continue
-                    full = Path(root) / f
-                    if self._is_secret_file(full):
-                        continue
-                    if self._search_file_matches(full, pattern_lower, matches):
-                        return {"pattern": pattern, "count": len(matches), "matches": matches}
-
+            for full in self._iter_searchable_files(target_dir):
+                if self._search_file_matches(full, pattern_lower, matches):
+                    break
             return {"pattern": pattern, "count": len(matches), "matches": matches}
         except Exception as exc:
             return {"error": f"Failed to search code: {exc}"}

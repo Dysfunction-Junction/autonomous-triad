@@ -460,6 +460,37 @@ def _atomic_copy_launcher(src: Path, dst: Path, name: str, target_bin: Path, err
                 pass
 
 
+def _copy_pending_launchers(
+    bin_source: Path,
+    target_bin: Path,
+    dry_run: bool,
+    errors: List[str],
+) -> List[str]:
+    updated = []
+    for name in ("triad.cmd", "triad.ps1", "triad", "tr.cmd", "tr.ps1"):
+        src = bin_source / name
+        dst = target_bin / name
+        if not src.exists() or not _launcher_needs_copy(src, dst, name == "triad"):
+            continue
+        updated.append(name)
+        if not dry_run:
+            _atomic_copy_launcher(src, dst, name, target_bin, errors)
+    return updated
+
+
+def _apply_launchers_summary(result: Dict[str, Any], updated: List[str], dry_run: bool) -> None:
+    if result["errors"]:
+        result["status"] = "error"
+        result["detail"] = f"Failed copying some launchers: {'; '.join(result['errors'])}"
+    elif updated:
+        result["status"] = "drift_detected" if dry_run else "synchronized"
+        result["action_taken"] = "would_copy" if dry_run else "copied"
+        result["updated_files"] = updated
+        result["detail"] = f"{'Would update' if dry_run else 'Updated'} launchers: {', '.join(updated)}"
+    else:
+        result["detail"] = "All launchers up to date with repository versions."
+
+
 def sync_launchers(
     bin_source: Path,
     target_bin: Path,
@@ -492,27 +523,8 @@ def sync_launchers(
     env_paths = [_norm_path_str(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     result["path_ok"] = _norm_path_str(target_bin) in env_paths
 
-    updated = []
-    for name in ("triad.cmd", "triad.ps1", "triad", "tr.cmd", "tr.ps1"):
-        src = bin_source / name
-        dst = target_bin / name
-        if not src.exists() or not _launcher_needs_copy(src, dst, name == "triad"):
-            continue
-        updated.append(name)
-        if not dry_run:
-            _atomic_copy_launcher(src, dst, name, target_bin, result["errors"])
-
-    if result["errors"]:
-        result["status"] = "error"
-        result["detail"] = f"Failed copying some launchers: {'; '.join(result['errors'])}"
-    elif updated:
-        result["status"] = "drift_detected" if dry_run else "synchronized"
-        result["action_taken"] = "would_copy" if dry_run else "copied"
-        result["updated_files"] = updated
-        result["detail"] = f"{'Would update' if dry_run else 'Updated'} launchers: {', '.join(updated)}"
-    else:
-        result["detail"] = "All launchers up to date with repository versions."
-
+    updated = _copy_pending_launchers(bin_source, target_bin, dry_run, result["errors"])
+    _apply_launchers_summary(result, updated, dry_run)
     return result
 
 
@@ -544,23 +556,49 @@ def _sync_skill_copy(skill_source: Path, target_skill: Path, dry_run: bool, erro
     return updated
 
 
+def _is_stale_skill_file(dst_file: Path, skill_source: Path, target_skill: Path) -> Optional[str]:
+    if not dst_file.is_file() or dst_file.is_symlink() or "__pycache__" in dst_file.parts or dst_file.suffix == ".pyc":
+        return None
+    rel = dst_file.relative_to(target_skill)
+    return str(rel) if not (skill_source / rel).exists() else None
+
+
 def _prune_stale_skills(skill_source: Path, target_skill: Path, dry_run: bool, errors: List[str]) -> List[str]:
     has_source_files = (skill_source / "SKILL.md").exists() or any(skill_source.glob("*.py")) or any(skill_source.glob("*.md"))
     if not (target_skill.exists() and has_source_files):
         return []
     deleted = []
     for dst_file in target_skill.rglob("*"):
-        if not dst_file.is_file() or dst_file.is_symlink() or "__pycache__" in dst_file.parts or dst_file.suffix == ".pyc":
+        rel_str = _is_stale_skill_file(dst_file, skill_source, target_skill)
+        if not rel_str:
             continue
-        rel = dst_file.relative_to(target_skill)
-        if not (skill_source / rel).exists():
-            deleted.append(str(rel))
-            if not dry_run:
-                try:
-                    dst_file.unlink()
-                except Exception as e:
-                    errors.append(f"delete {rel}: {e}")
+        deleted.append(rel_str)
+        if not dry_run:
+            try:
+                dst_file.unlink()
+            except Exception as e:
+                errors.append(f"delete {rel_str}: {e}")
     return deleted
+
+
+def _apply_skills_summary(result: Dict[str, Any], updated: List[str], deleted: List[str], dry_run: bool) -> None:
+    if result["errors"]:
+        result["status"] = "error"
+        result["detail"] = f"Failed syncing skill files: {'; '.join(result['errors'])}"
+        return
+    if not (updated or deleted):
+        result["detail"] = "Skill files up to date with repository versions."
+        return
+    result["status"] = "drift_detected" if dry_run else "synchronized"
+    result["action_taken"] = "would_sync" if dry_run else "synced"
+    result["updated_files"] = updated
+    result["deleted_files"] = deleted
+    detail_parts = []
+    if updated:
+        detail_parts.append(f"{'Would copy' if dry_run else 'Copied'}: {', '.join(updated)}")
+    if deleted:
+        detail_parts.append(f"{'Would delete' if dry_run else 'Deleted'}: {', '.join(deleted)}")
+    result["detail"] = "; ".join(detail_parts)
 
 
 def sync_skills(
@@ -592,24 +630,7 @@ def sync_skills(
 
     updated = _sync_skill_copy(skill_source, target_skill, dry_run, result["errors"])
     deleted = _prune_stale_skills(skill_source, target_skill, dry_run, result["errors"])
-
-    if result["errors"]:
-        result["status"] = "error"
-        result["detail"] = f"Failed syncing skill files: {'; '.join(result['errors'])}"
-    elif updated or deleted:
-        result["status"] = "drift_detected" if dry_run else "synchronized"
-        result["action_taken"] = "would_sync" if dry_run else "synced"
-        result["updated_files"] = updated
-        result["deleted_files"] = deleted
-        detail_parts = []
-        if updated:
-            detail_parts.append(f"{'Would copy' if dry_run else 'Copied'}: {', '.join(updated)}")
-        if deleted:
-            detail_parts.append(f"{'Would delete' if dry_run else 'Deleted'}: {', '.join(deleted)}")
-        result["detail"] = "; ".join(detail_parts)
-    else:
-        result["detail"] = "Skill files up to date with repository versions."
-
+    _apply_skills_summary(result, updated, deleted, dry_run)
     return result
 
 

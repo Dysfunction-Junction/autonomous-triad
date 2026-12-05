@@ -377,27 +377,34 @@ class RepoIndex:
         semantic.sort(key=lambda pair: pair[1], reverse=True)
         return semantic
 
+    def _is_row_fresh(self, row, visible, fresh):
+        path = row["path"]
+        if path not in fresh:
+            source = self._read(path) if path in visible else None
+            fresh[path] = digest(source) if source is not None else None
+        return fresh[path] == row["hash"]
+
+    @staticmethod
+    def _format_fresh_hit(row, score, semantic):
+        fields = json.loads(row.pop("metadata"))
+        row.pop("vector")
+        for private in ("attempted_at", "lease", "lease_until"):
+            row.pop(private, None)
+        row["tags"] = fields["tags"]
+        row["language"] = fields["language"]
+        row["score"] = round(score, 6)
+        row["retrieval"] = "hybrid" if semantic else "keyword"
+        return row
+
     def _collect_fresh_hits(self, rows, scores, semantic, limit):
         visible = self._paths()
         fresh = {}
         hits = []
         for rowid in sorted(scores, key=scores.get, reverse=True):
             row = rows[rowid]
-            path = row["path"]
-            if path not in fresh:
-                source = self._read(path) if path in visible else None
-                fresh[path] = digest(source) if source is not None else None
-            if fresh[path] != row["hash"]:
+            if not self._is_row_fresh(row, visible, fresh):
                 continue
-            fields = json.loads(row.pop("metadata"))
-            row.pop("vector")
-            for private in ("attempted_at", "lease", "lease_until"):
-                row.pop(private, None)
-            row["tags"] = fields["tags"]
-            row["language"] = fields["language"]
-            row["score"] = round(scores[rowid], 6)
-            row["retrieval"] = "hybrid" if semantic else "keyword"
-            hits.append(row)
+            hits.append(self._format_fresh_hit(row, scores[rowid], semantic))
             if len(hits) >= limit:
                 break
         return hits

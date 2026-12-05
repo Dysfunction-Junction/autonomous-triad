@@ -473,6 +473,37 @@ def _build_contest_prompt(args: argparse.Namespace, prior_block: Optional[dict])
     )
 
 
+class _TeeWriter:
+    def __init__(self, *streams):
+        self._streams = streams
+
+    def write(self, s):
+        for stream in self._streams:
+            stream.write(s)
+        return len(s)
+
+    def flush(self):
+        for stream in self._streams:
+            stream.flush()
+
+
+def _resolve_contest_prior_block(args: argparse.Namespace, decision_log) -> tuple:
+    if args.rebutting:
+        prior_block = decision_log.get_block(args.rebutting)
+        if prior_block is None:
+            print(f"Error: --rebutting references unknown block id: {args.rebutting}", file=sys.stderr)
+            return None, 2
+        return prior_block, 0
+    if not (args.task_a and args.agent_b and args.task_b and args.reason_b):
+        print(
+            "Error: --task-a, --agent-b, --task-b, and --reason-b are required for a new "
+            "contest (only --rebutting + --reason-a are needed to contest a prior verdict).",
+            file=sys.stderr,
+        )
+        return None, 2
+    return None, 0
+
+
 def _cmd_contest(args: argparse.Namespace) -> int:
     """Neither agent wants to yield on a conflicting claim: ask the Advisory
     Council to decide, and log the verdict as the block that resolves it.
@@ -492,34 +523,10 @@ def _cmd_contest(args: argparse.Namespace) -> int:
     import importlib
     import io
 
-    class _Tee(io.TextIOBase):
-        def __init__(self, *streams):
-            self._streams = streams
-
-        def write(self, s):
-            for stream in self._streams:
-                stream.write(s)
-            return len(s)
-
-        def flush(self):
-            for stream in self._streams:
-                stream.flush()
-
     decision_log = importlib.import_module("triad.decision_log")
-
-    prior_block = None
-    if args.rebutting:
-        prior_block = decision_log.get_block(args.rebutting)
-        if prior_block is None:
-            print(f"Error: --rebutting references unknown block id: {args.rebutting}", file=sys.stderr)
-            return 2
-    elif not (args.task_a and args.agent_b and args.task_b and args.reason_b):
-        print(
-            "Error: --task-a, --agent-b, --task-b, and --reason-b are required for a new "
-            "contest (only --rebutting + --reason-a are needed to contest a prior verdict).",
-            file=sys.stderr,
-        )
-        return 2
+    prior_block, err_rc = _resolve_contest_prior_block(args, decision_log)
+    if err_rc:
+        return err_rc
 
     prompt = _build_contest_prompt(args, prior_block)
 
@@ -538,7 +545,7 @@ def _cmd_contest(args: argparse.Namespace) -> int:
 
     buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
+        with contextlib.redirect_stdout(_TeeWriter(sys.stdout, buf)):
             rc = triad_engine.cmd_consult(consult_args)
     except SystemExit:
         print("\nConsult failed or returned no output; not logging a verdict.", file=sys.stderr)
