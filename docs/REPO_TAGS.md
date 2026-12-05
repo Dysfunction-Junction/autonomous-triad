@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `master` · commit `c3629db` · 112 tracked files.
+> Source: `git ls-files` · branch `master` · commit `145f968` · 113 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 106 / 112 files carry a tag header (94.6%). 6 untagged.
+**Coverage:** 107 / 113 files carry a tag header (94.7%). 6 untagged.
 
 ## How to read this
 
@@ -38,6 +38,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `triad/triad_engine.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
 | `docs/BLUEPRINT.md` | `advisor`<br>`review`<br>`failover`<br>`cost` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` |
+| `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `verification`<br>`triage` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` |
 | `docs/REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` |
 | `docs/TRIAD_UPGRADE_SPEC.md` | `engine`<br>`review`<br>`triage`<br>`cost`<br>`verification` | `docs/TRIAD_V34_UNIFICATION_SPEC.md`<br>`triad/cli/review.py` |
@@ -165,8 +166,8 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `sync` | 9 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 26 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 18 | [tags/tooling.md](tags/tooling.md) |
-| `triage` | 3 | [tags/triage.md](tags/triage.md) |
-| `verification` | 26 | [tags/verification.md](tags/verification.md) |
+| `triage` | 4 | [tags/triage.md](tags/triage.md) |
+| `verification` | 27 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 6 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

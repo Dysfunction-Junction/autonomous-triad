@@ -1,10 +1,11 @@
 # Tag: `verification`
 
-[← index](../REPO_TAGS.md) · 26 files
+[← index](../REPO_TAGS.md) · 27 files
 
 | File | Links | Queries |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | `pyproject.toml`<br>`scripts/repo-tags.mjs` | `what does CI run on a pull request`<br>`is the tag gate enforced in CI` |
+| `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` | `what did SonarCloud find in Autonomous Triad`<br>`which Triad SonarCloud issues are highest priority` |
 | `docs/TRIAD_UPGRADE_SPEC.md` | `docs/TRIAD_V34_UNIFICATION_SPEC.md`<br>`triad/cli/review.py` | `what does v3.4 change about reviews`<br>`how much are tokens meant to drop`<br>`what is the phase order` |
 | `docs/TRIAD_V34_MERGE_MAP.md` | `scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` | `which files diverge between triad and packages/triad`<br>`how is this file regenerated` |
 | `docs/TRIAD_V34_UNIFICATION_SPEC.md` | `docs/TRIAD_UPGRADE_SPEC.md`<br>`scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_MERGE_MAP.md` | `which spec wins when the two disagree`<br>`what evidence backs the plan`<br>`how do the two trees get unified` |
