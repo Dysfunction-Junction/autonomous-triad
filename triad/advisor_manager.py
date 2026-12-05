@@ -93,42 +93,41 @@ def dispatch_allowed(advisor: Dict[str, Any]) -> bool:
     return True
 
 
+def _safe_priority(adv: Dict[str, Any]) -> int:
+    try:
+        val = adv.get("priority")
+        return int(val) if val is not None else 99
+    except (ValueError, TypeError):
+        return 99
+
+
+def _advisor_lane_strength(adv: Dict[str, Any], norm: str) -> float:
+    raw = adv.get("strengths")
+    if not isinstance(raw, dict) or norm not in raw:
+        return 0.5
+    try:
+        return float(raw[norm])
+    except (TypeError, ValueError):
+        name = str(adv.get("name") or "")
+        if name and name not in _STRENGTH_WARNED:
+            print(f"[Triad] non-numeric strength for {name}.{norm}; excluding", file=sys.stderr)
+            _STRENGTH_WARNED.add(name)
+        return 0.0
+
+
 def rank_advisors_for_task(advisors: List[Dict[str, Any]], task: Optional[str] = None) -> List[Dict[str, Any]]:
     """Rank by lane strengths. Missing map = 0.5 then priority. Strength 0 is excluded."""
-    def _safe_priority(adv: Dict[str, Any]) -> int:
-        try:
-            val = adv.get("priority")
-            return int(val) if val is not None else 99
-        except (ValueError, TypeError):
-            return 99
-
     norm = (task or "").strip().lower()
     use_lane = bool(norm) and norm not in ("general", "auto")
-
-    def strength(adv: Dict[str, Any]) -> float:
-        raw = adv.get("strengths")
-        if not isinstance(raw, dict):
-            return 0.5
-        if norm not in raw:
-            return 0.5
-        try:
-            return float(raw[norm])
-        except (TypeError, ValueError):
-            name = str(adv.get("name") or "")
-            if name and name not in _STRENGTH_WARNED:
-                print(f"[Triad] non-numeric strength for {name}.{norm}; excluding", file=sys.stderr)
-                _STRENGTH_WARNED.add(name)
-            return 0.0
 
     scored = []
     for adv in advisors:
         if not use_lane:
             scored.append((0.0, _safe_priority(adv), adv))
             continue
-        score = strength(adv)
-        if score <= 0:
-            continue
-        scored.append((-score, _safe_priority(adv), adv))
+        score = _advisor_lane_strength(adv, norm)
+        if score > 0:
+            scored.append((-score, _safe_priority(adv), adv))
     scored.sort(key=lambda row: (row[0], row[1]))
     return [row[2] for row in scored]
 
@@ -332,18 +331,59 @@ def build_advisor_prompt(prompt: str, context: Optional[str] = None, diff: Optio
         return f"{system_preamble}\nQUERY:\n{prompt}\n\nCONTEXT:\n{context or ''}\n"
 
 
+def _adv_list(d: Any) -> List[Any]:
+    v = d.get("advisors") if isinstance(d, dict) else None
+    return v if isinstance(v, list) else []
+
+
+def _adv_name(a: Any) -> str:
+    return str(a.get("name") or "").lower() if isinstance(a, dict) else ""
+
+
+def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Dict[str, str], index_by_canon: Dict[str, int]) -> None:
+    for adv in _adv_list(o_data):
+        if not isinstance(adv, dict):
+            continue
+        n = _adv_name(adv)
+        if not n:
+            continue
+        canon = alias_to_canon.get(n)
+        if canon:
+            base = data["advisors"][index_by_canon[canon]]
+            merged = dict(base)
+            for key, value in adv.items():
+                if key != "name":
+                    merged[key] = value
+            merged["name"] = base.get("name")
+            data["advisors"][index_by_canon[canon]] = merged
+            continue
+        data["advisors"].append(adv)
+        alias_to_canon[n] = n
+        index_by_canon[n] = len(data["advisors"]) - 1
+
+
+def _index_base_advisors(advisors: List[Any]) -> Tuple[Dict[str, str], Dict[str, int]]:
+    alias_to_canon: Dict[str, str] = {}
+    index_by_canon: Dict[str, int] = {}
+    for i, adv in enumerate(advisors):
+        canon = _adv_name(adv)
+        if not canon:
+            continue
+        alias_to_canon[canon] = canon
+        for alias in adv.get("aliases") or []:
+            alias_to_canon[str(alias).lower()] = canon
+        index_by_canon[canon] = i
+    return alias_to_canon, index_by_canon
+
+
 def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay: bool = True) -> Dict[str, Any]:
     """Load advisor configuration JSON from disk, merging local overlay if present."""
     path = Path(config_path).resolve() if config_path else DEFAULT_CONFIG_PATH
     if not path.exists():
-        data = {"advisors": []}
+        data: Dict[str, Any] = {"advisors": []}
     else:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             data = json.load(f)
-
-    def _adv_list(d):
-        v = d.get("advisors") if isinstance(d, dict) else None
-        return v if isinstance(v, list) else []
 
     if not isinstance(data, dict):
         raise ValueError(f"Invalid advisor configuration JSON in {path}: expected root object")
@@ -352,26 +392,12 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
     if not include_overlay or os.environ.get("TRIAD_NO_OVERLAY") == "1":
         return data
 
-    # State dir first, then the two historical overlay paths.
     overlay_candidates = [
         state_dir() / _ADVISORS_LOCAL_FILENAME,
         Path.home() / _AGENTS_DIRNAME / "triad" / _ADVISORS_LOCAL_FILENAME,
         Path.home() / _AGENTS_DIRNAME / _ADVISORS_LOCAL_FILENAME,
     ]
-
-    def _nm(a):
-        return str(a.get("name") or "").lower() if isinstance(a, dict) else ""
-
-    alias_to_canon: Dict[str, str] = {}
-    index_by_canon: Dict[str, int] = {}
-    for i, adv in enumerate(data["advisors"]):
-        canon = _nm(adv)
-        if not canon:
-            continue
-        alias_to_canon[canon] = canon
-        for alias in adv.get("aliases") or []:
-            alias_to_canon[str(alias).lower()] = canon
-        index_by_canon[canon] = i
+    alias_to_canon, index_by_canon = _index_base_advisors(data["advisors"])
 
     for o in dict.fromkeys(c.resolve() for c in overlay_candidates if c.exists()):
         if o == path or not o.is_file():
@@ -380,26 +406,7 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
             o_data = json.loads(o.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
-        for adv in _adv_list(o_data):
-            if not isinstance(adv, dict):
-                continue
-            n = _nm(adv)
-            if not n:
-                continue
-            canon = alias_to_canon.get(n)
-            if canon:
-                # An overlay named by alias updates the canonical advisor instead of adding a second one.
-                base = data["advisors"][index_by_canon[canon]]
-                merged = dict(base)
-                for key, value in adv.items():
-                    if key != "name":
-                        merged[key] = value
-                merged["name"] = base.get("name")
-                data["advisors"][index_by_canon[canon]] = merged
-                continue
-            data["advisors"].append(adv)
-            alias_to_canon[n] = n
-            index_by_canon[n] = len(data["advisors"]) - 1
+        _merge_overlay_entries(data, o_data, alias_to_canon, index_by_canon)
     return data
 
 
@@ -496,6 +503,20 @@ def expand_env_value(key: str, value: str) -> str:
     return str(expand_path(value))
 
 
+def _resolve_env_binary_override(name: str) -> Optional[str]:
+    if not name:
+        return None
+    env_names = ["TRIAD_AGY_PATH"] if name == "antigravity" else []
+    env_names.append(f"TRIAD_{name.upper()}_PATH")
+    for env_var in env_names:
+        env_override = os.environ.get(env_var, "").strip()
+        if env_override:
+            res_env = _resolve_one(env_override)
+            if res_env:
+                return res_env
+    return None
+
+
 def resolve_binary(binary_path: str, fallback_binary: Optional[str] = None, advisor_name: Optional[str] = None) -> str:
     """
     Resolve an advisor executable with strict precedence:
@@ -515,40 +536,23 @@ def resolve_binary(binary_path: str, fallback_binary: Optional[str] = None, advi
         "hermes": HERMES_PATH,
     }
 
-    # 1. Explicit environment override. Antigravity's historical variable is TRIAD_AGY_PATH.
-    if name:
-        env_names = []
-        if name == "antigravity":
-            env_names.append("TRIAD_AGY_PATH")
-        env_names.append(f"TRIAD_{name.upper()}_PATH")
-        for env_var in env_names:
-            env_override = os.environ.get(env_var, "").strip()
-            if env_override:
-                res_env = _resolve_one(env_override)
-                if res_env:
-                    return res_env
-
-    # 2. Configured binary_path
+    res_env = _resolve_env_binary_override(name)
+    if res_env:
+        return res_env
     if binary_path:
         res_cfg = _resolve_one(binary_path)
         if res_cfg:
             return res_cfg
-
-    # 3. Discovered / canonical default binary
     if name in canonical_map:
-        canon = canonical_map[name]
         try:
-            if canon.exists():
-                return str(canon)
+            if canonical_map[name].exists():
+                return str(canonical_map[name])
         except OSError:
             pass
-
-    # 4. Fallback binary
     if fallback_binary:
         res_fallback = _resolve_one(fallback_binary)
         if res_fallback:
             return res_fallback
-
     return binary_path
 
 
@@ -638,149 +642,121 @@ def _execute_openai_http_advisor(
         return f"[Error calling {display_name}: {exc}]"
 
 
-def _execute_single_advisor_raw(
-    advisor: Dict[str, Any],
-    prompt: str,
-    context: Optional[str] = None,
-    diff: Optional[str] = None,
-    mode: str = "general",
-    timeout: int = 120,
-    *,
-    task: Optional[str] = None,
-) -> str:
-    """Execute a single advisor using its declared configuration."""
-    advisor = effective_advisor(advisor)
-    if advisor.get("transport") == "openai_http":
-        return _execute_openai_http_advisor(advisor, prompt, context, diff, mode, timeout)
-    raw_bin = advisor.get("binary_path", "")
-    fallback_bin = advisor.get("fallback_binary")
-    # The Ollama override keeps the canonical name "llama" for circuit keys.
-    # Binary lookup must still use the ollama map, not llama-server.
-    resolve_name = advisor.get("name")
-    if str(fallback_bin or "").lower() == "ollama":
-        resolve_name = "ollama"
-    bin_path = resolve_binary(raw_bin, fallback_bin, advisor_name=resolve_name)
+def _write_temp_prompt_file(full_prompt: str) -> str:
+    prompt_fd, temp_prompt_path = tempfile.mkstemp(suffix=".txt", prefix="triad_prompt_")
+    try:
+        os.write(prompt_fd, full_prompt.encode("utf-8"))
+    finally:
+        os.close(prompt_fd)
+    try:
+        os.chmod(temp_prompt_path, 0o600)
+    except OSError:
+        pass
+    return temp_prompt_path
 
-    full_prompt = build_advisor_prompt(prompt, context=context, diff=diff, mode=mode)
-    flags = list(advisor.get("execution_flags", []))
-    input_mode = str(advisor.get("input_mode", "stdin") or "stdin").strip().lower()
-    output_mode = advisor.get("output_mode", "stdout")
-    advisor_name = advisor.get("name", "unknown")
-    display_name = advisor.get("display_name", advisor_name)
 
-    if input_mode not in ("stdin", "arg", "file"):
-        return f"[Error: unrecognized input_mode '{input_mode}']"
-
-    temp_out_path = None
-    temp_prompt_path = None
-    if output_mode == "file":
-        temp_fd, temp_out_path = tempfile.mkstemp(suffix=".txt")
-        os.close(temp_fd)
-
-    # Pre-substitute static configuration placeholders for exact length calculations
-    empty_mcp_str = str(DEFAULT_EMPTY_MCP)
-    triad_dir_str = str(TRIAD_DIR)
-    base_flags = [f.replace("{empty_mcp}", empty_mcp_str).replace("{triad_dir}", triad_dir_str) for f in flags]
-
-    # Guard against Windows CreateProcess 32k argv limit and cmd.exe script injection hazards
-    prompt_arg = full_prompt
-    resolved_bin = shutil.which(bin_path) or bin_path
-
-    if input_mode == "file":
-        prompt_fd, temp_prompt_path = tempfile.mkstemp(suffix=".txt", prefix="triad_prompt_")
+def _unlink_if_exists(path: Optional[str]) -> None:
+    if path and os.path.exists(path):
         try:
-            os.write(prompt_fd, full_prompt.encode("utf-8"))
-        finally:
-            os.close(prompt_fd)
-        try:
-            os.chmod(temp_prompt_path, 0o600)
-        except OSError:
+            os.remove(path)
+        except Exception:
             pass
 
-    if input_mode in ("arg", "file") and os.name == "nt":
-        is_batch = str(resolved_bin).lower().endswith((".cmd", ".bat"))
-        if is_batch and input_mode == "arg":
-            # Check for shell metacharacters that cause argument injection in cmd.exe (BatBadBut)
-            cmd_meta = ('&', '|', '<', '>', '^', '%', '"', '\n', '\r')
-            if any(c in prompt_arg for c in cmd_meta):
-                if temp_out_path and os.path.exists(temp_out_path):
-                    os.unlink(temp_out_path)
-                if temp_prompt_path and os.path.exists(temp_prompt_path):
-                    os.unlink(temp_prompt_path)
-                return f"[Error: Advisor binary {bin_path} is a Windows batch script (.cmd/.bat). Passing prompts containing shell metacharacters via cmd.exe argv is unsafe; configure input_mode: stdin or use a native .exe binary]"
-            cmd_limit = 7500
-        else:
-            cmd_limit = 30000
 
-        preview_out = temp_out_path or str(Path.home() / "AppData" / "Local" / "Temp" / "triad_preview_out.txt")
-        preview_prompt = temp_prompt_path or str(Path.home() / "AppData" / "Local" / "Temp" / "triad_preview_prompt.txt")
-        preview_flags = []
-        for f in base_flags:
-            f = f.replace(_OUTPUT_FILE_PLACEHOLDER, preview_out)
-            if input_mode == "arg":
-                f = f.replace(_PROMPT_PLACEHOLDER, prompt_arg)
-            elif input_mode == "file":
-                f = f.replace("{prompt_file}", preview_prompt).replace(
-                    "{prompt_dir}", str(Path(preview_prompt).parent)
-                )
-            preview_flags.append(f)
-        cmd_preview = [resolved_bin] + preview_flags
-        try:
-            expanded_len = len(subprocess.list2cmdline(cmd_preview))
-        except Exception:
-            expanded_len = (len(prompt_arg) if input_mode == "arg" else len(preview_prompt)) + 2000
-
-        if expanded_len > cmd_limit:
-            if mode in ("review_diff", "gate") or diff or input_mode == "file":
-                if temp_out_path and os.path.exists(temp_out_path):
-                    os.unlink(temp_out_path)
-                if temp_prompt_path and os.path.exists(temp_prompt_path):
-                    os.unlink(temp_prompt_path)
-                return f"[Error: command line ({expanded_len} chars) exceeds Windows argv limit ({cmd_limit}); advisor cannot review full diff safely]"
-
-            # Shrink iteratively until expanded length fits safely (arg mode only)
-            mark = (" ... [Context truncated for CLI length limits] ... " if is_batch
-                    else "\n\n... [Context truncated for CLI command-line length limits] ...\n\n")
-            overshoot = expanded_len - cmd_limit
-            n = min(len(prompt_arg), max(200, len(prompt_arg) - overshoot - 500))
-            fitted = False
-            while n >= 200:
-                half = n // 2
-                cand = prompt_arg[:half] + mark + prompt_arg[-half:]
-                cand_preview = [resolved_bin] + [f.replace(_OUTPUT_FILE_PLACEHOLDER, preview_out).replace(_PROMPT_PLACEHOLDER, cand) for f in base_flags]
-                try:
-                    cand_len = len(subprocess.list2cmdline(cand_preview))
-                except Exception:
-                    cand_len = len(cand) + 2000
-                if cand_len <= cmd_limit:
-                    prompt_arg = cand
-                    fitted = True
-                    break
-                overshoot = cand_len - cmd_limit
-                n = max(100, n - overshoot - 200)
-
-            if not fitted:
-                if temp_out_path and os.path.exists(temp_out_path):
-                    os.unlink(temp_out_path)
-                if temp_prompt_path and os.path.exists(temp_prompt_path):
-                    os.unlink(temp_prompt_path)
-                return f"[Error: Prompt and flags ({expanded_len} chars) exceed Windows argv limit ({cmd_limit}) even after context truncation]"
-
-    # Parameter interpolation for flags
-    resolved_flags = []
+def _interpolate_flags(
+    base_flags: List[str],
+    input_mode: str,
+    prompt_arg: str,
+    out_path: Optional[str],
+    prompt_path: Optional[str],
+) -> List[str]:
+    resolved: List[str] = []
     for flag in base_flags:
-        if temp_out_path:
-            flag = flag.replace(_OUTPUT_FILE_PLACEHOLDER, temp_out_path)
+        if out_path:
+            flag = flag.replace(_OUTPUT_FILE_PLACEHOLDER, out_path)
         if input_mode == "arg":
             flag = flag.replace(_PROMPT_PLACEHOLDER, prompt_arg)
-        elif input_mode == "file" and temp_prompt_path:
-            flag = flag.replace("{prompt_file}", temp_prompt_path).replace(
-                "{prompt_dir}", str(Path(temp_prompt_path).parent)
+        elif input_mode == "file" and prompt_path:
+            flag = flag.replace("{prompt_file}", prompt_path).replace("{prompt_dir}", str(Path(prompt_path).parent))
+        resolved.append(flag)
+    return resolved
+
+
+def _measure_cmdline_len(resolved_bin: str, flags: List[str], fallback_len: int) -> int:
+    try:
+        return len(subprocess.list2cmdline([resolved_bin] + flags))
+    except Exception:
+        return fallback_len + 2000
+
+
+def _shrink_prompt_to_argv_limit(
+    resolved_bin: str,
+    base_flags: List[str],
+    prompt_arg: str,
+    preview_out: str,
+    preview_prompt: str,
+    expanded_len: int,
+    cmd_limit: int,
+    is_batch: bool,
+) -> tuple[str, Optional[str]]:
+    mark = (
+        " ... [Context truncated for CLI length limits] ... "
+        if is_batch
+        else "\n\n... [Context truncated for CLI command-line length limits] ...\n\n"
+    )
+    n = min(len(prompt_arg), max(200, len(prompt_arg) - (expanded_len - cmd_limit) - 500))
+    while n >= 200:
+        half = n // 2
+        cand = prompt_arg[:half] + mark + prompt_arg[-half:]
+        cand_flags = _interpolate_flags(base_flags, "arg", cand, preview_out, preview_prompt)
+        cand_len = _measure_cmdline_len(resolved_bin, cand_flags, len(cand))
+        if cand_len <= cmd_limit:
+            return cand, None
+        n = max(100, n - (cand_len - cmd_limit) - 200)
+    return prompt_arg, f"[Error: Prompt and flags ({expanded_len} chars) exceed Windows argv limit ({cmd_limit}) even after context truncation]"
+
+
+def _fit_windows_argv_limit(
+    resolved_bin: str,
+    bin_path: str,
+    base_flags: List[str],
+    input_mode: str,
+    prompt_arg: str,
+    temp_out_path: Optional[str],
+    temp_prompt_path: Optional[str],
+    mode: str,
+    diff: Optional[str],
+) -> tuple[str, Optional[str]]:
+    if not (input_mode in ("arg", "file") and os.name == "nt"):
+        return prompt_arg, None
+    is_batch = str(resolved_bin).lower().endswith((".cmd", ".bat"))
+    if is_batch and input_mode == "arg":
+        if any(c in prompt_arg for c in ('&', '|', '<', '>', '^', '%', '"', '\n', '\r')):
+            return prompt_arg, (
+                f"[Error: Advisor binary {bin_path} is a Windows batch script (.cmd/.bat). Passing prompts containing "
+                "shell metacharacters via cmd.exe argv is unsafe; configure input_mode: stdin or use a native .exe binary]"
             )
-        resolved_flags.append(flag)
+        cmd_limit = 7500
+    else:
+        cmd_limit = 30000
 
-    cmd = [resolved_bin] + resolved_flags
+    preview_out = temp_out_path or str(Path.home() / "AppData" / "Local" / "Temp" / "triad_preview_out.txt")
+    preview_prompt = temp_prompt_path or str(Path.home() / "AppData" / "Local" / "Temp" / "triad_preview_prompt.txt")
+    preview_flags = _interpolate_flags(base_flags, input_mode, prompt_arg, preview_out, preview_prompt)
+    expanded_len = _measure_cmdline_len(
+        resolved_bin, preview_flags, len(prompt_arg) if input_mode == "arg" else len(preview_prompt)
+    )
+    if expanded_len <= cmd_limit:
+        return prompt_arg, None
+    if mode in ("review_diff", "gate") or diff or input_mode == "file":
+        return prompt_arg, f"[Error: command line ({expanded_len} chars) exceeds Windows argv limit ({cmd_limit}); advisor cannot review full diff safely]"
 
+    return _shrink_prompt_to_argv_limit(
+        resolved_bin, base_flags, prompt_arg, preview_out, preview_prompt, expanded_len, cmd_limit, is_batch
+    )
+
+
+def _build_advisor_env(advisor: Dict[str, Any], task: Optional[str]) -> Dict[str, str]:
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     if task:
@@ -793,11 +769,86 @@ def _execute_single_advisor_raw(
         allow = os.environ.get("TRIAD_GROK_ALLOW_API_KEY", "").strip().lower()
         if allow not in ("1", "true", "yes", "on"):
             env.pop("XAI_API_KEY", None)
+    return env
 
+
+def _read_advisor_output(output_mode: str, temp_out_path: Optional[str], stdout: str) -> str:
+    output = ""
+    if output_mode == "file" and temp_out_path and os.path.exists(temp_out_path):
+        try:
+            with open(temp_out_path, "r", encoding="utf-8", errors="replace") as f:
+                output = f.read().strip()
+        except Exception:
+            output = ""
+    return output or stdout.strip()
+
+
+def _strip_codex_envelope(output: str) -> str:
+    clean_lines = []
+    capture = False
+    for line in output.splitlines():
+        if line.strip() == "codex":
+            capture = True
+            continue
+        if "tokens used" in line:
+            capture = False
+            continue
+        if capture:
+            clean_lines.append(line)
+    parsed = "\n".join(clean_lines).strip()
+    return parsed or output
+
+
+def _clean_advisor_output(advisor_name: str, output_mode: str, output: str) -> str:
+    lower_name = advisor_name.lower()
+    if lower_name == "claude":
+        clean_lines = [
+            line for line in output.splitlines()
+            if "Permission allow rule" not in line and "Warning: no stdin data received" not in line
+        ]
+        return "\n".join(clean_lines).strip()
+    if lower_name == "codex" and output_mode != "file":
+        return _strip_codex_envelope(output)
+    return output
+
+
+def _format_nonzero_advisor_exit(
+    returncode: int,
+    output: str,
+    stderr: str,
+    advisor_name: str,
+    display_name: str,
+    mode: str,
+    full_prompt: str,
+    started: float,
+) -> str:
+    err_msg = stderr.strip() or output
+    err_lines = [l.strip().lower() for l in stderr.splitlines() if l.strip()][:5]
+    out_lines = [l.strip().lower() for l in output.splitlines() if l.strip()][:5]
+    is_limit = any(any(marker in line for marker in LIMIT_MARKERS) for line in err_lines + out_lines)
+    if is_limit:
+        record_advisor_call(advisor_name, mode, time.monotonic() - started, "limit", len(full_prompt))
+        return f"[{display_name} Session Limit]: {output or err_msg}"
+    record_advisor_call(advisor_name, mode, time.monotonic() - started, "error", len(full_prompt))
+    return f"[Error from {display_name} (exit code {returncode})]: {err_msg}"
+
+
+def _spawn_and_wait_advisor(
+    cmd: List[str],
+    env: Dict[str, str],
+    input_mode: str,
+    output_mode: str,
+    full_prompt: str,
+    temp_out_path: Optional[str],
+    advisor_name: str,
+    display_name: str,
+    mode: str,
+    timeout: int,
+) -> str:
     started = time.monotonic()
     proc = None
     try:
-        popen_kwargs = {
+        popen_kwargs: Dict[str, Any] = {
             "stdin": subprocess.PIPE if input_mode == "stdin" else None,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -809,65 +860,15 @@ def _execute_single_advisor_raw(
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, **popen_kwargs)
-
-        stdin_data = full_prompt if input_mode == "stdin" else None
-        stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout)
-
-        # Output collection
-        output = ""
-        if output_mode == "file" and temp_out_path and os.path.exists(temp_out_path):
-            try:
-                with open(temp_out_path, "r", encoding="utf-8", errors="replace") as f:
-                    output = f.read().strip()
-            except Exception:
-                output = ""
-
-        if not output:
-            output = stdout.strip()
-
-        # Handle process exit codes
+        stdout, stderr = proc.communicate(input=full_prompt if input_mode == "stdin" else None, timeout=timeout)
+        output = _read_advisor_output(output_mode, temp_out_path, stdout)
         if proc.returncode != 0:
-            err_msg = stderr.strip() or output
-            # Inspect first ~5 non-empty lines of stderr and output for authoritative limit notices
-            # (handles warning lines like Node deprecation warnings preceding limit notices)
-            err_lines = [l.strip().lower() for l in stderr.splitlines() if l.strip()][:5]
-            out_lines = [l.strip().lower() for l in output.splitlines() if l.strip()][:5]
-            checked_lines = err_lines + out_lines
-            is_limit = any(any(marker in line for marker in LIMIT_MARKERS) for line in checked_lines)
-            if is_limit:
-                record_advisor_call(advisor_name, mode, time.monotonic() - started, "limit", len(full_prompt))
-                return f"[{display_name} Session Limit]: {output or err_msg}"
-            record_advisor_call(advisor_name, mode, time.monotonic() - started, "error", len(full_prompt))
-            return f"[Error from {display_name} (exit code {proc.returncode})]: {err_msg}"
-
-        # Advisor-specific cleaning
-        if advisor_name.lower() == "claude":
-            clean_lines = []
-            for line in output.splitlines():
-                if "Permission allow rule" in line or "Warning: no stdin data received" in line:
-                    continue
-                clean_lines.append(line)
-            output = "\n".join(clean_lines).strip()
-
-        elif advisor_name.lower() == "codex" and not output_mode == "file":
-            clean_lines = []
-            capture = False
-            for line in output.splitlines():
-                if line.strip() == "codex":
-                    capture = True
-                    continue
-                if "tokens used" in line:
-                    capture = False
-                    continue
-                if capture:
-                    clean_lines.append(line)
-            parsed = "\n".join(clean_lines).strip()
-            if parsed:
-                output = parsed
-
+            return _format_nonzero_advisor_exit(
+                proc.returncode, output, stderr, advisor_name, display_name, mode, full_prompt, started
+            )
+        output = _clean_advisor_output(advisor_name, output_mode, output)
         record_advisor_call(advisor_name, mode, time.monotonic() - started, "ok" if output else "empty", len(full_prompt))
         return output
-
     except subprocess.TimeoutExpired:
         if proc:
             kill_process_tree(proc.pid)
@@ -884,16 +885,61 @@ def _execute_single_advisor_raw(
                 kill_process_tree(proc.pid)
             except Exception:
                 pass
-        if temp_out_path and os.path.exists(temp_out_path):
-            try:
-                os.remove(temp_out_path)
-            except Exception:
-                pass
-        if temp_prompt_path and os.path.exists(temp_prompt_path):
-            try:
-                os.remove(temp_prompt_path)
-            except Exception:
-                pass
+
+
+def _execute_single_advisor_raw(
+    advisor: Dict[str, Any],
+    prompt: str,
+    context: Optional[str] = None,
+    diff: Optional[str] = None,
+    mode: str = "general",
+    timeout: int = 120,
+    *,
+    task: Optional[str] = None,
+) -> str:
+    """Execute a single advisor using its declared configuration."""
+    advisor = effective_advisor(advisor)
+    if advisor.get("transport") == "openai_http":
+        return _execute_openai_http_advisor(advisor, prompt, context, diff, mode, timeout)
+    fallback_bin = advisor.get("fallback_binary")
+    resolve_name = "ollama" if str(fallback_bin or "").lower() == "ollama" else advisor.get("name")
+    bin_path = resolve_binary(advisor.get("binary_path", ""), fallback_bin, advisor_name=resolve_name)
+
+    full_prompt = build_advisor_prompt(prompt, context=context, diff=diff, mode=mode)
+    input_mode = str(advisor.get("input_mode", "stdin") or "stdin").strip().lower()
+    output_mode = advisor.get("output_mode", "stdout")
+    advisor_name = advisor.get("name", "unknown")
+    display_name = advisor.get("display_name", advisor_name)
+
+    if input_mode not in ("stdin", "arg", "file"):
+        return f"[Error: unrecognized input_mode '{input_mode}']"
+
+    temp_out_path = None
+    if output_mode == "file":
+        temp_fd, temp_out_path = tempfile.mkstemp(suffix=".txt")
+        os.close(temp_fd)
+
+    base_flags = [
+        f.replace("{empty_mcp}", str(DEFAULT_EMPTY_MCP)).replace("{triad_dir}", str(TRIAD_DIR))
+        for f in list(advisor.get("execution_flags", []))
+    ]
+    resolved_bin = shutil.which(bin_path) or bin_path
+    temp_prompt_path = _write_temp_prompt_file(full_prompt) if input_mode == "file" else None
+
+    try:
+        prompt_arg, argv_err = _fit_windows_argv_limit(
+            resolved_bin, bin_path, base_flags, input_mode, full_prompt, temp_out_path, temp_prompt_path, mode, diff
+        )
+        if argv_err is not None:
+            return argv_err
+        cmd = [resolved_bin] + _interpolate_flags(base_flags, input_mode, prompt_arg, temp_out_path, temp_prompt_path)
+        env = _build_advisor_env(advisor, task)
+        return _spawn_and_wait_advisor(
+            cmd, env, input_mode, output_mode, full_prompt, temp_out_path, advisor_name, display_name, mode, timeout
+        )
+    finally:
+        _unlink_if_exists(temp_out_path)
+        _unlink_if_exists(temp_prompt_path)
 
 
 class SessionSlotUnavailable(TimeoutError):
@@ -936,14 +982,49 @@ class ModelSessionLimiter:
             import fcntl
             fcntl.flock(fd, fcntl.LOCK_UN)
 
+    def _try_acquire_any_slot(self) -> Tuple[Optional[int], int, int, int, Optional[BaseException]]:
+        open_failures = 0
+        lock_failures = 0
+        open_error: Optional[BaseException] = None
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        for idx in range(self.max_concurrent):
+            slot_path = self._slot_dir / f"slot_{idx}.lock"
+            try:
+                fd = os.open(str(slot_path), flags, 0o600)
+            except OSError as exc:
+                open_failures += 1
+                open_error = exc
+                continue
+            try:
+                self._lock_slot(fd)
+                return fd, idx, open_failures, lock_failures, open_error
+            except (OSError, IOError):
+                lock_failures += 1
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+        return None, -1, open_failures, lock_failures, open_error
+
+    @staticmethod
+    def _release_slot_fd(self_ref, slot_fd: Optional[int]) -> None:
+        if slot_fd is None:
+            return
+        try:
+            self_ref._unlock_slot(slot_fd)
+        except Exception:
+            pass
+        try:
+            os.close(slot_fd)
+        except Exception:
+            pass
+
     @contextmanager
     def acquire(self, timeout: Optional[float] = None) -> Generator[int, None, None]:
         wait_timeout = timeout if timeout is not None else self.timeout
         start_time = time.monotonic()
 
-        # 1. Intra-process acquisition
-        acquired_sem = self._thread_semaphore.acquire(timeout=wait_timeout)
-        if not acquired_sem:
+        if not self._thread_semaphore.acquire(timeout=wait_timeout):
             raise SessionSlotUnavailable("Timed out waiting for intra-process model session slot")
 
         slot_fd = None
@@ -952,68 +1033,25 @@ class ModelSessionLimiter:
             try:
                 self._slot_dir.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
-                raise SessionSlotUnavailable(
-                    f"Could not create session slot dir {self._slot_dir}: {exc}"
-                ) from exc
+                raise SessionSlotUnavailable(f"Could not create session slot dir {self._slot_dir}: {exc}") from exc
             deadline = start_time + wait_timeout
 
-            # 2. Inter-process slot acquisition
             while slot_fd is None:
-                open_failures = 0
-                lock_failures = 0
-                open_error: Optional[BaseException] = None
-                for idx in range(self.max_concurrent):
-                    slot_path = self._slot_dir / f"slot_{idx}.lock"
-                    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-                    try:
-                        fd = os.open(str(slot_path), flags, 0o600)
-                    except OSError as exc:
-                        open_failures += 1
-                        open_error = exc
-                        continue
-
-                    try:
-                        self._lock_slot(fd)
-                        slot_fd = fd
-                        slot_idx = idx
-                        break
-                    except (OSError, IOError):
-                        lock_failures += 1
-                        try:
-                            os.close(fd)
-                        except Exception:
-                            pass
-
+                slot_fd, slot_idx, open_failures, lock_failures, open_error = self._try_acquire_any_slot()
                 if slot_fd is not None:
                     break
-
                 if open_failures == self.max_concurrent and lock_failures == 0:
-                    raise SessionSlotUnavailable(
-                        f"Could not open model session slots in {self._slot_dir}: {open_error}"
-                    )
-
+                    raise SessionSlotUnavailable(f"Could not open model session slots in {self._slot_dir}: {open_error}")
                 if time.monotonic() >= deadline:
                     raise SessionSlotUnavailable("Timed out waiting for inter-process model session slot")
                 if not getattr(self, "_announced_wait", False):
-                    print(
-                        "[Triad] Waiting for a model session slot (2 live calls max). This wait is not a model failure.",
-                        file=sys.stderr,
-                    )
+                    print("[Triad] Waiting for a model session slot (2 live calls max). This wait is not a model failure.", file=sys.stderr)
                     self._announced_wait = True
                 time.sleep(0.05)
 
             yield slot_idx
-
         finally:
-            if slot_fd is not None:
-                try:
-                    self._unlock_slot(slot_fd)
-                except Exception:
-                    pass
-                try:
-                    os.close(slot_fd)
-                except Exception:
-                    pass
+            self._release_slot_fd(self, slot_fd)
             self._thread_semaphore.release()
 
     def __enter__(self):
@@ -1068,6 +1106,57 @@ def _advisor_model_signature(advisor: Dict[str, Any]) -> str:
     )
 
 
+def _lookup_cached_advisor_response(
+    advisor: Dict[str, Any],
+    adv_name: str,
+    mode: str,
+    task: Optional[str],
+    prompt: str,
+    diff: Optional[str],
+    context: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        try:
+            from triad.egress import sanitize_egress
+            from triad.response_cache import cache_enabled, get_cached_response, make_cache_key
+        except ImportError:
+            from egress import sanitize_egress
+            from response_cache import cache_enabled, get_cached_response, make_cache_key
+        if not cache_enabled():
+            return None, None
+        repo_head = _resolve_cache_repo_head()
+        if not repo_head:
+            return None, None
+        cache_key = make_cache_key(
+            adv_name,
+            mode,
+            task,
+            sanitize_egress(prompt or ""),
+            diff=strip_diff_bloat(sanitize_egress(diff)) if diff else None,
+            context=sanitize_egress(context) if context else None,
+            repo_head=repo_head,
+            model_sig=_advisor_model_signature(advisor),
+        )
+        return cache_key, get_cached_response(cache_key)
+    except Exception:
+        return None, None
+
+
+def _store_cached_advisor_response(cache_key: Optional[str], result: str, adv_name: str, mode: str) -> None:
+    if not cache_key or is_failed_advisor_response(result):
+        return
+    if mode in _VERDICT_CACHE_MODES and not is_approved_verdict(result):
+        return
+    try:
+        try:
+            from triad.response_cache import put_cached_response
+        except ImportError:
+            from response_cache import put_cached_response
+        put_cached_response(cache_key, result, advisor=adv_name)
+    except Exception:
+        pass
+
+
 def _execute_single_advisor(
     advisor: Dict[str, Any],
     prompt: str,
@@ -1080,13 +1169,8 @@ def _execute_single_advisor(
     task: Optional[str] = None,
     use_cache: bool = True,
 ) -> str:
-    # Mock/test advisors are hermetic and must not consume the two live session slots.
-    # Named `_is_test` so it does not shadow the module-level is_test_advisor() helper.
     adv_name = str(advisor.get("name", "")).lower()
-    _is_test = (
-        str(advisor.get("role", "")).lower() == "test"
-        or adv_name == "mock"
-    )
+    _is_test = str(advisor.get("role", "")).lower() == "test" or adv_name == "mock"
     cache_key: Optional[str] = None
     if _is_test:
         start_time = time.time()
@@ -1095,60 +1179,139 @@ def _execute_single_advisor(
         )
     else:
         if use_cache:
-            try:
-                try:
-                    from triad.egress import sanitize_egress
-                    from triad.response_cache import cache_enabled, get_cached_response, make_cache_key, put_cached_response
-                except ImportError:
-                    from egress import sanitize_egress
-                    from response_cache import cache_enabled, get_cached_response, make_cache_key, put_cached_response
-                if cache_enabled():
-                    repo_head = _resolve_cache_repo_head()
-                    if repo_head:
-                        cache_key = make_cache_key(
-                            adv_name,
-                            mode,
-                            task,
-                            sanitize_egress(prompt or ""),
-                            diff=strip_diff_bloat(sanitize_egress(diff)) if diff else None,
-                            context=sanitize_egress(context) if context else None,
-                            repo_head=repo_head,
-                            model_sig=_advisor_model_signature(advisor),
-                        )
-                        cached = get_cached_response(cache_key)
-                        if cached is not None:
-                            return cached
-            except Exception:
-                cache_key = None
-
+            cache_key, cached = _lookup_cached_advisor_response(advisor, adv_name, mode, task, prompt, diff, context)
+            if cached is not None:
+                return cached
         try:
-            # Two workers can each run a pair of advisors, so a request may wait
-            # through two full holds before a slot frees.
             slot_budget = (2 * float(timeout)) + 30.0
         except (TypeError, ValueError):
             slot_budget = 270.0
         try:
             with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=slot_budget):
-                # Start the clock after the slot is held so queue time is not an advisor failure.
                 start_time = time.time()
                 result = _execute_single_advisor_raw(
                     advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout
                 )
         except SessionSlotUnavailable as exc:
-            # Do not record a circuit outcome. Slot contention is not an advisor failure.
             return f"[Error: session slot unavailable: {exc}]"
     try:
         _record_circuit_outcome(advisor, result, track_circuit=track_circuit, call_start_time=start_time)
     except Exception:
         pass
-    if not _is_test and cache_key and not is_failed_advisor_response(result):
-        is_unapproved_verdict = mode in _VERDICT_CACHE_MODES and not is_approved_verdict(result)
-        if not is_unapproved_verdict:
-            try:
-                put_cached_response(cache_key, result, advisor=adv_name)
-            except Exception:
-                pass
+    if not _is_test:
+        _store_cached_advisor_response(cache_key, result, adv_name, mode)
     return result
+
+
+def _probe_candidates_readiness(advisors: List[Dict[str, Any]]) -> Dict[str, Tuple[bool, str]]:
+    candidates = [
+        adv for adv in advisors
+        if dispatch_allowed(adv) and not is_circuit_open(str(adv.get("name") or "unknown"))
+    ]
+    ready_map: Dict[str, Tuple[bool, str]] = {}
+    if len(candidates) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=min(len(candidates), 6))
+        try:
+            futs = {str(a.get("name") or "unknown"): pool.submit(advisor_is_ready, a) for a in candidates}
+            deadline = time.monotonic() + 1.5
+            for cname, fut in futs.items():
+                rem = max(0.05, deadline - time.monotonic())
+                try:
+                    ready_map[cname] = fut.result(timeout=rem)
+                except Exception as exc:
+                    ready_map[cname] = (False, f"readiness probe error: {exc}")
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+    elif len(candidates) == 1:
+        cname = str(candidates[0].get("name") or "unknown")
+        ready_map[cname] = advisor_is_ready(candidates[0])
+    return ready_map
+
+
+def _effective_adv_timeout(advisor: Dict[str, Any], timeout: int) -> int:
+    raw_adv_timeout = advisor.get("timeout")
+    if raw_adv_timeout is None or raw_adv_timeout == "":
+        return int(timeout)
+    return min(int(raw_adv_timeout), int(timeout))
+
+
+def _preflight_auto_advisor(
+    adv: Dict[str, Any], ready_map: Dict[str, Tuple[bool, str]], skipped: List[str]
+) -> bool:
+    name = str(adv.get("name") or "unknown")
+    if not dispatch_allowed(adv):
+        skipped.append(f"{name}: dispatch disabled")
+        print(f"[Triad] Skipping {name} (dispatch disabled)", file=sys.stderr)
+        return False
+    if is_circuit_open(name):
+        rem = int(circuit_remaining(name))
+        reason = circuit_reason(name) or "cooldown"
+        skipped.append(f"{name}: circuit open ({reason}, {rem}s left)")
+        print(f"[Triad Circuit] Skipping {name} (open: {reason}, {rem}s remaining)", file=sys.stderr)
+        return False
+    ready, why = ready_map.get(name) or advisor_is_ready(adv)
+    if not ready:
+        skipped.append(f"{name}: {why}")
+        print(f"[Triad Ready] Skipping {name} ({why})", file=sys.stderr)
+        return False
+    return True
+
+
+def _run_auto_failover_advisors(
+    advisors: List[Dict[str, Any]],
+    ready_map: Dict[str, Tuple[bool, str]],
+    prompt: str,
+    context: Optional[str],
+    diff: Optional[str],
+    mode: str,
+    timeout: int,
+    track_circuit: bool,
+    task: Optional[str],
+) -> Tuple[Optional[str], List[str], List[str]]:
+    fail_notes: List[str] = []
+    skipped: List[str] = []
+    for adv in advisors:
+        if not _preflight_auto_advisor(adv, ready_map, skipped):
+            continue
+        name = str(adv.get("name") or "unknown")
+        adv_timeout = _effective_adv_timeout(adv, timeout)
+        res = _execute_single_advisor(adv, prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout, track_circuit=track_circuit, task=task)
+        if not is_failed_advisor_response(res):
+            if fail_notes or skipped:
+                prior = "; ".join(fail_notes + skipped)
+                return f"[Advisor Auto-Failover: Preceding advisors failed ({prior}). Active Advisor: {adv.get('display_name')}]\n\n{res}", fail_notes, skipped
+            return res, fail_notes, skipped
+        fail_notes.append(f"{name}: {' '.join(res.split())[:60]}")
+    return None, fail_notes, skipped
+
+
+def _probe_or_report_open_circuits(
+    advisors: List[Dict[str, Any]],
+    fail_notes: List[str],
+    force_probe: bool,
+    prompt: str,
+    context: Optional[str],
+    diff: Optional[str],
+    mode: str,
+    timeout: int,
+    track_circuit: bool,
+) -> Optional[str]:
+    circuit_skipped = [adv for adv in advisors if is_circuit_open(str(adv.get("name") or "")) and advisor_is_ready(adv)[0]]
+    if not (circuit_skipped and not fail_notes):
+        return None
+    earliest_adv = min(circuit_skipped, key=lambda a: circuit_remaining(str(a.get("name") or "")))
+    name = str(earliest_adv.get("name") or "")
+    if force_probe:
+        print(f"[Triad Circuit Fallback] Force-probing {name} (earliest cooldown)...", file=sys.stderr)
+        res = _execute_single_advisor(earliest_adv, prompt, context=context, diff=diff, mode=mode, timeout=timeout, track_circuit=track_circuit)
+        if not is_failed_advisor_response(res):
+            return f"[Advisor Circuit Fallback: Preceding advisors in cooldown. Active Advisor: {earliest_adv.get('display_name')}]\n\n{res}"
+        fail_notes.append(f"{name} (fallback): {' '.join(res.split())[:60]}")
+        return None
+    rem = int(circuit_remaining(name))
+    reason = circuit_reason(name) or "cooldown"
+    return f"[Error: All ready advisors are in cooldown ({earliest_adv.get('name')}: {reason}, {rem}s remaining)]"
 
 
 def query_configured_advisor(
@@ -1177,87 +1340,19 @@ def query_configured_advisor(
         if not advisors:
             return "[Error: No enabled advisors found in configuration]"
 
-        # Rank advisors dynamically based on task efficiency & model suitability
-        advisors = rank_advisors_for_task(advisors, task=task)
-        advisors = [adv for adv in advisors if not is_interactive_advisor(adv)]
+        advisors = [adv for adv in rank_advisors_for_task(advisors, task=task) if not is_interactive_advisor(adv)]
+        ready_map = _probe_candidates_readiness(advisors)
+        answer, fail_notes, skipped = _run_auto_failover_advisors(
+            advisors, ready_map, prompt, context, diff, mode, timeout, track_circuit, task
+        )
+        if answer is not None:
+            return answer
 
-        # Phase 5.2: Probe readiness concurrently for all eligible candidates before dispatch.
-        candidates_to_probe = []
-        for adv in advisors:
-            name = str(adv.get("name") or "unknown")
-            if dispatch_allowed(adv) and not is_circuit_open(name):
-                candidates_to_probe.append(adv)
-
-        ready_map: Dict[str, Tuple[bool, str]] = {}
-        if len(candidates_to_probe) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            pool = ThreadPoolExecutor(max_workers=min(len(candidates_to_probe), 6))
-            try:
-                futs = {str(a.get("name") or "unknown"): pool.submit(advisor_is_ready, a) for a in candidates_to_probe}
-                deadline = time.monotonic() + 1.5
-                for cname, fut in futs.items():
-                    rem = max(0.05, deadline - time.monotonic())
-                    try:
-                        ready_map[cname] = fut.result(timeout=rem)
-                    except Exception as exc:
-                        ready_map[cname] = (False, f"readiness probe error: {exc}")
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
-        elif len(candidates_to_probe) == 1:
-            cname = str(candidates_to_probe[0].get("name") or "unknown")
-            ready_map[cname] = advisor_is_ready(candidates_to_probe[0])
-
-        fail_notes = []
-        skipped = []
-        for adv in advisors:
-            name = str(adv.get("name") or "unknown")
-            if not dispatch_allowed(adv):
-                skipped.append(f"{name}: dispatch disabled")
-                print(f"[Triad] Skipping {name} (dispatch disabled)", file=sys.stderr)
-                continue
-            if is_circuit_open(name):
-                rem = int(circuit_remaining(name))
-                reason = circuit_reason(name) or "cooldown"
-                skipped.append(f"{name}: circuit open ({reason}, {rem}s left)")
-                print(f"[Triad Circuit] Skipping {name} (open: {reason}, {rem}s remaining)", file=sys.stderr)
-                continue
-            ready, why = ready_map.get(name) or advisor_is_ready(adv)
-            if not ready:
-                skipped.append(f"{name}: {why}")
-                print(f"[Triad Ready] Skipping {name} ({why})", file=sys.stderr)
-                continue
-            raw_adv_timeout = adv.get("timeout")
-            if raw_adv_timeout is None or raw_adv_timeout == "":
-                adv_timeout = int(timeout)
-            else:
-                adv_timeout = min(int(raw_adv_timeout), int(timeout))
-            res = _execute_single_advisor(adv, prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout, track_circuit=track_circuit, task=task)
-            if not is_failed_advisor_response(res):
-                if fail_notes or skipped:
-                    prior = "; ".join(fail_notes + skipped)
-                    header = f"[Advisor Auto-Failover: Preceding advisors failed ({prior}). Active Advisor: {adv.get('display_name')}]\n\n"
-                    return header + res
-                return res
-            fail_notes.append(f"{name}: {' '.join(res.split())[:60]}")
-
-        # Circuit protection: if every ready advisor was skipped by an open circuit,
-        # respect the cooldown until expiry to prevent retry stampedes, unless force_probe is explicitly requested.
-        circuit_skipped = [adv for adv in advisors if is_circuit_open(str(adv.get("name") or "")) and advisor_is_ready(adv)[0]]
-        if circuit_skipped and not fail_notes:
-            if force_probe:
-                best_fallback = min(circuit_skipped, key=lambda a: circuit_remaining(str(a.get("name") or "")))
-                name = str(best_fallback.get("name") or "")
-                print(f"[Triad Circuit Fallback] Force-probing {name} (earliest cooldown)...", file=sys.stderr)
-                res = _execute_single_advisor(best_fallback, prompt, context=context, diff=diff, mode=mode, timeout=timeout, track_circuit=track_circuit)
-                if not is_failed_advisor_response(res):
-                    header = f"[Advisor Circuit Fallback: Preceding advisors in cooldown. Active Advisor: {best_fallback.get('display_name')}]\n\n"
-                    return header + res
-                fail_notes.append(f"{name} (fallback): {' '.join(res.split())[:60]}")
-            else:
-                earliest_adv = min(circuit_skipped, key=lambda a: circuit_remaining(str(a.get("name") or "")))
-                rem = int(circuit_remaining(str(earliest_adv.get("name") or "")))
-                reason = circuit_reason(str(earliest_adv.get("name") or "")) or "cooldown"
-                return f"[Error: All ready advisors are in cooldown ({earliest_adv.get('name')}: {reason}, {rem}s remaining)]"
+        circuit_resp = _probe_or_report_open_circuits(
+            advisors, fail_notes, force_probe, prompt, context, diff, mode, timeout, track_circuit
+        )
+        if circuit_resp is not None:
+            return circuit_resp
 
         parts = fail_notes + skipped
         detail = "; ".join(parts) if parts else "none ready"
@@ -1269,11 +1364,7 @@ def query_configured_advisor(
     if not dispatch_allowed(advisor):
         return f"[Error: {advisor_name} dispatch disabled (TRIAD_GROK=0)]"
 
-    raw_adv_timeout = advisor.get("timeout")
-    if raw_adv_timeout is None or raw_adv_timeout == "":
-        named_timeout = int(timeout)
-    else:
-        named_timeout = min(int(raw_adv_timeout), int(timeout))
+    named_timeout = _effective_adv_timeout(advisor, timeout)
     return _execute_single_advisor(advisor, prompt, context=context, diff=diff, mode=mode, timeout=named_timeout, track_circuit=track_circuit, task=task)
 
 

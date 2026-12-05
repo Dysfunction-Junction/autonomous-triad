@@ -38,6 +38,32 @@ def clean_git_env(extra_env: Optional[dict] = None, *, base_env: Optional[dict] 
     return _clean(extra_env=extra_env, base_env=base_env)
 
 
+def _kill_with_psutil(pid: int, timeout: float) -> bool:
+    if psutil is None:
+        return False
+    try:
+        parent = psutil.Process(pid)
+        children = parent.children(recursive=True)
+        for child in children:
+            try:
+                child.kill()
+            except Exception:
+                pass
+        try:
+            parent.kill()
+        except Exception:
+            pass
+        try:
+            psutil.wait_procs(children + [parent], timeout=timeout)
+        except Exception:
+            pass
+        return True
+    except getattr(psutil, "NoSuchProcess", Exception):
+        return True
+    except Exception:
+        return False
+
+
 def kill_process_tree(pid: int, timeout: float = 5.0) -> None:
     """
     Force-terminate ``pid`` and every descendant.
@@ -49,29 +75,8 @@ def kill_process_tree(pid: int, timeout: float = 5.0) -> None:
     """
     if pid is None or pid <= 0:
         return
-
-    if psutil is not None:
-        try:
-            parent = psutil.Process(pid)
-            children = parent.children(recursive=True)
-            for child in children:
-                try:
-                    child.kill()
-                except Exception:
-                    pass
-            try:
-                parent.kill()
-            except Exception:
-                pass
-            try:
-                psutil.wait_procs(children + [parent], timeout=timeout)
-            except Exception:
-                pass
-            return
-        except getattr(psutil, "NoSuchProcess", Exception):
-            return
-        except Exception:
-            pass
+    if _kill_with_psutil(pid, timeout):
+        return
 
     if os.name == "nt":
         try:
@@ -85,7 +90,6 @@ def kill_process_tree(pid: int, timeout: float = 5.0) -> None:
             pass
         return
 
-    # POSIX fallback
     try:
         pgid = os.getpgid(pid)
         if pgid == pid:
@@ -106,6 +110,20 @@ def is_port_open(host: str, port: int, timeout: float = 1.0) -> bool:
             return True
     except Exception:
         return False
+
+
+_ERROR_TAG_PREFIXES = (
+    "error:", "failure:", "failed:", "error from ", "error calling ",
+    "error in ", "failure from ", "error -", "error \u2013", "triad error", "advisor error",
+)
+
+
+def _is_error_tag(tag: str) -> bool:
+    if tag in ("error", "failure", "failed") or tag.startswith(_ERROR_TAG_PREFIXES):
+        return True
+    if tag.startswith("competition") and ("fail" in tag or "error" in tag):
+        return True
+    return bool(re.search(r"\b(?:error|failure|failed)\s*:", tag) or re.search(r"\b(?:error|failure|failed)$", tag))
 
 
 def classify_advisor_response(text: Optional[str]) -> str:
@@ -129,8 +147,6 @@ def classify_advisor_response(text: Optional[str]) -> str:
     if close == -1:
         return "ok"
     tag = s[1:close].lower()
-    # A successful failover prefixes the *good* answer with a header that quotes the
-    # earlier failures - that header must read as success, not as the failure it quotes.
     if tag.startswith("advisor auto-failover"):
         return "error" if "exhausted" in tag else "ok"
     if any(k in tag for k in ("session limit", "rate limit", "usage limit", "weekly limit")):
@@ -139,16 +155,7 @@ def classify_advisor_response(text: Optional[str]) -> str:
         return "limit" if any(k in tag for k in ("cooldown", "limit", "open")) else "error"
     if "timed out" in tag:
         return "timeout"
-    if (
-        tag in ("error", "failure", "failed")
-        or tag.startswith(("error:", "failure:", "failed:", "error from ", "error calling ", "error in ", "failure from ", "error -", "error \u2013"))
-        or (tag.startswith("competition") and ("fail" in tag or "error" in tag))
-        or tag.startswith(("triad error", "advisor error"))
-        or bool(re.search(r"\b(?:error|failure|failed)\s*:", tag))
-        or bool(re.search(r"\b(?:error|failure|failed)$", tag))
-    ):
-        return "error"
-    return "ok"
+    return "error" if _is_error_tag(tag) else "ok"
 
 
 def is_failed_advisor_response(text: Optional[str]) -> bool:
@@ -239,6 +246,16 @@ CODE_OR_CONFIG_EXTENSIONS = frozenset({
 _TRUNC_MARKER_RE = re.compile(r"^\[\.\.\. (\d+) lines? truncated to protect LLM context \.\.\.\]\r?$")
 
 
+_BUILD_SPECIAL_NAMES = frozenset({"cmakelists.txt", "dockerfile", "makefile", "procfile", "gemfile", "vagrantfile"})
+_DOC_TXT_PREFIXES = ("readme", "license", "notes", "changelog", "install", "authors")
+
+
+def _is_doc_path_candidate(base: str, parts: List[str]) -> bool:
+    if any(seg in ("tests", "test", "fixtures", "fixture", "cases") for seg in parts):
+        return False
+    return not ((base.startswith("requirements") and base.endswith(".txt")) or base in _BUILD_SPECIAL_NAMES)
+
+
 def is_doc_or_asset_file(path_str: str) -> bool:
     """Return True if path_str is strictly a documentation or non-code asset file."""
     if not path_str:
@@ -246,42 +263,18 @@ def is_doc_or_asset_file(path_str: str) -> bool:
     p = path_str.replace("\\", "/").lower().strip()
     base = os.path.basename(p)
     parts = [seg for seg in p.split("/") if seg]
-
-    # Test suites, benchmarks, and test fixtures are NEVER classified as doc/asset files
-    if any(seg in ("tests", "test", "fixtures", "fixture", "cases") for seg in parts):
+    if not _is_doc_path_candidate(base, parts):
         return False
-
-    # Package management, dependency specifications, and build files are code/config
-    if base.startswith("requirements") and base.endswith(".txt"):
-        return False
-    if base in ("cmakelists.txt", "dockerfile", "makefile", "procfile", "gemfile", "vagrantfile"):
-        return False
-
-    # Standard non-code root metadata files
-    if base in NON_CODE_METADATA_FILES:
-        return True
     root_name, ext = os.path.splitext(base)
-    if root_name in NON_CODE_METADATA_FILES and ext in (".md", ".txt", ".rst", ""):
+    if base in NON_CODE_METADATA_FILES or (root_name in NON_CODE_METADATA_FILES and ext in (".md", ".txt", ".rst", "")):
         return True
-
-    # Any file with code/configuration extensions must always be treated as code
     if ext in CODE_OR_CONFIG_EXTENSIONS:
         return False
-
-    # Pure documentation and static visual assets
     if ext in DOC_EXTENSIONS or ext in ASSET_EXTENSIONS:
         return True
-
-    # Dedicated documentation directories (e.g. docs/, doc/) containing docs/assets/txt
-    if parts and parts[0] in ("docs", "doc"):
-        if ext in DOC_EXTENSIONS or ext in ASSET_EXTENSIONS or ext in (".txt", ""):
-            return True
-
-    # Plain text files that are explicitly documentation or notes
-    if ext == ".txt" and (base.startswith(("readme", "license", "notes", "changelog", "install", "authors"))):
+    if parts and parts[0] in ("docs", "doc") and ext in (DOC_EXTENSIONS | ASSET_EXTENSIONS | {".txt", ""}):
         return True
-
-    return False
+    return ext == ".txt" and base.startswith(_DOC_TXT_PREFIXES)
 
 
 def _path_from_diff_git_header(first_line: str) -> str:
@@ -327,6 +320,157 @@ def _env_positive_int(name: str, default: int) -> int:
     return default
 
 
+def _classify_omitted_chunk(file_name: str, chunk_clean: str) -> tuple[Optional[str], bool]:
+    is_tsbuildinfo = file_name.endswith(".tsbuildinfo")
+    is_lockfile = (file_name in LOCKFILE_NAMES) or file_name.endswith(".lockfile") or is_tsbuildinfo
+    is_minified = any(file_name.endswith(m_ext) for m_ext in MINIFIED_EXTENSIONS)
+    is_git_binary = bool(
+        re.search(r"(?m)^Binary files .* differ$", chunk_clean)
+        or re.search(r"(?m)^GIT binary patch", chunk_clean)
+    )
+    is_key_material = (
+        file_name in KEY_MATERIAL_NAMES
+        or any(file_name.endswith(k_ext) for k_ext in KEY_MATERIAL_EXTENSIONS)
+    )
+    is_binary = any(file_name.endswith(b_ext) for b_ext in BINARY_ASSET_EXTENSIONS) or is_git_binary
+
+    if is_key_material:
+        return "key/certificate or credential file (content withheld)", is_git_binary
+    if is_tsbuildinfo:
+        return "generated build cache", is_git_binary
+    if is_lockfile:
+        return "lockfile update", is_git_binary
+    if is_binary:
+        return "binary / asset file", is_git_binary
+    if is_minified:
+        return "minified / generated asset", is_git_binary
+    return None, is_git_binary
+
+
+def _format_omitted_chunk(chunk_clean: str, lines: List[str], category: str, is_git_binary: bool) -> tuple[str, int]:
+    header_lines = []
+    for line in lines[:12]:
+        header_lines.append(line)
+        if line.startswith(("+++ ", _BINARY_FILES_PREFIX, _GIT_BINARY_PATCH_PREFIX)):
+            break
+    hunk_line_count = max(0, len(lines) - len(header_lines))
+    if hunk_line_count > 0 or is_git_binary:
+        header_lines.append(f"[Diff omitted: {category} ({hunk_line_count} lines omitted to preserve LLM context)]")
+        return "\n".join(header_lines).rstrip("\n"), len(header_lines)
+    return chunk_clean, len(lines)
+
+
+def _collect_rem_pairs(remaining_chunks: List[str], sanitized_chunks: List[str]) -> List[tuple]:
+    rem_pairs = []
+    for rem in remaining_chunks:
+        rem_clean = rem.rstrip("\n")
+        if not rem_clean.strip():
+            continue
+        if re.search(r"(?m)^\[Diff omitted: ", rem_clean):
+            sanitized_chunks.append(rem_clean)
+            continue
+        rem_lines = rem_clean.split("\n")
+        p = _extract_diff_file_path(rem_lines)
+        if p:
+            rem_pairs.append((p, rem_lines))
+        elif rem_clean.startswith("diff --git"):
+            rem_pairs.append(("<unparsed>", rem_lines))
+    return rem_pairs
+
+
+def _summarize_remaining_chunks(remaining_chunks: List[str], sanitized_chunks: List[str]) -> None:
+    rem_pairs = _collect_rem_pairs(remaining_chunks, sanitized_chunks)
+    if not rem_pairs:
+        return
+    if len(rem_pairs) == 1:
+        _, single_lines = rem_pairs[0]
+        hdr = []
+        for line in single_lines[:12]:
+            hdr.append(line)
+            if line.startswith(("+++ ", _BINARY_FILES_PREFIX, _GIT_BINARY_PATCH_PREFIX)):
+                break
+        hdr.append(f"[Diff omitted: remaining file changes truncated to protect LLM context ({len(single_lines)} lines omitted)]")
+        sanitized_chunks.append("\n".join(hdr).rstrip("\n"))
+        return
+    omitted_paths = [p for p, _ in rem_pairs]
+    total_omitted_lines = sum(len(sl) for _, sl in rem_pairs)
+    path_summary = ", ".join(omitted_paths[:12])
+    if len(omitted_paths) > 12:
+        path_summary += f", and {len(omitted_paths) - 12} other files"
+    sanitized_chunks.append(
+        f"[Diff omitted: {len(omitted_paths)} remaining files ({total_omitted_lines} lines) truncated to protect LLM context: {path_summary}]"
+    )
+
+
+def _split_diff_header_and_hunks(lines: List[str]) -> tuple[List[str], List[str], int]:
+    header_lines: List[str] = []
+    hunk_lines: List[str] = []
+    in_header = True
+    prev_truncated = 0
+    for line in lines:
+        if in_header:
+            header_lines.append(line)
+            if line.startswith("+++ "):
+                in_header = False
+        else:
+            m = _TRUNC_MARKER_RE.match(line)
+            if m:
+                prev_truncated += int(m.group(1))
+                continue
+            hunk_lines.append(line)
+    return header_lines, hunk_lines, prev_truncated
+
+
+def _format_deleted_chunk(chunk_clean: str, lines: List[str], header_lines: List[str], hunk_lines: List[str]) -> Optional[tuple[str, int]]:
+    if not (any(h.strip() == "+++ /dev/null" for h in header_lines) and hunk_lines):
+        return None
+    if len(hunk_lines) == 1 and _DELETED_SUMMARY_RE.match(hunk_lines[0]):
+        return chunk_clean, len(lines)
+    deleted_count = sum(1 for hl in hunk_lines if hl.startswith("-"))
+    if deleted_count > 0 and not any(hl.startswith("+") and not hl.startswith("+++ ") for hl in hunk_lines):
+        emitted = header_lines + [f"[{deleted_count} lines deleted]"]
+        return "\n".join(emitted).rstrip("\n"), len(emitted)
+    return None
+
+
+def _format_regular_diff_chunk(
+    chunk_clean: str,
+    lines: List[str],
+    max_lines_per_file: int,
+    max_total_lines: int,
+    total_retained_lines: int,
+) -> tuple[str, int]:
+    header_lines, hunk_lines, prev_truncated = _split_diff_header_and_hunks(lines)
+
+    if not hunk_lines and any(
+        h.startswith(("rename from ", "rename to ", "old mode ", "new mode ", "similarity index 100%"))
+        for h in header_lines
+    ):
+        return "\n".join(header_lines).rstrip("\n"), len(header_lines)
+
+    deleted_res = _format_deleted_chunk(chunk_clean, lines, header_lines, hunk_lines)
+    if deleted_res is not None:
+        return deleted_res
+
+    budget_remaining = max(0, max_total_lines - total_retained_lines - len(header_lines))
+    file_keep_limit = max(0, min(max_lines_per_file, budget_remaining))
+
+    if len(hunk_lines) > file_keep_limit:
+        total_truncated = (len(hunk_lines) - file_keep_limit) + prev_truncated
+        kept_hunk = hunk_lines[:file_keep_limit]
+        line_str = "line" if total_truncated == 1 else "lines"
+        kept_hunk.append(f"[... {total_truncated} {line_str} truncated to protect LLM context ...]")
+        emitted = header_lines + kept_hunk
+        return "\n".join(emitted).rstrip("\n"), len(emitted)
+    if prev_truncated > 0:
+        kept_hunk = list(hunk_lines)
+        line_str = "line" if prev_truncated == 1 else "lines"
+        kept_hunk.append(f"[... {prev_truncated} {line_str} truncated to protect LLM context ...]")
+        emitted = header_lines + kept_hunk
+        return "\n".join(emitted).rstrip("\n"), len(emitted)
+    return chunk_clean, len(lines)
+
+
 def strip_diff_bloat(
     diff_text: Optional[str],
     max_lines_per_file: Optional[int] = None,
@@ -351,172 +495,36 @@ def strip_diff_bloat(
         max_total_lines = _env_positive_int("TRIAD_DIFF_MAX_TOTAL_LINES", DEFAULT_DIFF_MAX_TOTAL_LINES)
 
     file_chunks = re.split(r"(?m)(?=^diff --git |^\[Diff omitted: \d+ remaining files)", diff_text)
-    sanitized_chunks = []
+    sanitized_chunks: List[str] = []
     total_retained_lines = 0
 
     for idx, chunk in enumerate(file_chunks):
         chunk_clean = chunk.rstrip("\n")
         if not chunk_clean.strip():
             continue
-
-        # If this chunk was already omitted by a previous pass, preserve it as-is
         if re.search(r"(?m)^\[Diff omitted: ", chunk_clean):
             sanitized_chunks.append(chunk_clean)
             total_retained_lines += len(chunk_clean.split("\n"))
             continue
 
         lines = chunk_clean.split("\n")
-        file_path = _extract_diff_file_path(lines)
-        clean_path = file_path.strip().strip("\"'")
-        file_name = os.path.basename(clean_path).lower()
-
-        is_tsbuildinfo = file_name.endswith(".tsbuildinfo")
-        is_lockfile = (file_name in LOCKFILE_NAMES) or file_name.endswith(".lockfile") or is_tsbuildinfo
-        is_minified = any(file_name.endswith(m_ext) for m_ext in MINIFIED_EXTENSIONS)
-        is_git_binary = bool(
-            re.search(r"(?m)^Binary files .* differ$", chunk_clean)
-            or re.search(r"(?m)^GIT binary patch", chunk_clean)
-        )
-        is_key_material = (
-            file_name in KEY_MATERIAL_NAMES
-            or any(file_name.endswith(k_ext) for k_ext in KEY_MATERIAL_EXTENSIONS)
-        )
-        is_binary = any(file_name.endswith(b_ext) for b_ext in BINARY_ASSET_EXTENSIONS) or is_git_binary
-
-        # 1. Specialized classification runs BEFORE the exhausted global budget check
-        if is_lockfile or is_minified or is_binary or is_key_material:
-            if is_key_material:
-                category = "key/certificate or credential file (content withheld)"
-            elif is_tsbuildinfo:
-                category = "generated build cache"
-            elif is_lockfile:
-                category = "lockfile update"
-            elif is_binary:
-                category = "binary / asset file"
-            else:
-                category = "minified / generated asset"
-
-            header_lines = []
-            for line in lines[:12]:
-                header_lines.append(line)
-                if line.startswith("+++ ") or line.startswith(_BINARY_FILES_PREFIX) or line.startswith(_GIT_BINARY_PATCH_PREFIX):
-                    break
-
-            hunk_line_count = max(0, len(lines) - len(header_lines))
-            if hunk_line_count > 0 or is_git_binary:
-                header_lines.append(f"[Diff omitted: {category} ({hunk_line_count} lines omitted to preserve LLM context)]")
-                sanitized_chunks.append("\n".join(header_lines).rstrip("\n"))
-                total_retained_lines += len(header_lines)
-            else:
-                sanitized_chunks.append(chunk_clean)
-                total_retained_lines += len(lines)
+        file_name = os.path.basename(_extract_diff_file_path(lines).strip().strip("\"'")).lower()
+        category, is_git_binary = _classify_omitted_chunk(file_name, chunk_clean)
+        if category is not None:
+            formatted, added_lines = _format_omitted_chunk(chunk_clean, lines, category, is_git_binary)
+            sanitized_chunks.append(formatted)
+            total_retained_lines += added_lines
             continue
 
-        # 2. Check if total global line budget has already been exhausted
         if total_retained_lines >= max_total_lines:
-            rem_pairs = []
-            for rem in file_chunks[idx:]:
-                rem_clean = rem.rstrip("\n")
-                if not rem_clean.strip():
-                    continue
-                if re.search(r"(?m)^\[Diff omitted: ", rem_clean):
-                    sanitized_chunks.append(rem_clean)
-                    continue
-                rem_lines = rem_clean.split("\n")
-                p = _extract_diff_file_path(rem_lines)
-                if p:
-                    rem_pairs.append((p, rem_clean, rem_lines))
-                elif rem_clean.startswith("diff --git"):
-                    rem_pairs.append(("<unparsed>", rem_clean, rem_lines))
-
-            if rem_pairs:
-                if len(rem_pairs) == 1:
-                    _, _, single_lines = rem_pairs[0]
-                    hdr = []
-                    for line in single_lines[:12]:
-                        hdr.append(line)
-                        if line.startswith("+++ ") or line.startswith(_BINARY_FILES_PREFIX) or line.startswith(_GIT_BINARY_PATCH_PREFIX):
-                            break
-                    hdr.append(f"[Diff omitted: remaining file changes truncated to protect LLM context ({len(single_lines)} lines omitted)]")
-                    sanitized_chunks.append("\n".join(hdr).rstrip("\n"))
-                else:
-                    omitted_paths = [p for p, _, _ in rem_pairs]
-                    total_omitted_lines = sum(len(sl) for _, _, sl in rem_pairs)
-                    path_summary = ", ".join(omitted_paths[:12])
-                    if len(omitted_paths) > 12:
-                        path_summary += f", and {len(omitted_paths) - 12} other files"
-                    sanitized_chunks.append(
-                        f"[Diff omitted: {len(omitted_paths)} remaining files ({total_omitted_lines} lines) truncated to protect LLM context: {path_summary}]"
-                    )
+            _summarize_remaining_chunks(file_chunks[idx:], sanitized_chunks)
             break
 
-        # 3. Process regular code diff with hunk extraction and idempotency defense
-        header_lines = []
-        hunk_lines = []
-        in_header = True
-        prev_truncated = 0
-        for line in lines:
-            if in_header:
-                header_lines.append(line)
-                if line.startswith("+++ "):
-                    in_header = False
-            else:
-                # Discard previous truncation markers when re-sanitizing to guarantee strict idempotence,
-                # but preserve the truncated count so re-sanitizing doesn't lose track of omitted lines.
-                m = _TRUNC_MARKER_RE.match(line)
-                if m:
-                    prev_truncated += int(m.group(1))
-                    continue
-                hunk_lines.append(line)
-
-        # Pure renames / mode-only changes (headers only, no hunk lines): emit header only
-        if not hunk_lines and any(
-            h.startswith(("rename from ", "rename to ", "old mode ", "new mode ", "similarity index 100%"))
-            for h in header_lines
-        ):
-            sanitized_chunks.append("\n".join(header_lines).rstrip("\n"))
-            total_retained_lines += len(header_lines)
-            continue
-
-        # Pure-deletion files (`+++ /dev/null` with only `-` content lines or existing summary): collapse to header + `[N lines deleted]`
-        is_deleted_file = any(h.strip() == "+++ /dev/null" for h in header_lines)
-        if is_deleted_file and hunk_lines:
-            if len(hunk_lines) == 1 and _DELETED_SUMMARY_RE.match(hunk_lines[0]):
-                sanitized_chunks.append(chunk_clean)
-                total_retained_lines += len(lines)
-                continue
-            deleted_count = sum(1 for hl in hunk_lines if hl.startswith("-"))
-            if deleted_count > 0 and not any(hl.startswith("+") and not hl.startswith("+++ ") for hl in hunk_lines):
-                emitted = header_lines + [f"[{deleted_count} lines deleted]"]
-                sanitized_chunks.append("\n".join(emitted).rstrip("\n"))
-                total_retained_lines += len(emitted)
-                continue
-
-        # Calculate budget for this file
-        budget_remaining = max(0, max_total_lines - total_retained_lines - len(header_lines))
-        file_keep_limit = max(0, min(max_lines_per_file, budget_remaining))
-
-        if len(hunk_lines) > file_keep_limit:
-            new_truncated = len(hunk_lines) - file_keep_limit
-            total_truncated = new_truncated + prev_truncated
-            kept_hunk = hunk_lines[:file_keep_limit]
-            line_str = "line" if total_truncated == 1 else "lines"
-            kept_hunk.append(f"[... {total_truncated} {line_str} truncated to protect LLM context ...]")
-            emitted = header_lines + kept_hunk
-            sanitized_chunks.append("\n".join(emitted).rstrip("\n"))
-            total_retained_lines += len(emitted)
-        elif prev_truncated > 0:
-            # File was previously truncated and is still at or within budget
-            kept_hunk = list(hunk_lines)
-            line_str = "line" if prev_truncated == 1 else "lines"
-            kept_hunk.append(f"[... {prev_truncated} {line_str} truncated to protect LLM context ...]")
-            emitted = header_lines + kept_hunk
-            sanitized_chunks.append("\n".join(emitted).rstrip("\n"))
-            total_retained_lines += len(emitted)
-        else:
-            # Unchanged file passes through verbatim to avoid newline/CRLF normalisation
-            sanitized_chunks.append(chunk_clean)
-            total_retained_lines += len(lines)
+        formatted, added_lines = _format_regular_diff_chunk(
+            chunk_clean, lines, max_lines_per_file, max_total_lines, total_retained_lines
+        )
+        sanitized_chunks.append(formatted)
+        total_retained_lines += added_lines
 
     return "\n\n".join(sanitized_chunks)
 
@@ -542,6 +550,85 @@ def is_approved_verdict(text: Optional[str]) -> bool:
     return bool(_VERDICT_APPROVED_RE.match(first))
 
 
+def _extract_citations_from_responses(responses: List[str]) -> List[tuple]:
+    citations: List[tuple] = []
+    for resp in responses or []:
+        if not resp:
+            continue
+        for m in _CITE_RE.finditer(resp):
+            cite_path = _LEADING_DOT_SLASH_RE.sub("", m.group(1).replace("\\", "/"))
+            try:
+                cite_line = int(m.group(2))
+            except ValueError:
+                continue
+            citations.append((cite_path, cite_line))
+    return citations
+
+
+def _parse_hunk_range(raw_line: str) -> tuple[int, int]:
+    hm = _HUNK_HDR_RE.match(raw_line)
+    start = int(hm.group(1)) if hm else 1
+    count = int(hm.group(2)) if (hm and hm.group(2) is not None) else 1
+    return start, start + max(count, 1) - 1
+
+
+def _collect_block_hunks(hunk_lines: List[str]) -> List[tuple]:
+    hunks: List[tuple] = []
+    active_hunk_lines: Optional[List[str]] = None
+    active_hunk_range = (0, 0)
+    for raw_line in hunk_lines:
+        if raw_line.startswith("@@ "):
+            if active_hunk_lines is not None:
+                hunks.append((active_hunk_range[0], active_hunk_range[1], active_hunk_lines))
+            active_hunk_range = _parse_hunk_range(raw_line)
+            active_hunk_lines = [raw_line]
+        elif active_hunk_lines is not None:
+            active_hunk_lines.append(raw_line)
+    if active_hunk_lines is not None:
+        hunks.append((active_hunk_range[0], active_hunk_range[1], active_hunk_lines))
+    return hunks
+
+
+def _parse_single_file_block(chunk: str) -> Optional[tuple]:
+    lines = chunk.splitlines()
+    if not lines or not lines[0].startswith(_DIFF_GIT_PREFIX):
+        return None
+    parts = lines[0].split()
+    current_path = (parts[-1] if parts else "").removeprefix("b/").replace("\\", "/")
+    first_hunk = next((i for i, ln in enumerate(lines[1:], 1) if ln.startswith("@@ ")), len(lines))
+    headers = lines[:first_hunk]
+    for hline in headers[1:]:
+        if hline.startswith("+++ b/"):
+            current_path = hline[6:].strip().replace("\\", "/")
+    return (current_path, headers, _collect_block_hunks(lines[first_hunk:]))
+
+
+def _parse_diff_file_blocks(diff: str) -> List[tuple]:
+    file_blocks: List[tuple] = []
+    for chunk in re.split(rf"(?m)(?=^{_DIFF_GIT_PREFIX})", diff):
+        block = _parse_single_file_block(chunk)
+        if block is not None:
+            file_blocks.append(block)
+    return file_blocks
+
+
+def _citation_path_matches(diff_path: str, cite_path: str) -> bool:
+    return diff_path == cite_path or diff_path.endswith("/" + cite_path) or cite_path.endswith("/" + diff_path)
+
+
+def _match_cited_sections(file_blocks: List[tuple], citations: List[tuple], slack: int) -> List[str]:
+    kept_sections: List[str] = []
+    for fp, headers, hunks in file_blocks:
+        matched_hunks = [
+            "\n".join(h_lines)
+            for h_start, h_end, h_lines in hunks
+            if any(_citation_path_matches(fp, cp) and (h_start - slack) <= cl <= (h_end + slack) for cp, cl in citations)
+        ]
+        if matched_hunks:
+            kept_sections.append("\n".join(headers + matched_hunks))
+    return kept_sections
+
+
 def extract_cited_hunks(
     diff: str,
     responses: List[str],
@@ -557,97 +644,20 @@ def extract_cited_hunks(
     if not diff:
         return ""
     if _DIFF_GIT_PREFIX not in diff:
-        if len(diff) <= plain_cap:
-            return diff
-        return diff[:plain_cap] + f"\n[... diff truncated, {len(diff) - plain_cap} chars omitted ...]"
-    citations: List[tuple] = []
-    for resp in responses or []:
-        if not resp:
-            continue
-        for m in _CITE_RE.finditer(resp):
-            cite_path = _LEADING_DOT_SLASH_RE.sub("", m.group(1).replace("\\", "/"))
-            try:
-                cite_line = int(m.group(2))
-            except ValueError:
-                continue
-            citations.append((cite_path, cite_line))
+        return diff if len(diff) <= plain_cap else (diff[:plain_cap] + f"\n[... diff truncated, {len(diff) - plain_cap} chars omitted ...]")
 
-    file_blocks: List[tuple] = []
-    current_path: Optional[str] = None
-    current_headers: List[str] = []
-    current_hunks: List[tuple] = []
-    active_hunk_lines: Optional[List[str]] = None
-    active_hunk_range = (0, 0)
-
-    def _flush_hunk():
-        nonlocal active_hunk_lines
-        if active_hunk_lines is not None:
-            current_hunks.append((active_hunk_range[0], active_hunk_range[1], active_hunk_lines))
-            active_hunk_lines = None
-
-    def _flush_file():
-        _flush_hunk()
-        if current_path is not None:
-            file_blocks.append((current_path, list(current_headers), list(current_hunks)))
-
-    for raw_line in diff.splitlines():
-        if raw_line.startswith(_DIFF_GIT_PREFIX):
-            _flush_file()
-            parts = raw_line.split()
-            b_path = parts[-1] if parts else ""
-            if b_path.startswith("b/"):
-                b_path = b_path[2:]
-            current_path = b_path.replace("\\", "/")
-            current_headers = [raw_line]
-            current_hunks = []
-            continue
-        if current_path is None:
-            continue
-        if raw_line.startswith("@@ "):
-            _flush_hunk()
-            hm = _HUNK_HDR_RE.match(raw_line)
-            start = int(hm.group(1)) if hm else 1
-            count = int(hm.group(2)) if (hm and hm.group(2) is not None) else 1
-            end = start + max(count, 1) - 1
-            active_hunk_range = (start, end)
-            active_hunk_lines = [raw_line]
-        elif active_hunk_lines is not None:
-            active_hunk_lines.append(raw_line)
-        else:
-            current_headers.append(raw_line)
-            if raw_line.startswith("+++ b/"):
-                current_path = raw_line[6:].strip().replace("\\", "/")
-
-    _flush_file()
+    citations = _extract_citations_from_responses(responses)
+    file_blocks = _parse_diff_file_blocks(diff)
 
     if not file_blocks:
-        if len(diff) <= plain_cap:
-            return diff
-        return diff[:plain_cap] + f"\n[... diff truncated, {len(diff) - plain_cap} chars omitted ...]"
+        return diff if len(diff) <= plain_cap else (diff[:plain_cap] + f"\n[... diff truncated, {len(diff) - plain_cap} chars omitted ...]")
 
     files_section = "CHANGED FILES:\n" + "\n".join(f"- {fp}" for fp, _, _ in file_blocks)
     if not citations:
         return files_section
 
-    def _path_matches(diff_path: str, cite_path: str) -> bool:
-        return diff_path == cite_path or diff_path.endswith("/" + cite_path) or cite_path.endswith("/" + diff_path)
-
-    kept_sections: List[str] = []
-    for fp, headers, hunks in file_blocks:
-        matched_hunks = [
-            "\n".join(h_lines)
-            for h_start, h_end, h_lines in hunks
-            if any(
-                _path_matches(fp, cp) and (h_start - slack) <= cl <= (h_end + slack)
-                for cp, cl in citations
-            )
-        ]
-        if matched_hunks:
-            kept_sections.append("\n".join(headers + matched_hunks))
-
-    if not kept_sections:
-        return files_section
-    return files_section + "\n\n" + "\n\n".join(kept_sections)
+    kept_sections = _match_cited_sections(file_blocks, citations, slack)
+    return files_section if not kept_sections else (files_section + "\n\n" + "\n\n".join(kept_sections))
 
 
 def prepare_synthesis_evidence(
@@ -725,6 +735,42 @@ _TRIVIAL_SECRET_RE = re.compile(
 )
 
 
+_TRIVIAL_DISALLOWED_PREFIXES = (
+    "old mode ", "new mode ", "rename from ", "rename to ",
+    "copy from ", "copy to ",
+    "new file mode 120", "new file mode 100755", "deleted file mode ",
+    _BINARY_FILES_PREFIX, _GIT_BINARY_PATCH_PREFIX,
+)
+
+
+def _is_trivial_doc_chunk(chunk: str) -> bool:
+    lines = chunk.splitlines()
+    fp = _extract_diff_file_path(lines)
+    if not fp:
+        return False
+    header_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.startswith("@@ ")), len(lines))
+    if any(
+        line.startswith(_TRIVIAL_DISALLOWED_PREFIXES) or _INDEX_SPECIAL_MODE_RE.match(line)
+        for line in lines[1:header_end]
+    ):
+        return False
+    norm = _LEADING_DOT_SLASH_RE.sub("", fp.replace("\\", "/")).lower()
+    base = os.path.basename(norm)
+    if (
+        base in _AGENT_INSTRUCTION_FILES
+        or base.endswith(_AGENT_INSTRUCTION_SUFFIXES)
+        or any(f"/{p}" in f"/{norm}" for p in _PROTECTED_DIR_PREFIXES)
+    ):
+        return False
+    _, ext = os.path.splitext(base)
+    if ext not in _TRIVIAL_DOC_EXTENSIONS or not is_doc_or_asset_file(fp):
+        return False
+    return not any(
+        ln.startswith("+") and not ln.startswith("+++ ") and _TRIVIAL_SECRET_RE.search(ln)
+        for ln in lines[header_end:]
+    )
+
+
 def is_trivial_diff(diff_text: Optional[str], *, max_chars: int = TRIVIAL_DIFF_MAX_CHARS) -> bool:
     """Return True only when every `diff --git` chunk touches non-instruction .md/.rst docs within budget and without secrets or metadata changes."""
     if not diff_text or not diff_text.strip() or len(diff_text) > max_chars:
@@ -733,50 +779,10 @@ def is_trivial_diff(diff_text: Optional[str], *, max_chars: int = TRIVIAL_DIFF_M
         return False
 
     parts = re.split(rf"(?m)(?=^{_DIFF_GIT_PREFIX})", diff_text)
-    if parts and not parts[0].startswith(_DIFF_GIT_PREFIX):
-        if re.search(r"(?m)^(?:---|\+\+\+|@@) ", parts[0]):
-            return False
-    chunks = [c for c in parts if c.startswith(_DIFF_GIT_PREFIX)]
-    if not chunks:
+    if parts and not parts[0].startswith(_DIFF_GIT_PREFIX) and re.search(r"(?m)^(?:---|\+\+\+|@@) ", parts[0]):
         return False
-    for chunk in chunks:
-        lines = chunk.splitlines()
-        fp = _extract_diff_file_path(lines)
-        if not fp:
-            return False
-        # Scan header lines up to the first @@ hunk for mode/symlink/deletion/rename/copy/binary metadata
-        header_end = next((i for i, ln in enumerate(lines[1:], 1) if ln.startswith("@@ ")), len(lines))
-        if any(
-            line.startswith((
-                "old mode ", "new mode ", "rename from ", "rename to ",
-                "copy from ", "copy to ",
-                "new file mode 120", "new file mode 100755", "deleted file mode ",
-                _BINARY_FILES_PREFIX, _GIT_BINARY_PATCH_PREFIX,
-            ))
-            or _INDEX_SPECIAL_MODE_RE.match(line)
-            for line in lines[1:header_end]
-        ):
-            return False
-        norm = _LEADING_DOT_SLASH_RE.sub("", fp.replace("\\", "/")).lower()
-        base = os.path.basename(norm)
-        if (
-            base in _AGENT_INSTRUCTION_FILES
-            or base.endswith(_AGENT_INSTRUCTION_SUFFIXES)
-            or any(f"/{p}" in f"/{norm}" for p in _PROTECTED_DIR_PREFIXES)
-        ):
-            return False
-        _, ext = os.path.splitext(base)
-        if ext not in _TRIVIAL_DOC_EXTENSIONS:
-            return False
-        if not is_doc_or_asset_file(fp):
-            return False
-        # Added lines must not contain obvious secret/credential patterns
-        if any(
-            ln.startswith("+") and not ln.startswith("+++ ") and _TRIVIAL_SECRET_RE.search(ln)
-            for ln in lines[header_end:]
-        ):
-            return False
-    return True
+    chunks = [c for c in parts if c.startswith(_DIFF_GIT_PREFIX)]
+    return bool(chunks) and all(_is_trivial_doc_chunk(chunk) for chunk in chunks)
 
 
 __all__ = [

@@ -62,7 +62,11 @@ _CONSTRAINT_RE = re.compile(
 _ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][\w.-]+)+\.\w{1,8}")
 _REL_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.\w{1,8}")
 _EXT_PATH_RE = re.compile(
-    r"[\w.-]+\.(?:py|tsx?|jsx?|go|rs|java|kt|cs|rb|php|md|json|ya?ml|toml|sql|sh|ps1)\b",
+    r"[\w.-]+\.(?:py|tsx?|jsx?|go|rs|java|kt|cs|rb|php|md|json)\b",
+    re.IGNORECASE,
+)
+_EXT_CFG_PATH_RE = re.compile(
+    r"[\w.-]+\.(?:yaml|yml|toml|sql|sh|ps1)\b",
     re.IGNORECASE,
 )
 _ERROR_HINT_RE = re.compile(
@@ -123,7 +127,7 @@ def _clean_prompt(text: str) -> str:
 def _extract_paths(text: str) -> List[str]:
     src = text or ""
     found = []
-    for pattern in (_ABS_PATH_RE, _REL_PATH_RE, _EXT_PATH_RE):
+    for pattern in (_ABS_PATH_RE, _REL_PATH_RE, _EXT_PATH_RE, _EXT_CFG_PATH_RE):
         for m in pattern.finditer(src):
             p = m.group(0)
             if p not in found and not any(p in existing and p != existing for existing in found):
@@ -151,50 +155,55 @@ def _extract_constraints(text: str) -> List[str]:
     return constraints
 
 
+_INTENT_DEFAULT_VERBS = {
+    "REVIEW": "review",
+    "DEBUG": "debug",
+    "ARCHITECT": "design",
+    "GATE": "verify",
+    "SCRAPE": "extract",
+    "BROWSE": "locate",
+    "REASONING": "analyze",
+    "MEMORY": "recall",
+    "DEVICE": "operate",
+    "MICRO": "format",
+    "SYNC": "synchronize",
+    "MESH": "coordinate",
+    "DOCTOR": "audit",
+}
+
+_INTENT_FIXED_ACTIONS = {
+    "REVIEW": "Review the change set for correctness, regressions, and risk.",
+    "ARCHITECT": "Compare options, recommend one approach, and justify tradeoffs.",
+    "GATE": "Run verification (types/tests/review) and report blockers.",
+}
+
+_VERB_FIXED_ACTIONS = {
+    "fix": "Diagnose root cause, apply a minimal fix, and verify.",
+    "debug": "Diagnose root cause, apply a minimal fix, and verify.",
+    "diagnose": "Diagnose root cause, apply a minimal fix, and verify.",
+    "add": "Implement the requested behavior with tests or a verification step.",
+    "implement": "Implement the requested behavior with tests or a verification step.",
+    "create": "Implement the requested behavior with tests or a verification step.",
+    "build": "Implement the requested behavior with tests or a verification step.",
+    "write": "Implement the requested behavior with tests or a verification step.",
+    "refactor": "Refactor without changing external behavior; keep the diff surgical.",
+    "explain": "Explain clearly with references to concrete code/paths; no edits.",
+    "compare": "Compare options with tradeoffs and a recommendation.",
+    "review": "Review for bugs, edge cases, and maintainability; prioritize findings.",
+}
+
+
 def _infer_action(text: str, classification: IntentClassification) -> str:
     m = _ACTION_RE.search(text or "")
-    if m:
-        verb = m.group(1).lower()
-    else:
-        verb = {
-            "REVIEW": "review",
-            "DEBUG": "debug",
-            "ARCHITECT": "design",
-            "GATE": "verify",
-            "SCRAPE": "extract",
-            "BROWSE": "locate",
-            "REASONING": "analyze",
-            "MEMORY": "recall",
-            "DEVICE": "operate",
-            "MICRO": "format",
-            "SYNC": "synchronize",
-            "MESH": "coordinate",
-            "DOCTOR": "audit",
-        }.get(classification.intent, "implement")
+    verb = m.group(1).lower() if m else _INTENT_DEFAULT_VERBS.get(classification.intent, "implement")
 
     if classification.intent == "DEBUG" or _ERROR_HINT_RE.search(text or ""):
         return "Diagnose root cause, apply a minimal fix, and verify."
-    if classification.intent == "REVIEW":
-        return "Review the change set for correctness, regressions, and risk."
-    if classification.intent == "ARCHITECT":
-        return "Compare options, recommend one approach, and justify tradeoffs."
-    if classification.intent == "GATE":
-        return "Run verification (types/tests/review) and report blockers."
+    if classification.intent in _INTENT_FIXED_ACTIONS:
+        return _INTENT_FIXED_ACTIONS[classification.intent]
     if _QUESTION_RE.search(text or "") and not _ACTION_RE.search(text or ""):
         return "Answer the question with concrete evidence; do not change code unless asked."
-    if verb in ("fix", "debug", "diagnose"):
-        return "Diagnose root cause, apply a minimal fix, and verify."
-    if verb in ("add", "implement", "create", "build", "write"):
-        return "Implement the requested behavior with tests or a verification step."
-    if verb == "refactor":
-        return "Refactor without changing external behavior; keep the diff surgical."
-    if verb == "explain":
-        return "Explain clearly with references to concrete code/paths; no edits."
-    if verb == "compare":
-        return "Compare options with tradeoffs and a recommendation."
-    if verb == "review":
-        return "Review for bugs, edge cases, and maintainability; prioritize findings."
-    return f"{verb.capitalize()} the requested change with minimal scope."
+    return _VERB_FIXED_ACTIONS.get(verb, f"{verb.capitalize()} the requested change with minimal scope.")
 
 
 def _infer_goal(text: str) -> str:
@@ -244,6 +253,41 @@ def _default_out_of_scope(classification: IntentClassification, text: str) -> Li
     return items
 
 
+def _check_intent_ambiguities(
+    cleaned: str,
+    classification: IntentClassification,
+    paths: Sequence[str],
+    is_question: bool,
+) -> List[Ambiguity]:
+    amb: List[Ambiguity] = []
+    if not paths and classification.intent in ("DEBUG", "REVIEW", "GENERAL", "MICRO") and not is_question:
+        amb.append(
+            Ambiguity(
+                "missing_paths",
+                "Which files, packages, or entrypoints should be touched or inspected?",
+                "medium",
+            )
+        )
+    if classification.intent == "DEBUG" and not _ERROR_HINT_RE.search(cleaned):
+        amb.append(
+            Ambiguity(
+                "missing_error",
+                "What is the exact error message, stack trace, or failing test name?",
+                "high",
+            )
+        )
+    lowered = cleaned.lower()
+    if classification.intent == "ARCHITECT" and "compare" not in lowered and " vs " not in lowered and "should" not in lowered:
+        amb.append(
+            Ambiguity(
+                "missing_options",
+                "What options are on the table, and what constraints matter most (latency, cost, complexity)?",
+                "low",
+            )
+        )
+    return amb
+
+
 def _find_ambiguities(
     text: str,
     classification: IntentClassification,
@@ -260,36 +304,7 @@ def _find_ambiguities(
     elif len(words) <= 3 and not paths:
         amb.append(Ambiguity("underspecified", "Can you name the target file, feature, or error?", "high"))
 
-    if not paths and classification.intent in ("DEBUG", "REVIEW", "GENERAL", "MICRO") and not is_question:
-        # BROWSE/MEMORY/DEVICE often have no paths yet
-        if classification.intent not in ("MEMORY", "DEVICE", "DOCTOR", "SYNC", "MESH"):
-            amb.append(
-                Ambiguity(
-                    "missing_paths",
-                    "Which files, packages, or entrypoints should be touched or inspected?",
-                    "medium",
-                )
-            )
-
-    if classification.intent == "DEBUG" and not _ERROR_HINT_RE.search(cleaned):
-        amb.append(
-            Ambiguity(
-                "missing_error",
-                "What is the exact error message, stack trace, or failing test name?",
-                "high",
-            )
-        )
-
-    if classification.intent == "ARCHITECT" and "compare" not in cleaned.lower() and " vs " not in cleaned.lower():
-        # Soft — architect prompts are often comparative already via keywords
-        if "should" not in cleaned.lower():
-            amb.append(
-                Ambiguity(
-                    "missing_options",
-                    "What options are on the table, and what constraints matter most (latency, cost, complexity)?",
-                    "low",
-                )
-            )
+    amb.extend(_check_intent_ambiguities(cleaned, classification, paths, is_question))
 
     if _SCOPE_HINT_RE.search(cleaned):
         amb.append(
@@ -299,7 +314,6 @@ def _find_ambiguities(
                 "medium",
             )
         )
-
     if classification.high_stakes and not constraints:
         amb.append(
             Ambiguity(
@@ -308,9 +322,7 @@ def _find_ambiguities(
                 "high",
             )
         )
-
     if is_question and classification.intent == "GENERAL":
-        # Ensure agent doesn't silently start implementing
         amb.append(
             Ambiguity(
                 "question_vs_action",
@@ -358,6 +370,34 @@ def _efficiency_notes(classification: IntentClassification, text: str, paths: Se
 # Core rewrite
 # ---------------------------------------------------------------------------
 
+def _merge_rewrite_paths(original: str, context: Optional[str]) -> List[str]:
+    paths = _extract_paths(original)
+    if context:
+        for p in _extract_paths(context):
+            if p not in paths:
+                paths.append(p)
+    return paths
+
+
+def _merge_rewrite_constraints(original: str, extra_constraints: Optional[Sequence[str]]) -> tuple[List[str], List[str]]:
+    user_constraints = _extract_constraints(original)
+    for c in extra_constraints or ():
+        c = (c or "").strip()
+        if c and c not in user_constraints:
+            user_constraints.append(c)
+
+    hygiene = (
+        "Prefer the smallest change that satisfies acceptance criteria.",
+        "Do not invent files, APIs, or test results — inspect or say what's unknown.",
+        "Do not commit/push unless explicitly requested.",
+    )
+    constraints = list(user_constraints)
+    for h in hygiene:
+        if h not in constraints:
+            constraints.append(h)
+    return user_constraints, constraints
+
+
 def rewrite_prompt(
     prompt: str,
     *,
@@ -375,8 +415,6 @@ def rewrite_prompt(
     original = (prompt or "").strip()
     classification = classify_intent(original, context=context, diff=diff)
 
-    # Local boost: error-shaped prompts should surface as DEBUG even when the
-    # intent engine stayed GENERAL (e.g. bare "debug TypeError in foo.py").
     if classification.intent == "GENERAL" and _ERROR_HINT_RE.search(original):
         from copy import copy
 
@@ -387,36 +425,14 @@ def rewrite_prompt(
         classification.confidence = max(classification.confidence, 0.82)
         classification.reason = "Error/failure keywords detected by prompt rewriter"
 
-    paths = _extract_paths(original)
-    if context:
-        for p in _extract_paths(context):
-            if p not in paths:
-                paths.append(p)
-
-    user_constraints = _extract_constraints(original)
-    if extra_constraints:
-        for c in extra_constraints:
-            c = (c or "").strip()
-            if c and c not in user_constraints:
-                user_constraints.append(c)
-
-    # Sensible always-on agent constraints (token + safety hygiene)
-    hygiene = [
-        "Prefer the smallest change that satisfies acceptance criteria.",
-        "Do not invent files, APIs, or test results — inspect or say what's unknown.",
-        "Do not commit/push unless explicitly requested.",
-    ]
-    constraints = list(user_constraints)
-    for h in hygiene:
-        if h not in constraints:
-            constraints.append(h)
+    paths = _merge_rewrite_paths(original, context)
+    user_constraints, constraints = _merge_rewrite_constraints(original, extra_constraints)
 
     is_question = bool(_QUESTION_RE.search(original)) and not bool(_ACTION_RE.search(original))
     goal = _infer_goal(original)
     action = _infer_action(original, classification)
     acceptance = _default_acceptance(classification, paths, is_question)
     out_of_scope = _default_out_of_scope(classification, original)
-    # Ambiguity checks should ignore auto hygiene constraints
     ambiguities = _find_ambiguities(original, classification, paths, user_constraints)
     missing = _missing_context(classification, original, paths)
     efficiency = _efficiency_notes(classification, original, paths)
@@ -468,6 +484,27 @@ def rewrite_prompt(
     )
 
 
+def _render_compact_brief(
+    goal: str,
+    action: str,
+    header: str,
+    paths: Sequence[str],
+    constraints: Sequence[str],
+    acceptance: Sequence[str],
+    ambiguities: Sequence[Ambiguity],
+) -> str:
+    bits = [f"GOAL: {goal}", f"ACTION: {action}", header]
+    if paths:
+        bits.append("PATHS: " + ", ".join(paths[:8]))
+    if constraints:
+        bits.append("CONSTRAINTS: " + " | ".join(constraints[:6]))
+    if acceptance:
+        bits.append("DONE WHEN: " + " | ".join(acceptance[:4]))
+    if ambiguities:
+        bits.append("OPEN: " + " | ".join(f"{a.code}: {a.question}" for a in ambiguities[:4]))
+    return "\n".join(bits)
+
+
 def _render(
     *,
     style: str,
@@ -493,23 +530,7 @@ def _render(
     )
 
     if style == "compact":
-        bits = [
-            f"GOAL: {goal}",
-            f"ACTION: {action}",
-            header,
-        ]
-        if paths:
-            bits.append("PATHS: " + ", ".join(paths[:8]))
-        if constraints:
-            bits.append("CONSTRAINTS: " + " | ".join(constraints[:6]))
-        if acceptance:
-            bits.append("DONE WHEN: " + " | ".join(acceptance[:4]))
-
-        if ambiguities:
-            bits.append(
-                "OPEN: " + " | ".join(f"{a.code}: {a.question}" for a in ambiguities[:4])
-            )
-        return "\n".join(bits)
+        return _render_compact_brief(goal, action, header, paths, constraints, acceptance, ambiguities)
 
     lines: List[str] = [
         "# Agent Task Brief",

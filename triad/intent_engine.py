@@ -270,64 +270,123 @@ _INTENT_ENGINE = {
 }
 
 
+_STATIC_EFFICIENCY_PROFILES = {
+    "SCRAPE": (
+        "scraping",
+        "tier_0_or_flash",
+        "High token volume data extraction routed to Ollama / Nous Flash ($0 cost) to prevent consuming subscription rate limits.",
+    ),
+    "BROWSE": (
+        "browsing",
+        "local_tools_or_slm",
+        "Filesystem tree and path discovery executed locally via zero-token repository index.",
+    ),
+    "MICRO": (
+        "micro",
+        "tier_0_local",
+        "Low-complexity formatting/docstring task routed to Tier-0 local SLM to eliminate network latency and token usage.",
+    ),
+    "DEVICE": ("mobile", "hermes_relay", "Mobile device telemetry and Android phone tasks routed to Hermes bridge."),
+    "MEMORY": ("memory", "local_ltm", "Historical context recall routed to Mem0 and local PiecesOS store."),
+    "DOCTOR": ("doctor", "tier_0_local", "Platform health and subscription cost audit executed locally in <1ms."),
+    "SYNC": ("sync", "tier_0_local", "Ecosystem synchronization (engine, launchers, skills, hooks) executed locally in <5ms."),
+    "MESH": ("mesh", "local_tools_or_slm", "Agent Mesh MCP swarm and peer channel coordination executed locally."),
+}
+
+_COUNCIL_EFFICIENCY_PROFILES = {
+    "ARCHITECT": ("architecture", "System architecture and structural invariants routed to Claude Code / Codex for maximum reasoning depth."),
+    "REASONING": ("reasoning", "Formal algorithmic logic, state machines, and concurrency proofs routed to OpenAI Codex / Claude Code."),
+    "REVIEW": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
+    "GATE": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
+    "DEBUG": ("coding", "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."),
+}
+
+
 def resolve_efficiency_profile(intent: str, high_stakes: bool = False) -> Tuple[str, str, str]:
     """
     Resolves (task_category, suggested_model_tier, efficiency_rationale)
     based on task characteristics and token efficiency invariants.
     """
-    if intent in ("ARCHITECT",):
-        tier = "tier_2_dual_competition" if high_stakes else "tier_1_subscription"
-        rationale = "System architecture and structural invariants routed to Claude Code / Codex for maximum reasoning depth."
-        return ("architecture", tier, rationale)
-
-    if intent in ("REASONING",):
-        tier = "tier_2_dual_competition" if high_stakes else "tier_1_subscription"
-        rationale = "Formal algorithmic logic, state machines, and concurrency proofs routed to OpenAI Codex / Claude Code."
-        return ("reasoning", tier, rationale)
-
-    if intent in ("SCRAPE",):
-        return (
-            "scraping",
-            "tier_0_or_flash",
-            "High token volume data extraction routed to Ollama / Nous Flash ($0 cost) to prevent consuming subscription rate limits."
-        )
-
-    if intent in ("BROWSE",):
-        return (
-            "browsing",
-            "local_tools_or_slm",
-            "Filesystem tree and path discovery executed locally via zero-token repository index."
-        )
-
-    if intent in ("REVIEW", "GATE", "DEBUG"):
-        tier = "tier_2_dual_competition" if high_stakes else "tier_1_subscription"
-        rationale = "Code diff critique and bug remediation routed to primary advisory council (Claude / Codex)."
-        return ("coding", tier, rationale)
-
-    if intent in ("MICRO",):
-        return (
-            "micro",
-            "tier_0_local",
-            "Low-complexity formatting/docstring task routed to Tier-0 local SLM to eliminate network latency and token usage."
-        )
-
-    if intent in ("DEVICE",):
-        return ("mobile", "hermes_relay", "Mobile device telemetry and Android phone tasks routed to Hermes bridge.")
-
-    if intent in ("MEMORY",):
-        return ("memory", "local_ltm", "Historical context recall routed to Mem0 and local PiecesOS store.")
-
-    if intent in ("DOCTOR",):
-        return ("doctor", "tier_0_local", "Platform health and subscription cost audit executed locally in <1ms.")
-
-    if intent in ("SYNC",):
-        return ("sync", "tier_0_local", "Ecosystem synchronization (engine, launchers, skills, hooks) executed locally in <5ms.")
-
-    if intent in ("MESH",):
-        return ("mesh", "local_tools_or_slm", "Agent Mesh MCP swarm and peer channel coordination executed locally.")
-
+    if intent in _STATIC_EFFICIENCY_PROFILES:
+        return _STATIC_EFFICIENCY_PROFILES[intent]
     tier = "tier_2_dual_competition" if high_stakes else "tier_1_subscription"
+    if intent in _COUNCIL_EFFICIENCY_PROFILES:
+        cat, rationale = _COUNCIL_EFFICIENCY_PROFILES[intent]
+        return (cat, tier, rationale)
     return ("general", tier, "General query routed to primary advisory council with zero-downtime failover.")
+
+
+_LOCATE_STOP_WORDS = frozenset({
+    "find", "where", "is", "are", "locate", "show", "list", "search",
+    "file", "files", "path", "paths", "directories", "folder", "folders",
+    "in", "the", "all", "at", "for", "to", "project", "tree", "repo",
+    "repository", "codebase", "workspace", "dir", "structure",
+})
+_SENSITIVE_EXTS = (".env", ".key", ".pem", ".keystore", ".jks", ".p12", ".pfx", ".kdbx", ".tfvars", ".tfstate", ".tfstate.backup", ".vault-token", ".dockercfg", ".s3cfg", ".boto", ".ppk", ".p8")
+_SENSITIVE_NAMES = frozenset({".npmrc", ".netrc", ".pgpass", ".git-credentials", ".pypirc", ".htpasswd", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json"})
+_SENSITIVE_SEGS = ("/.ssh/", "/.aws/", "/secrets/", "/credentials/", "/.kube/")
+
+
+def _is_safe_workspace_path(p: str) -> bool:
+    norm = "/" + p.replace("\\", "/").lower().lstrip("/")
+    base = norm.rsplit("/", 1)[-1]
+    if base == ".env" or base.startswith((".env", "secrets.", "secret.")) or base.endswith(_SENSITIVE_EXTS):
+        return False
+    if ".env." in base or base in _SENSITIVE_NAMES:
+        return False
+    if base == "kubeconfig" or base.startswith("kubeconfig.") or norm.endswith("/.docker/config.json") or "/.gnupg/" in norm:
+        return False
+    if base.startswith(("service-account", "service_account")) and base.endswith((".json", ".key", ".pem", ".p12")):
+        return False
+    return not any(seg in norm for seg in _SENSITIVE_SEGS)
+
+
+def _walk_safe_workspace_files(root: Path) -> List[str]:
+    import os
+    skip = {".git", "node_modules", "dist", "build", ".venv", "__pycache__", ".next", ".turbo"}
+    lines: List[str] = []
+    for r, dirs, files in os.walk(str(root)):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            rel = os.path.relpath(os.path.join(r, f), str(root)).replace("\\", "/")
+            if _is_safe_workspace_path(rel):
+                lines.append(rel)
+            if len(lines) >= 2000:
+                return lines
+    return lines
+
+
+def _list_safe_workspace_files(root: Path) -> List[str]:
+    try:
+        res = subprocess.run(["git", "ls-files"], cwd=str(root), capture_output=True, text=True, timeout=2.0)
+        if res.returncode == 0:
+            return [l for l in res.stdout.splitlines() if _is_safe_workspace_path(l)]
+    except Exception:
+        pass
+    return _walk_safe_workspace_files(root)
+
+
+def _match_all_terms(lines: List[str], terms: List[str], max_results: int) -> List[str]:
+    lowered_terms = [t.lower() for t in terms]
+    matches: List[str] = []
+    for line in lines:
+        line_lower = line.lower()
+        if all(t in line_lower for t in lowered_terms):
+            matches.append(line)
+            if len(matches) >= max_results:
+                return matches
+    return matches
+
+
+def _rank_token_matches(lines: List[str], terms: List[str], max_results: int) -> List[str]:
+    scored = []
+    for line in lines:
+        tokens = set(re.split(r"[\s/\\._-]+", line.lower()))
+        score = sum(1 for term in terms if term.lower() in tokens or (len(term) >= 4 and any(t.startswith(term.lower()) for t in tokens)))
+        if score > 0:
+            scored.append((score, line))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [line for _, line in scored[:max_results]]
 
 
 def locate_workspace_paths(query: str, root_dir: Optional[Any] = None, max_results: int = 25) -> List[str]:
@@ -337,100 +396,92 @@ def locate_workspace_paths(query: str, root_dir: Optional[Any] = None, max_resul
     Strictly filters credential and secret files to prevent leaking sensitive paths.
     """
     root = Path(root_dir) if root_dir else Path.cwd()
-    _LOCATE_STOP_WORDS = frozenset({
-        "find", "where", "is", "are", "locate", "show", "list", "search",
-        "file", "files", "path", "paths", "directories", "folder", "folders",
-        "in", "the", "all", "at", "for", "to", "project", "tree", "repo",
-        "repository", "codebase", "workspace", "dir", "structure",
-    })
     raw_terms = [t.rstrip("?.!,;:\"'").lstrip("?,;:\"'") for t in re.split(r"[\s,'\"]+", query)]
     terms = [t for t in raw_terms if len(t) >= 2 and t.lower() not in _LOCATE_STOP_WORDS]
     if not terms:
         return []
 
-    def _is_safe(p: str) -> bool:
-        norm = "/" + p.replace("\\", "/").lower().lstrip("/")
-        base = norm.rsplit("/", 1)[-1]
-        # Match sensitive extensions, keys, credentials, and env files without over-matching environment.py or docs
-        if base == ".env" or base.startswith((".env", "secrets.", "secret.")) or base.endswith((".env", ".key", ".pem", ".keystore", ".jks", ".p12", ".pfx", ".kdbx", ".tfvars", ".tfstate", ".tfstate.backup", ".vault-token", ".dockercfg", ".s3cfg", ".boto", ".ppk", ".p8")):
-            return False
-        if ".env." in base or base in (".npmrc", ".netrc", ".pgpass", ".git-credentials", ".pypirc", ".htpasswd", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json"):
-            return False
-        if base == "kubeconfig" or base.startswith("kubeconfig.") or norm.endswith("/.docker/config.json") or "/.gnupg/" in norm:
-            return False
-        if (base.startswith("service-account") or base.startswith("service_account")) and base.endswith((".json", ".key", ".pem", ".p12")):
-            return False
-        if any(seg in norm for seg in ("/.ssh/", "/.aws/", "/secrets/", "/credentials/", "/.kube/")):
-            return False
-        return True
+    lines = _list_safe_workspace_files(root)
+    matches = _match_all_terms(lines, terms, max_results)
+    if matches:
+        return matches
 
     file_like_terms = [t for t in terms if "." in t or "_" in t or "-" in t]
-
-    matches: List[str] = []
-    lines: List[str] = []
-
-    try:
-        cmd = ["git", "ls-files"]
-        res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=2.0)
-        if res.returncode == 0:
-            lines = [l for l in res.stdout.splitlines() if _is_safe(l)]
-    except Exception:
-        pass
-
-    if not lines:
-        skip = {".git", "node_modules", "dist", "build", ".venv", "__pycache__", ".next", ".turbo"}
-        import os
-        for r, dirs, files in os.walk(str(root)):
-            dirs[:] = [d for d in dirs if d not in skip]
-            for f in files:
-                rel = os.path.relpath(os.path.join(r, f), str(root)).replace("\\", "/")
-                if _is_safe(rel):
-                    lines.append(rel)
-                if len(lines) >= 2000:
-                    break
-            if len(lines) >= 2000:
-                break
-
-    # Stage 1: All extracted terms match
-    for line in lines:
-        line_lower = line.lower()
-        if all(term.lower() in line_lower for term in terms):
-            matches.append(line)
-            if len(matches) >= max_results:
-                return matches
-
-    if matches:
-        return matches
-
-    # Stage 2: If specific file-like terms (e.g. "intent_engine.py") exist, match those
     if file_like_terms:
-        for line in lines:
-            line_lower = line.lower()
-            if all(term.lower() in line_lower for term in file_like_terms):
-                matches.append(line)
-                if len(matches) >= max_results:
-                    return matches
+        matches = _match_all_terms(lines, file_like_terms, max_results)
+        if matches:
+            return matches
 
-    if matches:
-        return matches
-
-    # Stage 3: Match any term on token boundaries, ranked by number of matched terms
-    def _line_tokens(l: str) -> set:
-        return set(re.split(r"[\s/\\._-]+", l.lower()))
-
-    scored = []
-    for line in lines:
-        tokens = _line_tokens(line)
-        score = sum(1 for term in terms if term.lower() in tokens or (len(term) >= 4 and any(t.startswith(term.lower()) for t in tokens)))
-        if score > 0:
-            scored.append((score, line))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [line for _, line in scored[:max_results]]
+    return _rank_token_matches(lines, terms, max_results)
 
 
 def _council_engine(high_stakes: bool) -> str:
     return "competition" if high_stakes else "auto"
+
+
+def _score_soft_intents(lowered_prompt: str, diff: Optional[str]) -> Dict[str, float]:
+    regex_map = (
+        ("GATE", _GATE_RE),
+        ("DEBUG", _DEBUG_RE),
+        ("DOCTOR", _DOCTOR_RE),
+        ("SYNC", _SYNC_RE),
+        ("MEMORY", _MEMORY_RE),
+        ("ARCHITECT", _ARCHITECT_RE),
+        ("REASONING", _REASONING_RE),
+        ("SCRAPE", _SCRAPE_RE),
+        ("BROWSE", _BROWSE_RE),
+        ("DEVICE", _DEVICE_RE),
+        ("MESH", _MESH_RE),
+    )
+    scores: Dict[str, float] = {
+        intent: _SCORE_WEIGHTS[intent]
+        for intent, regex in regex_map
+        if regex.search(lowered_prompt)
+    }
+    if lowered_prompt.startswith("review") or _REVIEW_RE.search(lowered_prompt):
+        scores["REVIEW"] = _SCORE_WEIGHTS["REVIEW"] + (1.5 if lowered_prompt.startswith("review") else 0.0)
+    if diff or re.match(r"(?:review|diff|debug|diagnose)\b", lowered_prompt):
+        scores.pop("SYNC", None)
+    return scores
+
+
+def _build_scored_classification(scores: Dict[str, float], high_stakes: bool) -> IntentClassification:
+    winner = max(scores, key=lambda k: (scores[k], _SCORE_WEIGHTS.get(k, 0)))
+    meta: Dict[str, Any] = {"scores": scores}
+    if winner == "REVIEW":
+        meta["needs_git_diff"] = True
+    cat, tier, rat = resolve_efficiency_profile(winner, high_stakes=high_stakes)
+    no_stakes = ("MEMORY", "DEVICE", "DOCTOR", "SYNC", "MESH", "SCRAPE", "BROWSE")
+    return IntentClassification(
+        intent=winner,
+        confidence=_INTENT_CONFIDENCE.get(winner, 0.80),
+        reason=_INTENT_REASON.get(winner, "Scored intent match"),
+        suggested_mode=_INTENT_MODE.get(winner, "general"),
+        suggested_engine=_INTENT_ENGINE.get(winner, _council_engine(high_stakes)),
+        high_stakes=False if winner in no_stakes else high_stakes,
+        task_category=cat,
+        suggested_model_tier=tier,
+        efficiency_rationale=rat,
+        metadata=meta,
+    )
+
+
+def _classify_diff_override(lowered_prompt: str, high_stakes: bool) -> IntentClassification:
+    is_gate = bool(_GATE_RE.search(lowered_prompt))
+    intent = "GATE" if is_gate else "REVIEW"
+    cat, tier, rat = resolve_efficiency_profile(intent, high_stakes=high_stakes)
+    return IntentClassification(
+        intent=intent,
+        confidence=0.98 if is_gate else 0.97,
+        reason="Pre-commit verification keywords detected alongside git diff" if is_gate else "Unified git diff syntax detected in prompt or context",
+        suggested_mode="gate" if is_gate else "review_diff",
+        suggested_engine=_council_engine(high_stakes),
+        high_stakes=high_stakes,
+        task_category=cat,
+        suggested_model_tier=tier,
+        efficiency_rationale=rat,
+        metadata={"has_diff": True},
+    )
 
 
 def classify_intent(prompt: str, context: Optional[str] = None, diff: Optional[str] = None) -> IntentClassification:
@@ -446,41 +497,10 @@ def classify_intent(prompt: str, context: Optional[str] = None, diff: Optional[s
     lowered_prompt = (prompt or "").lower().strip()
     high_stakes = is_high_stakes(combined_text)
 
-    # 1. Explicit / Embedded Git Diff Check
-    has_diff = bool(diff and diff.strip()) or any(p.search(combined_text) for p in DIFF_PATTERNS)
-    if has_diff:
-        # If diff is paired with an explicit gate request, gate takes precedence
-        if _GATE_RE.search(lowered_prompt):
-            cat, tier, rat = resolve_efficiency_profile("GATE", high_stakes=high_stakes)
-            return IntentClassification(
-                intent="GATE",
-                confidence=0.98,
-                reason="Pre-commit verification keywords detected alongside git diff",
-                suggested_mode="gate",
-                suggested_engine=_council_engine(high_stakes),
-                high_stakes=high_stakes,
-                task_category=cat,
-                suggested_model_tier=tier,
-                efficiency_rationale=rat,
-                metadata={"has_diff": True}
-            )
-        cat, tier, rat = resolve_efficiency_profile("REVIEW", high_stakes=high_stakes)
-        return IntentClassification(
-            intent="REVIEW",
-            confidence=0.97,
-            reason="Unified git diff syntax detected in prompt or context",
-            suggested_mode="review_diff",
-            suggested_engine=_council_engine(high_stakes),
-            high_stakes=high_stakes,
-            task_category=cat,
-            suggested_model_tier=tier,
-            efficiency_rationale=rat,
-            metadata={"has_diff": True}
-        )
+    if bool(diff and diff.strip()) or any(p.search(combined_text) for p in DIFF_PATTERNS):
+        return _classify_diff_override(lowered_prompt, high_stakes)
 
-    # 2. Stack traces are unambiguous - do not let "review this traceback" become REVIEW.
-    has_stack_trace = any(p.search(combined_text) for p in STACK_TRACE_PATTERNS)
-    if has_stack_trace:
+    if any(p.search(combined_text) for p in STACK_TRACE_PATTERNS):
         cat, tier, rat = resolve_efficiency_profile("DEBUG", high_stakes=high_stakes)
         return IntentClassification(
             intent="DEBUG",
@@ -492,63 +512,14 @@ def classify_intent(prompt: str, context: Optional[str] = None, diff: Optional[s
             task_category=cat,
             suggested_model_tier=tier,
             efficiency_rationale=rat,
-            metadata={"has_stack_trace": True}
+            metadata={"has_stack_trace": True},
         )
 
-    # 3. Scored soft match. Weights keep historic precedence on non-overlapping
-    #    prompts while letting REVIEW/ARCHITECT beat DEVICE on collisions.
-    scores: Dict[str, float] = {}
-    if _GATE_RE.search(lowered_prompt):
-        scores["GATE"] = _SCORE_WEIGHTS["GATE"]
-    if _DEBUG_RE.search(lowered_prompt):
-        scores["DEBUG"] = _SCORE_WEIGHTS["DEBUG"]
-    if _DOCTOR_RE.search(lowered_prompt):
-        scores["DOCTOR"] = _SCORE_WEIGHTS["DOCTOR"]
-    if _SYNC_RE.search(lowered_prompt):
-        scores["SYNC"] = _SCORE_WEIGHTS["SYNC"]
-    if _MEMORY_RE.search(lowered_prompt):
-        scores["MEMORY"] = _SCORE_WEIGHTS["MEMORY"]
-    if lowered_prompt.startswith("review") or _REVIEW_RE.search(lowered_prompt):
-        scores["REVIEW"] = _SCORE_WEIGHTS["REVIEW"]
-        if lowered_prompt.startswith("review"):
-            scores["REVIEW"] += 1.5
-    if _ARCHITECT_RE.search(lowered_prompt):
-        scores["ARCHITECT"] = _SCORE_WEIGHTS["ARCHITECT"]
-    if _REASONING_RE.search(lowered_prompt):
-        scores["REASONING"] = _SCORE_WEIGHTS["REASONING"]
-    if _SCRAPE_RE.search(lowered_prompt):
-        scores["SCRAPE"] = _SCORE_WEIGHTS["SCRAPE"]
-    if _BROWSE_RE.search(lowered_prompt):
-        scores["BROWSE"] = _SCORE_WEIGHTS["BROWSE"]
-    if _DEVICE_RE.search(lowered_prompt):
-        scores["DEVICE"] = _SCORE_WEIGHTS["DEVICE"]
-    if _MESH_RE.search(lowered_prompt):
-        scores["MESH"] = _SCORE_WEIGHTS["MESH"]
-
-    if diff or re.match(r"(?:review|diff|debug|diagnose)\b", lowered_prompt):
-        scores.pop("SYNC", None)
-
+    scores = _score_soft_intents(lowered_prompt, diff)
     if scores:
-        winner = max(scores, key=lambda k: (scores[k], _SCORE_WEIGHTS.get(k, 0)))
-        meta: Dict[str, Any] = {"scores": scores}
-        if winner == "REVIEW":
-            meta["needs_git_diff"] = True
-        cat, tier, rat = resolve_efficiency_profile(winner, high_stakes=high_stakes)
-        return IntentClassification(
-            intent=winner,
-            confidence=_INTENT_CONFIDENCE.get(winner, 0.80),
-            reason=_INTENT_REASON.get(winner, "Scored intent match"),
-            suggested_mode=_INTENT_MODE.get(winner, "general"),
-            suggested_engine=_INTENT_ENGINE.get(winner, _council_engine(high_stakes)),
-            high_stakes=high_stakes if winner not in ("MEMORY", "DEVICE", "DOCTOR", "SYNC", "MESH", "SCRAPE", "BROWSE") else False,
-            task_category=cat,
-            suggested_model_tier=tier,
-            efficiency_rationale=rat,
-            metadata=meta,
-        )
+        return _build_scored_classification(scores, high_stakes)
 
-    # 4. Micro-tasks: only evaluated if no higher-precedence intents scored and prompt is not high-stakes
-    # No port probes in classify_intent to preserve the <1ms zero-I/O guarantee.
+    # 4. Micro-tasks
     if not high_stakes and _MICRO_RE.search(lowered_prompt):
         cat, tier, rat = resolve_efficiency_profile("MICRO", high_stakes=False)
         return IntentClassification(
@@ -577,6 +548,150 @@ def classify_intent(prompt: str, context: Optional[str] = None, diff: Optional[s
         efficiency_rationale=rat,
     )
 
+def _exec_sync_intent(triad_engine: Any, raw_prompt: str, args: Any, is_json: bool) -> None:
+    import argparse
+
+    toks = {t.strip(".,;:!?\"'").lstrip("-") for t in raw_prompt.lower().replace("’", "'").split()}
+    sync_args = argparse.Namespace(
+        dry_run=True,
+        apply=False,
+        all="all" in toks,
+        engine="engine" in toks,
+        launchers=("launchers" in toks) or ("launcher" in toks),
+        skills=("skills" in toks) or ("skill" in toks),
+        hooks=("hooks" in toks) or ("hook" in toks),
+        json=getattr(args, "json", False),
+    )
+    if not is_json:
+        print("[Triad Auto]: Executing ecosystem synchronization in safe preview mode (dry-run).")
+        print("To apply mutations to disk, run explicitly: triad sync --apply\n")
+    triad_engine.cmd_sync(sync_args)
+
+
+def _exec_browse_intent(triad_engine: Any, raw_prompt: str, args: Any) -> None:
+    paths = locate_workspace_paths(raw_prompt)
+    p_lower = raw_prompt.lower().strip()
+    is_pure_locator = any(p_lower.startswith(prefix) for prefix in (
+        "where is ", "where are ", "find file ", "locate file ", "locate path ",
+        "list files in ", "show files in ", "list directory ", "search files "
+    ))
+    if paths:
+        print(f"[Triad Local Browser]: Located {len(paths)} matching file path(s) in workspace:")
+        for p in paths[:15]:
+            print(f"    - {p}")
+        if len(paths) > 15:
+            print(f"    ... and {len(paths) - 15} more.")
+        print()
+    else:
+        print(f"[Triad Local Browser]: No matching file paths found in workspace for query: '{raw_prompt.strip()}'.")
+    if is_pure_locator or args is None:
+        return
+    if paths:
+        existing_ctx = getattr(args, "context", "") or ""
+        setattr(args, "context", (existing_ctx + "\nDiscovered local files:\n" + "\n".join(paths[:10])).strip())
+    if getattr(args, "task", "auto") in ("auto", None, ""):
+        setattr(args, "task", "browsing")
+    if not getattr(args, "prompt", None):
+        setattr(args, "prompt", raw_prompt)
+    triad_engine.cmd_consult(args)
+
+
+def _exec_consult_intent(triad_engine: Any, classification: IntentClassification, raw_prompt: str, args: Any) -> None:
+    if args is None:
+        print(f"[Triad Notice] Intent {classification.intent} classified in headless mode (no args provided).")
+        return
+    if not getattr(args, "prompt", None):
+        setattr(args, "prompt", raw_prompt)
+    if classification.suggested_engine == "competition":
+        setattr(args, "competition", True)
+    if getattr(args, "task", "auto") in ("auto", None, ""):
+        setattr(args, "task", classification.task_category)
+    if hasattr(args, "engine") and getattr(args, "engine", "auto") == "auto":
+        if classification.suggested_engine in ("llama", "ollama", "local"):
+            target_eng = "llama" if triad_engine.is_port_open("127.0.0.1", local_llm_port()) else "auto"
+            setattr(args, "engine", target_eng)
+        elif classification.suggested_engine != "auto":
+            setattr(args, "engine", classification.suggested_engine)
+    triad_engine.cmd_consult(args)
+
+
+def _exec_device_intent(triad_engine: Any, raw_prompt: str) -> int:
+    print("[Triad -> Hermes Android Bridge]:")
+    if not triad_engine.is_port_open("127.0.0.1", PORT_HERMES_RELAY):
+        print(f"❌ Android Relay port {PORT_HERMES_RELAY} is STANDBY (Phone app com.hermesandroid.bridge not dialed in).")
+        print(f"Ensure android_relay_runner.py is active in {ANDROID_RELAY_ENV}")
+    else:
+        print(f"✓ Android Relay port {PORT_HERMES_RELAY} is ONLINE.")
+    try:
+        from triad.egress import sanitize_egress
+    except ImportError:
+        from egress import sanitize_egress
+    hermes_prompt = sanitize_egress(raw_prompt)
+    print(f"Forwarding device task to Hermes: {hermes_prompt}")
+    if triad_engine.HERMES_PATH.exists():
+        res = subprocess.run([str(triad_engine.HERMES_PATH), "-z", hermes_prompt])
+        return res.returncode
+    print(f"Hermes binary not found at {triad_engine.HERMES_PATH}")
+    return 1
+
+
+def _exec_memory_intent(raw_prompt: str) -> None:
+    try:
+        from triad.egress import sanitize_egress, memory_query_allowed
+    except ImportError:
+        from egress import sanitize_egress, memory_query_allowed
+    mem_prompt = sanitize_egress(raw_prompt)
+    print(f"[Triad -> Local Memory Hub]: Recalling context for '{mem_prompt}'...")
+    mem0_ran = False
+    mem0_success = False
+    if MEM0_SCRIPT.exists() and memory_query_allowed(mem_prompt):
+        print("\n--- Mem0 Long-Term Memory Recall ---")
+        res = subprocess.run(["node", str(MEM0_SCRIPT), "search", mem_prompt])
+        mem0_ran, mem0_success = True, (res.returncode == 0)
+    elif MEM0_SCRIPT.exists():
+        print("\n--- Mem0 Long-Term Memory Recall ---")
+        print("Skipped: query looks like a security finding (memory_query_allowed).")
+        mem0_ran = True
+
+    print("\n--- PiecesOS Status ---")
+    pieces_reachable = False
+    try:
+        import urllib.request
+        # B310 suppressed below: local healthcheck on trusted loopback port, no injection surface
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT_PIECES_OS}/.well-known/health", timeout=2.0) as resp:  # nosec B310
+            if resp.status == 200:
+                pieces_reachable = True
+                print(f"✓ PiecesOS core daemon is reachable on port {PORT_PIECES_OS}.")
+    except Exception:
+        pass
+    if not pieces_reachable:
+        print(f"Note: PiecesOS port {PORT_PIECES_OS} is standby or busy.")
+    if mem0_success:
+        print("Memory recall completed via Mem0.")
+    elif mem0_ran:
+        print("Note: Mem0 query completed with no results or errors.")
+    else:
+        print(f"Note: Mem0 script not found at {MEM0_SCRIPT}.")
+
+
+def _exec_review_or_debug_intent(triad_engine: Any, classification: IntentClassification, raw_prompt: str, args: Any, env: Any) -> None:
+    if classification.intent == "GATE":
+        if classification.suggested_engine == "competition" and hasattr(args, "competition"):
+            args.competition = True
+        triad_engine.cmd_gate(args, env=env)
+        return
+    if not getattr(args, "prompt", None):
+        setattr(args, "prompt", raw_prompt)
+    if classification.suggested_engine == "competition":
+        setattr(args, "competition", True)
+    if classification.intent == "REVIEW":
+        triad_engine.cmd_review(args, env=env)
+        return
+    if not getattr(args, "error", None):
+        setattr(args, "error", raw_prompt)
+    triad_engine.cmd_debug(args)
+
+
 def execute_intent(classification: IntentClassification, raw_prompt: str, args: Any = None, env: Any = None) -> Optional[int]:
     """
     Executes the action corresponding to the classified intent by delegating
@@ -593,7 +708,6 @@ def execute_intent(classification: IntentClassification, raw_prompt: str, args: 
             print(f"  Efficiency Routing: {classification.efficiency_rationale}")
         print(f"  Target Mode: {classification.suggested_mode} | Recommended Engine: {classification.suggested_engine}\n")
 
-    # Import triad engine dispatchers lazily to avoid circular dependencies
     try:
         from triad import triad_engine
     except ImportError:
@@ -601,180 +715,18 @@ def execute_intent(classification: IntentClassification, raw_prompt: str, args: 
 
     if intent == "MESH":
         triad_engine.cmd_mesh(args)
-        return
-
-    if intent == "DOCTOR":
+    elif intent == "DOCTOR":
         triad_engine.cmd_doctor(args)
-        return
-
-    if intent == "SYNC":
-        raw_toks = raw_prompt.lower().replace("’", "'").split()
-        toks = {t.strip(".,;:!?\"'").lstrip("-") for t in raw_toks}
-
-        engine_req = "engine" in toks
-        launchers_req = ("launchers" in toks) or ("launcher" in toks)
-        skills_req = ("skills" in toks) or ("skill" in toks)
-        hooks_req = ("hooks" in toks) or ("hook" in toks)
-        all_req = "all" in toks
-
-        import argparse
-        # Natural language auto-dispatch strictly enforces dry-run to prevent accidental disk mutation
-        sync_args = argparse.Namespace(
-            dry_run=True,
-            apply=False,
-            all=all_req,
-            engine=engine_req,
-            launchers=launchers_req,
-            skills=skills_req,
-            hooks=hooks_req,
-            json=getattr(args, "json", False)
-        )
-        if not is_json:
-            print("[Triad Auto]: Executing ecosystem synchronization in safe preview mode (dry-run).")
-            print("To apply mutations to disk, run explicitly: triad sync --apply\n")
-        triad_engine.cmd_sync(sync_args)
-        return
-
-    if intent == "GATE":
-        # Pass competition flag if suggested or explicitly set
-        if classification.suggested_engine == "competition" and hasattr(args, "competition"):
-            args.competition = True
-        triad_engine.cmd_gate(args, env=env)
-        return
-
-    if intent == "REVIEW":
-        if not getattr(args, "prompt", None):
-            setattr(args, "prompt", raw_prompt)
-        if classification.suggested_engine == "competition":
-            setattr(args, "competition", True)
-        triad_engine.cmd_review(args, env=env)
-        return
-
-    if intent == "DEBUG":
-        if not getattr(args, "error", None):
-            setattr(args, "error", raw_prompt)
-        if not getattr(args, "prompt", None):
-            setattr(args, "prompt", raw_prompt)
-        if classification.suggested_engine == "competition":
-            setattr(args, "competition", True)
-        triad_engine.cmd_debug(args)
-        return
-
-    if intent == "BROWSE":
-        paths = locate_workspace_paths(raw_prompt)
-        p_lower = raw_prompt.lower().strip()
-        is_pure_locator = any(p_lower.startswith(prefix) for prefix in (
-            "where is ", "where are ", "find file ", "locate file ", "locate path ",
-            "list files in ", "show files in ", "list directory ", "search files "
-        ))
-
-        if paths:
-            print(f"[Triad Local Browser]: Located {len(paths)} matching file path(s) in workspace:")
-            for p in paths[:15]:
-                print(f"    - {p}")
-            if len(paths) > 15:
-                print(f"    ... and {len(paths) - 15} more.")
-            print()
-            if is_pure_locator:
-                return
-            if args is not None:
-                existing_ctx = getattr(args, "context", "") or ""
-                setattr(args, "context", (existing_ctx + "\nDiscovered local files:\n" + "\n".join(paths[:10])).strip())
-        else:
-            print(f"[Triad Local Browser]: No matching file paths found in workspace for query: '{raw_prompt.strip()}'.")
-            if is_pure_locator:
-                return
-
-        if args is not None:
-            if getattr(args, "task", "auto") in ("auto", None, ""):
-                setattr(args, "task", "browsing")
-            if not getattr(args, "prompt", None):
-                setattr(args, "prompt", raw_prompt)
-            triad_engine.cmd_consult(args)
-        return
-
-    if intent in ("SCRAPE", "REASONING", "ARCHITECT", "GENERAL", "MICRO"):
-        if args is not None:
-            if not getattr(args, "prompt", None):
-                setattr(args, "prompt", raw_prompt)
-            if classification.suggested_engine == "competition":
-                setattr(args, "competition", True)
-            if getattr(args, "task", "auto") in ("auto", None, ""):
-                setattr(args, "task", classification.task_category)
-            if hasattr(args, "engine") and getattr(args, "engine", "auto") == "auto":
-                if classification.suggested_engine in ("llama", "ollama", "local"):
-                    if triad_engine.is_port_open("127.0.0.1", local_llm_port()):
-                        setattr(args, "engine", "llama")
-                    else:
-                        setattr(args, "engine", "auto")
-                elif classification.suggested_engine != "auto":
-                    setattr(args, "engine", classification.suggested_engine)
-            triad_engine.cmd_consult(args)
-        else:
-            print(f"[Triad Notice] Intent {intent} classified in headless mode (no args provided).")
-        return
-
-    if intent == "DEVICE":
-        print("[Triad -> Hermes Android Bridge]:")
-        bridge_alive = triad_engine.is_port_open("127.0.0.1", PORT_HERMES_RELAY)
-        if not bridge_alive:
-            print(f"❌ Android Relay port {PORT_HERMES_RELAY} is STANDBY (Phone app com.hermesandroid.bridge not dialed in).")
-            print(f"Ensure android_relay_runner.py is active in {ANDROID_RELAY_ENV}")
-        else:
-            print(f"✓ Android Relay port {PORT_HERMES_RELAY} is ONLINE.")
-        try:
-            from triad.egress import sanitize_egress
-        except ImportError:
-            from egress import sanitize_egress
-        hermes_prompt = sanitize_egress(raw_prompt)
-        print(f"Forwarding device task to Hermes: {hermes_prompt}")
-        if triad_engine.HERMES_PATH.exists():
-            # Use -z (--oneshot) for script/pipeline single prompt execution
-            cmd = [str(triad_engine.HERMES_PATH), "-z", hermes_prompt]
-            res = subprocess.run(cmd)
-            return res.returncode
-        else:
-            print(f"Hermes binary not found at {triad_engine.HERMES_PATH}")
-            return 1
-
-    if intent == "MEMORY":
-        try:
-            from triad.egress import sanitize_egress, memory_query_allowed
-        except ImportError:
-            from egress import sanitize_egress, memory_query_allowed
-        mem_prompt = sanitize_egress(raw_prompt)
-        print(f"[Triad -> Local Memory Hub]: Recalling context for '{mem_prompt}'...")
-        mem0_ran = False
-        mem0_success = False
-        if MEM0_SCRIPT.exists() and memory_query_allowed(mem_prompt):
-            print("\n--- Mem0 Long-Term Memory Recall ---")
-            res = subprocess.run(["node", str(MEM0_SCRIPT), "search", mem_prompt])
-            mem0_ran = True
-            mem0_success = (res.returncode == 0)
-        elif MEM0_SCRIPT.exists():
-            print("\n--- Mem0 Long-Term Memory Recall ---")
-            print("Skipped: query looks like a security finding (memory_query_allowed).")
-            mem0_ran = True
-            mem0_success = False
-
-        print("\n--- PiecesOS Status ---")
-        pieces_reachable = False
-        try:
-            import urllib.request
-            # B310 suppressed below: local healthcheck on trusted loopback port, no injection surface
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT_PIECES_OS}/.well-known/health", timeout=2.0) as resp:  # nosec B310
-                if resp.status == 200:
-                    pieces_reachable = True
-                    print(f"✓ PiecesOS core daemon is reachable on port {PORT_PIECES_OS}.")
-        except Exception:
-            pass
-
-        if not pieces_reachable:
-            print(f"Note: PiecesOS port {PORT_PIECES_OS} is standby or busy.")
-        if mem0_success:
-            print("Memory recall completed via Mem0.")
-        elif mem0_ran:
-            print("Note: Mem0 query completed with no results or errors.")
-        else:
-            print(f"Note: Mem0 script not found at {MEM0_SCRIPT}.")
-        return None
+    elif intent == "SYNC":
+        _exec_sync_intent(triad_engine, raw_prompt, args, is_json)
+    elif intent in ("GATE", "REVIEW", "DEBUG"):
+        _exec_review_or_debug_intent(triad_engine, classification, raw_prompt, args, env)
+    elif intent == "BROWSE":
+        _exec_browse_intent(triad_engine, raw_prompt, args)
+    elif intent in ("SCRAPE", "REASONING", "ARCHITECT", "GENERAL", "MICRO"):
+        _exec_consult_intent(triad_engine, classification, raw_prompt, args)
+    elif intent == "DEVICE":
+        return _exec_device_intent(triad_engine, raw_prompt)
+    elif intent == "MEMORY":
+        _exec_memory_intent(raw_prompt)
+    return None
