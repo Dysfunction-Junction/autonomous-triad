@@ -383,66 +383,51 @@ SOURCE_DEPENDENCY_EXTENSIONS = (
 )
 
 
+def _list_git_files_z(cwd: Path, exec_env: dict, extra_args: List[str], err_label: str) -> List[str]:
+    """Run git ls-files -z with extra_args and return decoded non-.git paths."""
+    ret, out_bytes, err_bytes = run_subprocess_tree_safe_bytes(["git", "ls-files", "-z", *extra_args], cwd=cwd, env=exec_env)
+    if ret != 0:
+        err_msg = os.fsdecode(err_bytes).strip() if err_bytes else "Unknown git ls-files error"
+        print(f"\n❌ [Triad Gate Error] Failed to enumerate {err_label}: {err_msg}", file=sys.stderr)
+        sys.exit(1)
+    entries = [os.fsdecode(e) for e in out_bytes.split(b"\0") if e]
+    return [f for f in entries if not (f == ".git" or f.startswith(".git/"))]
+
+
+def _filter_source_dependency_paths(paths: List[str]) -> List[str]:
+    """Filter paths to uncommitted source/dependency files outside ignored tool directories."""
+    result: List[str] = []
+    for f in paths:
+        p_parts = Path(f).parts
+        if any(part in IGNORED_SOURCE_DEPENDENCY_DIR_NAMES for part in p_parts[:-1]):
+            continue
+        if f.endswith(SOURCE_DEPENDENCY_EXTENSIONS):
+            result.append(f)
+    return result
+
+
 def _check_no_uncommitted_source_dependencies(cwd: Path, exec_env: dict, in_worktree: bool = False, stage_name: str = "validation"):
     """
     Ensure no uncommitted or untracked source dependencies exist that could allow tests to pass
     falsely on uncommitted local files instead of the committed candidate tree.
     Uses NUL-terminated byte parsing (-z) to accurately handle spaces, special characters, and non-ASCII paths.
     """
-    # 1. Untracked files
-    ret, untracked_bytes, err_untracked = run_subprocess_tree_safe_bytes(
-        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
-        cwd=cwd, env=exec_env
-    )
-    if ret != 0:
-        err_msg = os.fsdecode(err_untracked).strip() if err_untracked else "Unknown git ls-files error"
-        print(f"\n❌ [Triad Gate Error] Failed to enumerate untracked files: {err_msg}", file=sys.stderr)
-        sys.exit(1)
-
-    untracked_entries = [os.fsdecode(e) for e in untracked_bytes.split(b"\0") if e]
-    untracked_list = [f for f in untracked_entries if not (f == ".git" or f.startswith(".git/"))]
-
+    untracked_list = _list_git_files_z(cwd, exec_env, ["--others", "--exclude-standard"], "untracked files")
     if untracked_list:
         if not in_worktree:
             print("\n❌ [Triad Gate BLOCKED] Untracked files present in working directory outside isolation:\n" + "\n".join(untracked_list), file=sys.stderr)
             print("Direct gate validation cannot certify the staged index when untracked files exist (tests could pass via uncommitted dependencies).", file=sys.stderr)
             print("Run with 'triad gate --worktree' for isolated ephemeral verification, or stage/ignore the untracked files.", file=sys.stderr)
             sys.exit(1)
-        else:
-            # In isolated worktree: block if untracked source files or dependencies were created
-            untracked_sources = []
-            for f in untracked_list:
-                p_parts = Path(f).parts
-                if any(part in IGNORED_SOURCE_DEPENDENCY_DIR_NAMES for part in p_parts[:-1]):
-                    continue
-                if f.endswith(SOURCE_DEPENDENCY_EXTENSIONS):
-                    untracked_sources.append(f)
-            if untracked_sources:
-                print(f"\n❌ [Triad Gate BLOCKED] Untracked source files present in isolated worktree ({stage_name}):\n" + "\n".join(f"  - {f}" for f in untracked_sources[:10]), file=sys.stderr)
-                print("Gate validation cannot certify the candidate tree when untracked source dependencies exist.", file=sys.stderr)
-                sys.exit(1)
+        untracked_sources = _filter_source_dependency_paths(untracked_list)
+        if untracked_sources:
+            print(f"\n❌ [Triad Gate BLOCKED] Untracked source files present in isolated worktree ({stage_name}):\n" + "\n".join(f"  - {f}" for f in untracked_sources[:10]), file=sys.stderr)
+            print("Gate validation cannot certify the candidate tree when untracked source dependencies exist.", file=sys.stderr)
+            sys.exit(1)
 
-    # 2. Ignored files
-    ret_ig, ignored_bytes, err_ignored = run_subprocess_tree_safe_bytes(
-        ["git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard"],
-        cwd=cwd, env=exec_env
-    )
-    if ret_ig != 0:
-        err_msg = os.fsdecode(err_ignored).strip() if err_ignored else "Unknown git ls-files error"
-        print(f"\n❌ [Triad Gate Error] Failed to enumerate ignored files: {err_msg}", file=sys.stderr)
-        sys.exit(1)
-
-    ignored_entries = [os.fsdecode(e) for e in ignored_bytes.split(b"\0") if e]
-    ignored_list = [f for f in ignored_entries if not (f == ".git" or f.startswith(".git/"))]
-
+    ignored_list = _list_git_files_z(cwd, exec_env, ["--others", "--ignored", "--exclude-standard"], "ignored files")
     if ignored_list:
-        potential_deps = []
-        for f in ignored_list:
-            p_parts = Path(f).parts
-            if any(part in IGNORED_SOURCE_DEPENDENCY_DIR_NAMES for part in p_parts[:-1]):
-                continue
-            if f.endswith(SOURCE_DEPENDENCY_EXTENSIONS):
-                potential_deps.append(f)
+        potential_deps = _filter_source_dependency_paths(ignored_list)
         if potential_deps:
             env_desc = "isolated worktree" if in_worktree else "working directory outside isolation"
             print(f"\n❌ [Triad Gate BLOCKED] Ignored uncommitted source files present in {env_desc} ({stage_name}):\n" + "\n".join(f"  - {f}" for f in potential_deps[:10]), file=sys.stderr)
@@ -455,6 +440,107 @@ def _clean_worktree_retry_artifacts(cwd: Path, candidate_tree: str, exec_env: di
     ret1, _, _ = run_subprocess_tree_safe(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=cwd, env=exec_env)
     ret2, _, _ = run_subprocess_tree_safe(["git", "clean", "-fdx", "-e", "node_modules", "-e", "node_modules/**", "-e", _VENV_DIR, "-e", "venv"], cwd=cwd, env=exec_env)
     return ret1 == 0 and ret2 == 0
+
+
+def _query_index_stage_modes(cwd: Path, exec_env: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Query git index stage modes for tracked files."""
+    stage_modes: Dict[str, str] = {}
+    ret_st, out_st, _ = run_subprocess_tree_safe_bytes(["git", "ls-files", "-z", "--stage"], cwd=cwd, env=exec_env)
+    if ret_st != 0 or not out_st:
+        return stage_modes
+    for entry in out_st.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            meta, path_b = entry.split(b"\t", 1)
+            stage_modes[os.fsdecode(path_b)] = meta.split(b" ")[0].decode("ascii", errors="replace")
+        except Exception:
+            pass
+    return stage_modes
+
+
+def _verify_submodule_entry(rel_path: str, file_path: Path, sha: str, cwd: Path, exec_env: Optional[Dict[str, str]]) -> Optional[str]:
+    """Verify a submodule gitlink checkout entry; return mismatch string or None."""
+    if not file_path.is_dir():
+        return f"M\t{rel_path} (submodule directory missing)"
+    ret_sub, sub_head, err_sub = run_subprocess_tree_safe(["git", "-C", str(file_path), "rev-parse", "HEAD"], cwd=cwd, env=exec_env)
+    if ret_sub != 0 or not sub_head.strip():
+        return f"M\t{rel_path} (submodule rev-parse failed: {err_sub.strip()})"
+    if sub_head.strip() != sha.strip():
+        return f"M\t{rel_path} (submodule commit mismatch: {sub_head.strip()} != {sha.strip()})"
+    ret_stat, out_stat, err_stat = run_subprocess_tree_safe(["git", "-C", str(file_path), "status", "--porcelain"], cwd=cwd, env=exec_env)
+    if ret_stat != 0:
+        return f"M\t{rel_path} (submodule status inspection failed: {err_stat.strip()})"
+    if out_stat.strip():
+        return f"M\t{rel_path} (submodule working tree has uncommitted modifications)"
+    return None
+
+
+def _verify_symlink_entry(rel_path: str, file_path: Path, sha: str, cwd: Path, exec_env: Optional[Dict[str, str]]) -> Optional[str]:
+    """Verify a symlink (120000) checkout entry; return mismatch string or None."""
+    if not file_path.is_symlink():
+        return f"M\t{rel_path} (expected symlink)"
+    ret_cat, exp_target_bytes, err = run_subprocess_tree_safe_bytes(["git", "cat-file", "blob", sha], cwd=cwd, env=exec_env)
+    if ret_cat != 0:
+        return f"! Failed to inspect symlink target for {rel_path}: {err}"
+    try:
+        actual_target = os.readlink(str(file_path))
+        expected_target = os.fsdecode(exp_target_bytes)
+        if actual_target != expected_target:
+            return f"M\t{rel_path} (symlink target mismatch: {actual_target} != {expected_target})"
+    except Exception as e:
+        return f"M\t{rel_path} (symlink read error: {e})"
+    return None
+
+
+def _check_file_mode_parity(rel_path: str, file_path: Path, mode: str, stage_modes: Dict[str, str]) -> Optional[str]:
+    """Verify executable mode parity across POSIX and Windows."""
+    if os.name == "nt":
+        if rel_path in stage_modes and stage_modes[rel_path] != mode:
+            return f"M\t{rel_path} (mode mismatch: index has {stage_modes[rel_path]}, candidate tree has {mode})"
+        return None
+    try:
+        is_exec = (os.lstat(str(file_path)).st_mode & 0o111) != 0
+        if mode == "100755" and not is_exec:
+            return f"M\t{rel_path} (mode mismatch: expected executable 100755, file is not executable)"
+        if mode == "100644" and is_exec:
+            return f"M\t{rel_path} (mode mismatch: expected non-executable 100644, file is executable)"
+    except Exception as e:
+        return f"M\t{rel_path} (mode inspection error: {e})"
+    return None
+
+
+def _verify_regular_file_entry(
+    rel_path: str,
+    file_path: Path,
+    mode: str,
+    candidate_tree: str,
+    stage_modes: Dict[str, str],
+    cwd: Path,
+    exec_env: Optional[Dict[str, str]],
+) -> List[str]:
+    """Verify a regular file (100644/100755) checkout entry and return any mismatch strings."""
+    if file_path.is_symlink():
+        return [f"M\t{rel_path} (expected regular file, found symlink)"]
+    if not file_path.is_file():
+        return [f"D\t{rel_path}"]
+    out: List[str] = []
+    mode_err = _check_file_mode_parity(rel_path, file_path, mode, stage_modes)
+    if mode_err:
+        out.append(mode_err)
+    ret_cat, exp_bytes, err = run_subprocess_tree_safe_bytes(
+        ["git", "cat-file", "--filters", f"{candidate_tree}:{rel_path}"],
+        cwd=cwd, env=exec_env,
+    )
+    if ret_cat != 0:
+        out.append(f"! Failed to get expected checkout bytes for {rel_path}: {err}")
+        return out
+    try:
+        if not _content_matches(file_path.read_bytes(), exp_bytes):
+            out.append(f"M\t{rel_path}")
+    except Exception as e:
+        out.append(f"M\t{rel_path} (read error: {e})")
+    return out
 
 
 def _verify_checkout_representation(
@@ -478,109 +564,22 @@ def _verify_checkout_representation(
     except Exception as e:
         return [f"! Failed to enumerate tree {candidate_tree}: {e}"]
 
-    # Query index stage modes to verify mode changes when core.fileMode=false
-    stage_modes: Dict[str, str] = {}
-    ret_st, out_st, _ = run_subprocess_tree_safe_bytes(["git", "ls-files", "-z", "--stage"], cwd=cwd, env=exec_env)
-    if ret_st == 0 and out_st:
-        for entry in out_st.split(b"\x00"):
-            if not entry:
-                continue
-            try:
-                meta, path_b = entry.split(b"\t", 1)
-                st_mode_str = meta.split(b" ")[0].decode("ascii", errors="replace")
-                stage_modes[os.fsdecode(path_b)] = st_mode_str
-            except Exception:
-                pass
-
-    mismatches = []
+    stage_modes = _query_index_stage_modes(cwd, exec_env)
+    mismatches: List[str] = []
     for rel_path, (mode, obj_type, sha) in entries.items():
         file_path = cwd / rel_path
-
         if mode == "160000" or obj_type == "commit":
-            # Submodule / gitlink certification
-            if not file_path.is_dir():
-                mismatches.append(f"M\t{rel_path} (submodule directory missing)")
-                continue
-            ret_sub, sub_head, err_sub = run_subprocess_tree_safe(["git", "-C", str(file_path), "rev-parse", "HEAD"], cwd=cwd, env=exec_env)
-            if ret_sub != 0 or not sub_head.strip():
-                mismatches.append(f"M\t{rel_path} (submodule rev-parse failed: {err_sub.strip()})")
-                continue
-            if sub_head.strip() != sha.strip():
-                mismatches.append(f"M\t{rel_path} (submodule commit mismatch: {sub_head.strip()} != {sha.strip()})")
-                continue
-            ret_stat, out_stat, err_stat = run_subprocess_tree_safe(["git", "-C", str(file_path), "status", "--porcelain"], cwd=cwd, env=exec_env)
-            if ret_stat != 0:
-                mismatches.append(f"M\t{rel_path} (submodule status inspection failed: {err_stat.strip()})")
-                continue
-            if out_stat.strip():
-                mismatches.append(f"M\t{rel_path} (submodule working tree has uncommitted modifications)")
+            err = _verify_submodule_entry(rel_path, file_path, sha, cwd, exec_env)
+            if err:
+                mismatches.append(err)
+        elif obj_type != "blob":
             continue
-
-        if obj_type != "blob":
-            continue
-
-        if mode == "120000":
-            # Symlink certification
-            if not file_path.is_symlink():
-                mismatches.append(f"M\t{rel_path} (expected symlink)")
-                continue
-
-            ret_cat, exp_target_bytes, err = run_subprocess_tree_safe_bytes(
-                ["git", "cat-file", "blob", sha],
-                cwd=cwd, env=exec_env
-            )
-            if ret_cat != 0:
-                mismatches.append(f"! Failed to inspect symlink target for {rel_path}: {err}")
-                continue
-
-            try:
-                actual_target = os.readlink(str(file_path))
-                expected_target = os.fsdecode(exp_target_bytes)
-                if actual_target != expected_target:
-                    mismatches.append(f"M\t{rel_path} (symlink target mismatch: {actual_target} != {expected_target})")
-            except Exception as e:
-                mismatches.append(f"M\t{rel_path} (symlink read error: {e})")
-
+        elif mode == "120000":
+            err = _verify_symlink_entry(rel_path, file_path, sha, cwd, exec_env)
+            if err:
+                mismatches.append(err)
         elif mode in ("100644", "100755"):
-            # Regular file certification
-            if file_path.is_symlink():
-                mismatches.append(f"M\t{rel_path} (expected regular file, found symlink)")
-                continue
-            if not file_path.is_file():
-                mismatches.append(f"D\t{rel_path}")
-                continue
-
-            # Verify executable mode parity
-            if os.name != "nt":
-                try:
-                    st = os.lstat(str(file_path))
-                    is_exec = (st.st_mode & 0o111) != 0
-                    if mode == "100755" and not is_exec:
-                        mismatches.append(f"M\t{rel_path} (mode mismatch: expected executable 100755, file is not executable)")
-                    elif mode == "100644" and is_exec:
-                        mismatches.append(f"M\t{rel_path} (mode mismatch: expected non-executable 100644, file is executable)")
-                except Exception as e:
-                    mismatches.append(f"M\t{rel_path} (mode inspection error: {e})")
-            else:
-                # Windows handling: check stage mode recorded in index when core.fileMode=false
-                if rel_path in stage_modes and stage_modes[rel_path] != mode:
-                    mismatches.append(f"M\t{rel_path} (mode mismatch: index has {stage_modes[rel_path]}, candidate tree has {mode})")
-
-            ret_cat, exp_bytes, err = run_subprocess_tree_safe_bytes(
-                ["git", "cat-file", "--filters", f"{candidate_tree}:{rel_path}"],
-                cwd=cwd, env=exec_env
-            )
-            if ret_cat != 0:
-                mismatches.append(f"! Failed to get expected checkout bytes for {rel_path}: {err}")
-                continue
-
-            try:
-                cur_bytes = file_path.read_bytes()
-                if not _content_matches(cur_bytes, exp_bytes):
-                    mismatches.append(f"M\t{rel_path}")
-            except Exception as e:
-                mismatches.append(f"M\t{rel_path} (read error: {e})")
-
+            mismatches.extend(_verify_regular_file_entry(rel_path, file_path, mode, candidate_tree, stage_modes, cwd, exec_env))
     return mismatches
 
 
@@ -619,6 +618,23 @@ def write_proposed_fix_patch(repo_root: Path, text: str) -> Optional[Path]:
     return dest
 
 
+def _persist_direct_fix_notice(cwd: Path, advisor_fix: str) -> None:
+    """Persist proposed fix under .git and print direct-execution instructions without mutating files."""
+    patch_file = None
+    try:
+        patch_file = write_proposed_fix_patch(cwd, advisor_fix)
+    except Exception:
+        patch_file = None
+    if patch_file is not None:
+        print(f"\n[Triad Direct Execution Notice] Self-healing fix proposed by Advisory Council persisted to:\n  {patch_file}")
+    else:
+        print("\n[Triad Direct Execution Notice] Could not persist the proposed fix under the git directory; see the output above.")
+    print("Direct execution preserves working directory files without uncoordinated in-place mutation.")
+    if patch_file is not None:
+        print(f"To review or apply the fix: git apply \"{patch_file}\"")
+    print("Or run with 'triad gate --worktree --apply-verified' for isolated verification and atomic application.")
+
+
 def _handle_validation_failure(
     *,
     stage_label: str,
@@ -647,13 +663,11 @@ def _handle_validation_failure(
             ``args._self_healed_patches`` and returns the new ``(attempt, candidate_tree)``
             so the caller can restart the validation sequence.
     """
-    if in_worktree:
-        if not _clean_worktree_retry_artifacts(cwd, candidate_tree, exec_env):
-            print("\n❌ [Triad Gate Error] Failed to restore worktree baseline before retry.", file=sys.stderr)
-            sys.exit(1)
+    if in_worktree and not _clean_worktree_retry_artifacts(cwd, candidate_tree, exec_env):
+        print("\n❌ [Triad Gate Error] Failed to restore worktree baseline before retry.", file=sys.stderr)
+        sys.exit(1)
 
     print(f"\n❌ [Triad Gate: {stage_label}:\n{diag_output}")
-
     if attempt >= max_retries:
         print(f"\n❌ [Triad Gate FAILED] {exhausted_label}")
         sys.exit(1)
@@ -664,19 +678,7 @@ def _handle_validation_failure(
     print(f"[Advisory Council Proposed Fix]:\n{advisor_fix}\n")
 
     if not in_worktree:
-        patch_file = None
-        try:
-            patch_file = write_proposed_fix_patch(cwd, advisor_fix)
-        except Exception:
-            patch_file = None
-        if patch_file is not None:
-            print(f"\n[Triad Direct Execution Notice] Self-healing fix proposed by Advisory Council persisted to:\n  {patch_file}")
-        else:
-            print("\n[Triad Direct Execution Notice] Could not persist the proposed fix under the git directory; see the output above.")
-        print("Direct execution preserves working directory files without uncoordinated in-place mutation.")
-        if patch_file is not None:
-            print(f"To review or apply the fix: git apply \"{patch_file}\"")
-        print("Or run with 'triad gate --worktree --apply-verified' for isolated verification and atomic application.")
+        _persist_direct_fix_notice(cwd, advisor_fix)
         sys.exit(1)
 
     if not apply_patch_text(advisor_fix, cwd=cwd, env=exec_env, allow_3way=True):
@@ -755,6 +757,111 @@ def _clear_import_index_caches() -> None:
     _FILE_IMPORT_CACHE.clear()
 
 
+def _call_func_name(func: ast.AST) -> str:
+    """Return simple name or attribute name of an AST Call target."""
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def _tokens_from_call(n: ast.Call, file_tokens: Set[str]) -> None:
+    """Extract module name tokens from dynamic import calls."""
+    if _call_func_name(n.func) not in ("import_module", "__import__") or not n.args:
+        return
+    for c in ast.walk(n.args[0]):
+        if isinstance(c, ast.Constant) and isinstance(c.value, str):
+            file_tokens.update(re.findall(r"[A-Za-z_]\w*", c.value))
+
+
+def _tokens_from_const(n: ast.Constant, file_tokens: Set[str]) -> None:
+    """Extract dotted and path-like tokens from short string constants."""
+    if not isinstance(n.value, str) or not (0 < len(n.value) < 200):
+        return
+    v = n.value.replace("\\", "/")
+    file_tokens.add(v)
+    file_tokens.add(v.rsplit("/", 1)[-1])
+    for match in re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", n.value):
+        file_tokens.update(match.split("."))
+
+
+def _tokens_from_call_or_const(n: ast.AST, file_tokens: Set[str]) -> None:
+    """Extract dynamic import call tokens and string constant module references."""
+    if isinstance(n, ast.Call):
+        _tokens_from_call(n, file_tokens)
+    elif isinstance(n, ast.Constant):
+        _tokens_from_const(n, file_tokens)
+
+
+def _tokens_from_ast_node(n: ast.AST, file_tokens: Set[str]) -> None:
+    """Extract imported module names, call targets, and dotted string tokens from one AST node."""
+    if isinstance(n, ast.Import):
+        for a in n.names:
+            file_tokens.update(a.name.split("."))
+        return
+    if isinstance(n, ast.ImportFrom):
+        if n.module:
+            file_tokens.update(n.module.split("."))
+        file_tokens.update(a.name for a in n.names)
+        return
+    _tokens_from_call_or_const(n, file_tokens)
+
+
+def _get_file_import_tokens(p: Path, mtime_ns: int, size: int) -> Optional[Set[str]]:
+    """Return cached or freshly parsed import tokens for a Python file; None on read error."""
+    p_str = str(p)
+    cached = _FILE_IMPORT_CACHE.get(p_str)
+    if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+        return cached[2]
+    content = ""
+    try:
+        content = p.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(content)
+        file_tokens: Set[str] = set()
+        for n in ast.walk(tree):
+            _tokens_from_ast_node(n, file_tokens)
+    except (SyntaxError, ValueError, RecursionError):
+        file_tokens = set()
+        for tok in set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", content)):
+            file_tokens.update(tok.split("."))
+    except OSError:
+        return None
+    if len(_FILE_IMPORT_CACHE) >= _MAX_FILE_IMPORT_CACHE_ENTRIES:
+        _FILE_IMPORT_CACHE.clear()
+    _FILE_IMPORT_CACHE[p_str] = (mtime_ns, size, file_tokens)
+    return file_tokens
+
+
+def _should_walk_import_dir(root: str, rel_root: str, d: str) -> bool:
+    """Return True if directory d should be walked when building the import index."""
+    if d in SKIP_IMPORT_INDEX_DIRS:
+        return False
+    if rel_root == "." and d in (".cursor", ".next", ".turbo"):
+        return False
+    if (rel_root == ".triad" or rel_root.startswith(".triad/")) and d == "worktrees":
+        return False
+    return not (Path(root) / d / "pyvenv.cfg").exists()
+
+
+def _index_python_file(p: Path, cwd_resolved: Path, imported_to_callers: Dict[str, Set[str]]) -> bool:
+    """Index tokens for one Python file; return False if stat/read failed."""
+    try:
+        rel_str = str(p.relative_to(cwd_resolved)).replace("\\", "/")
+    except ValueError:
+        rel_str = str(p).replace("\\", "/")
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    file_tokens = _get_file_import_tokens(p, st.st_mtime_ns, st.st_size)
+    if file_tokens is None:
+        return False
+    for tok in file_tokens:
+        imported_to_callers.setdefault(tok, set()).add(rel_str)
+    return True
+
+
 @lru_cache(maxsize=8)
 def _import_index(cwd_resolved: Path) -> Optional[Dict[str, Set[str]]]:
     """
@@ -764,86 +871,30 @@ def _import_index(cwd_resolved: Path) -> Optional[Dict[str, Set[str]]]:
     imported_to_callers: Dict[str, Set[str]] = {}
     for root, dirs, files in os.walk(str(cwd_resolved)):
         rel_root = os.path.relpath(root, str(cwd_resolved)).replace("\\", "/")
-        dirs[:] = [
-            d for d in dirs
-            if d not in SKIP_IMPORT_INDEX_DIRS
-            and not (rel_root == "." and d in (".cursor", ".next", ".turbo"))
-            and not ((rel_root == ".triad" or rel_root.startswith(".triad/")) and d == "worktrees")
-            and not (Path(root) / d / "pyvenv.cfg").exists()
-        ]
+        dirs[:] = [d for d in dirs if _should_walk_import_dir(root, rel_root, d)]
         for f in files:
-            if not f.endswith(".py"):
-                continue
-            p = Path(root) / f
-            try:
-                rel = p.relative_to(cwd_resolved)
-            except ValueError:
-                rel = p
-            rel_str = str(rel).replace("\\", "/")
-
-            p_str = str(p)
-            try:
-                st = p.stat()
-                mtime_ns = st.st_mtime_ns
-                size = st.st_size
-            except OSError:
-                return None  # conservative fallback -> caller treats as "has importers"
-
-            cached = _FILE_IMPORT_CACHE.get(p_str)
-            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
-                file_tokens = cached[2]
-            else:
-                try:
-                    content = p.read_text(encoding="utf-8", errors="ignore")
-                    tree = ast.parse(content)
-                    file_tokens = set()
-                    for n in ast.walk(tree):
-                        if isinstance(n, ast.Import):
-                            for a in n.names:
-                                for part in a.name.split("."):
-                                    file_tokens.add(part)
-                        elif isinstance(n, ast.ImportFrom):
-                            if n.module:
-                                for part in n.module.split("."):
-                                    file_tokens.add(part)
-                            for a in n.names:
-                                file_tokens.add(a.name)
-                        elif isinstance(n, ast.Call):
-                            func_id = ""
-                            if isinstance(n.func, ast.Name):
-                                func_id = n.func.id
-                            elif isinstance(n.func, ast.Attribute):
-                                func_id = n.func.attr
-                            if func_id in ("import_module", "__import__") and n.args:
-                                for c in ast.walk(n.args[0]):
-                                    if isinstance(c, ast.Constant) and isinstance(c.value, str):
-                                        for part in re.findall(r"[A-Za-z_]\w*", c.value):
-                                            file_tokens.add(part)
-                        elif isinstance(n, ast.Constant) and isinstance(n.value, str) and 0 < len(n.value) < 200:
-                            v = n.value.replace("\\", "/")
-                            file_tokens.add(v)
-                            file_tokens.add(v.rsplit("/", 1)[-1])
-                            for match in re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", n.value):
-                                for part in match.split("."):
-                                    file_tokens.add(part)
-                    if len(_FILE_IMPORT_CACHE) >= _MAX_FILE_IMPORT_CACHE_ENTRIES:
-                        _FILE_IMPORT_CACHE.clear()
-                    _FILE_IMPORT_CACHE[p_str] = (mtime_ns, size, file_tokens)
-                except (SyntaxError, ValueError, RecursionError):
-                    file_tokens = set()
-                    for tok in set(re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", content)):
-                        for part in tok.split("."):
-                            file_tokens.add(part)
-                    if len(_FILE_IMPORT_CACHE) >= _MAX_FILE_IMPORT_CACHE_ENTRIES:
-                        _FILE_IMPORT_CACHE.clear()
-                    _FILE_IMPORT_CACHE[p_str] = (mtime_ns, size, file_tokens)
-                except OSError:
-                    return None
-
-            for tok in file_tokens:
-                imported_to_callers.setdefault(tok, set()).add(rel_str)
+            if f.endswith(".py") and not _index_python_file(Path(root) / f, cwd_resolved, imported_to_callers):
+                return None
 
     return imported_to_callers
+
+
+def _referenced_in_manifests(name: str, cwd: Path) -> bool:
+    """Return True if build manifests or CI workflows reference module name."""
+    manifest_paths = [cwd / m for m in BUILD_MANIFEST_NAMES]
+    wf_dir = cwd / ".github" / "workflows"
+    if wf_dir.exists():
+        manifest_paths.extend(wf_dir.glob("*.yml"))
+        manifest_paths.extend(wf_dir.glob("*.yaml"))
+    pat = re.compile(rf"\b{re.escape(name)}\b")
+    for mp in manifest_paths:
+        if mp.exists() and mp.is_file():
+            try:
+                if pat.search(mp.read_text(encoding="utf-8", errors="ignore")):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def _has_importers(name: str, cwd: Path) -> bool:
@@ -864,94 +915,78 @@ def _has_importers(name: str, cwd: Path) -> bool:
             norm_caller = norm_caller[2:]
         if norm_caller not in own:
             return True
+    return _referenced_in_manifests(name, cwd)
 
-    # Check if entrypoints, manifests, or CI workflows reference this module name
-    manifest_paths = [cwd / m for m in BUILD_MANIFEST_NAMES]
-    wf_dir = cwd / ".github" / "workflows"
-    if wf_dir.exists():
-        manifest_paths.extend(wf_dir.glob("*.yml"))
-        manifest_paths.extend(wf_dir.glob("*.yaml"))
-    pat = re.compile(rf"\b{re.escape(name)}\b")
-    for mp in manifest_paths:
-        if mp.exists() and mp.is_file():
-            try:
-                txt = mp.read_text(encoding="utf-8", errors="ignore")
-                if pat.search(txt):
-                    return True
-            except OSError:
-                pass
 
-    return False
+def _resolve_file_test_pattern(f: str, cwd: Path) -> Tuple[bool, Optional[str]]:
+    """Resolve one changed file: returns (skip_file, matched_test_file_or_None_for_full_suite)."""
+    norm = f.replace("\\", "/")
+    base = os.path.basename(norm)
+    name, ext = os.path.splitext(base)
+
+    if name in CORE_MODULE_NAMES or base in BUILD_MANIFEST_NAMES or base.startswith("requirements"):
+        return False, None
+    if base.startswith("test_") and ext == ".py":
+        return False, base
+    if is_doc_or_asset_file(norm):
+        if _has_importers(name, cwd) or _has_importers(base, cwd):
+            return False, None
+        if ext.lower() in (".md", ".txt", ".rst"):
+            return True, None
+        return False, None
+    if ext != ".py" or _has_importers(name, cwd):
+        return False, None
+    candidate_name = f"test_{name}.py"
+    if (cwd / "triad" / "tests" / candidate_name).exists() or (cwd / "tests" / candidate_name).exists():
+        return False, candidate_name
+    return False, None
 
 
 def _resolve_targeted_test_pattern(changed_files: List[str], cwd: Path) -> str:
     """Resolve targeted test pattern from changed files, falling back to 'test_*.py' for core/imported files or ambiguity."""
     if not changed_files:
         return _DEFAULT_TEST_PATTERN
-    matched_patterns = set()
+    matched_patterns: Set[str] = set()
     for f in changed_files:
-        norm = f.replace("\\", "/")
-        base = os.path.basename(norm)
-        name, ext = os.path.splitext(base)
-
-        # 1. Core infrastructure or build manifest files MUST trigger full test suite
-        if name in CORE_MODULE_NAMES or base in BUILD_MANIFEST_NAMES or base.startswith("requirements"):
-            return _DEFAULT_TEST_PATTERN
-
-        # 2. Test file itself modified
-        if base.startswith("test_") and ext == ".py":
-            matched_patterns.add(base)
+        skip, pat = _resolve_file_test_pattern(f, cwd)
+        if skip:
             continue
-
-        # 3. Documentation or non-code assets
-        if is_doc_or_asset_file(norm):
-            if _has_importers(name, cwd) or _has_importers(base, cwd):
-                return _DEFAULT_TEST_PATTERN
-            # Pure documentation files can be safely skipped
-            if ext.lower() in (".md", ".txt", ".rst"):
-                continue
-            # Any other non-pure-doc asset (e.g. .json, .yaml, .png, templates) triggers full suite
+        if pat is None:
             return _DEFAULT_TEST_PATTERN
-
-        # 4. Only Python source files can resolve to targeted Python tests
-        if ext != ".py":
-            return _DEFAULT_TEST_PATTERN
-
-        # 5. If any other module or external test imports this module, partial testing is unsound
-        if _has_importers(name, cwd):
-            return _DEFAULT_TEST_PATTERN
-
-        candidate_name = f"test_{name}.py"
-        if (cwd / "triad" / "tests" / candidate_name).exists() or (cwd / "tests" / candidate_name).exists():
-            matched_patterns.add(candidate_name)
-        else:
-            return _DEFAULT_TEST_PATTERN
+        matched_patterns.add(pat)
 
     if matched_patterns:
         return ",".join(sorted(matched_patterns))
     return _DEFAULT_TEST_PATTERN
 
 
+def _probe_venv_python(exe: Path, root: Path) -> Optional[str]:
+    """Return str(exe) if exe is an existing executable Python binary, else None."""
+    if not exe.is_file():
+        return None
+    try:
+        ret, _, _ = run_subprocess_tree_safe([str(exe), "-c", "0"], cwd=root, timeout=5)
+        if ret == 0:
+            return str(exe)
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_gate_python(cwd: Optional[Path] = None, extra_roots: Optional[List[Optional[Union[Path, str]]]] = None) -> str:
     """Prefer a repo-local .venv Python over sys.executable (e.g., Windows Store Python during git hooks)."""
     roots: List[Path] = []
     for candidate_root in [cwd, *(extra_roots or [])]:
-        if candidate_root is None:
-            continue
-        p = Path(candidate_root)
-        if p not in roots:
-            roots.append(p)
+        if candidate_root is not None:
+            p = Path(candidate_root)
+            if p not in roots:
+                roots.append(p)
     rel_bins = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
     for root in roots:
         for rel in rel_bins:
-            exe = root / _VENV_DIR / rel
-            if exe.is_file():
-                try:
-                    ret, _, _ = run_subprocess_tree_safe([str(exe), "-c", "0"], cwd=root, timeout=5)
-                    if ret == 0:
-                        return str(exe)
-                except Exception:
-                    continue
+            found = _probe_venv_python(root / _VENV_DIR / rel, root)
+            if found:
+                return found
     return sys.executable
 
 
@@ -996,485 +1031,464 @@ def _run_gate(args, env: Optional[Dict[str, str]] = None, in_worktree: bool = Fa
             shutil.rmtree(str(gate_pycache_dir), ignore_errors=True)
 
 
-def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool = False, review_base: Optional[str] = None, cwd: Optional[Path] = None, gate_pycache_dir: Optional[Path] = None):
-    _import_index.cache_clear()
-    cwd = (cwd or Path.cwd()).resolve()
-    exec_env = dict(os.environ if env is None else env)
-    exec_env["TRIAD_GATE_ACTIVE"] = "1"
-    in_worktree = getattr(args, "_in_worktree", False) or in_worktree
-    review_base = getattr(args, "_review_base", None) or review_base
-
-    # Reject combination of --apply-verified with targeted test execution up front
-    _check_apply_verified_safety(args, exec_env)
-
-    ret_head, initial_head_commit, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, env=exec_env)
-    initial_head_commit = initial_head_commit.strip() if ret_head == 0 else "UNBORN"
-
-    # Resolve target baseline tree for change detection and diff
+def _resolve_gate_target_base(review_base: Optional[str], cwd: Path, exec_env: Dict[str, str]) -> str:
+    """Resolve baseline tree OID for diffing candidate changes."""
     try:
         if review_base:
             ret_base, base_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", f"{review_base}^{{tree}}"], cwd=cwd, env=exec_env)
             if ret_base == 0 and base_tree.strip():
-                target_base = base_tree.strip()
-            else:
-                ret_base2, base_tree2, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", review_base], cwd=cwd, env=exec_env)
-                target_base = base_tree2.strip() if ret_base2 == 0 and base_tree2.strip() else review_base
-        else:
-            ret_head_tree, head_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD^{tree}"], cwd=cwd, env=exec_env)
-            target_base = head_tree.strip() if ret_head_tree == 0 and head_tree.strip() else get_empty_tree_oid(cwd)
+                return base_tree.strip()
+            ret_base2, base_tree2, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", review_base], cwd=cwd, env=exec_env)
+            return base_tree2.strip() if ret_base2 == 0 and base_tree2.strip() else review_base
+        ret_head_tree, head_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD^{tree}"], cwd=cwd, env=exec_env)
+        return head_tree.strip() if ret_head_tree == 0 and head_tree.strip() else get_empty_tree_oid(cwd)
     except Exception as e:
         print(f"\n❌ [Triad Gate BLOCKED] Failed to resolve baseline tree: {e}", file=sys.stderr)
         sys.exit(1)
 
-    def _verify_final_stability(cand_tree: Optional[str] = None, init_wt: Optional[str] = None, init_fp: Optional[dict] = None):
-        c_tree = cand_tree if cand_tree is not None else candidate_tree
-        i_wt = init_wt if init_wt is not None else initial_wt_tree
-        i_fp = init_fp if init_fp is not None else initial_fingerprint
-        ret_head, current_head_commit, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, env=exec_env)
-        current_head_commit = current_head_commit.strip() if ret_head == 0 else "UNBORN"
-        if current_head_commit != initial_head_commit:
-            print(f"\n❌ [Triad Gate BLOCKED] Git HEAD was modified during validation (expected {initial_head_commit[:10]}, got {current_head_commit[:10]}).", file=sys.stderr)
+
+def _verify_final_stability(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    initial_head_commit: str,
+    c_tree: str,
+    i_wt: str,
+    i_fp: dict,
+    in_worktree: bool,
+) -> None:
+    """Verify HEAD, working tree, disk fingerprint, index, and untracked source deps stayed invariant."""
+    ret_head, current_head_commit, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, env=exec_env)
+    current_head_commit = current_head_commit.strip() if ret_head == 0 else "UNBORN"
+    if current_head_commit != initial_head_commit:
+        print(f"\n❌ [Triad Gate BLOCKED] Git HEAD was modified during validation (expected {initial_head_commit[:10]}, got {current_head_commit[:10]}).", file=sys.stderr)
+        sys.exit(1)
+    post_wt = snapshot_worktree_tree(cwd, head_tree=c_tree, env=exec_env)
+    if post_wt != i_wt:
+        _, diff_summary, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", i_wt, post_wt], cwd=cwd, env=exec_env)
+        print(f"\n❌ [Triad Gate BLOCKED] Working tree was modified during evaluation:\n{diff_summary}", file=sys.stderr)
+        sys.exit(1)
+    post_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
+    fp_match, mutated = fingerprints_match(i_fp, post_fingerprint)
+    if not fp_match:
+        print("\n❌ [Triad Gate BLOCKED] Working tree files mutated on disk during evaluation:\n" + "\n".join(mutated), file=sys.stderr)
+        sys.exit(1)
+    ret, post_idx, _ = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
+    if ret != 0 or post_idx.strip() != c_tree:
+        print("\n❌ [Triad Gate BLOCKED] Git index was modified during evaluation.", file=sys.stderr)
+        sys.exit(1)
+    _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="post-validation")
+
+
+def _verify_pre_check_parity(cwd: Path, candidate_tree: str, initial_wt_tree: str, in_worktree: bool, exec_env: Dict[str, str]) -> None:
+    """Verify working tree matches candidate index before running validation checks."""
+    if in_worktree:
+        if initial_wt_tree != candidate_tree:
+            print("\n❌ [Triad Gate Error] Isolated working tree differs from candidate index.", file=sys.stderr)
             sys.exit(1)
-        post_wt = snapshot_worktree_tree(cwd, head_tree=c_tree, env=exec_env)
-        if post_wt != i_wt:
-            ret, diff_summary, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", i_wt, post_wt], cwd=cwd, env=exec_env)
-            print(f"\n❌ [Triad Gate BLOCKED] Working tree was modified during evaluation:\n{diff_summary}", file=sys.stderr)
+        wt_mismatches = _eng("_verify_checkout_representation", _verify_checkout_representation)(cwd, candidate_tree, exec_env=exec_env)
+        if wt_mismatches:
+            print("\n❌ [Triad Gate Error] Isolated worktree bytes do not match expected checkout representation:\n" + "\n".join(wt_mismatches), file=sys.stderr)
             sys.exit(1)
-        post_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
-        fp_match, mutated = fingerprints_match(i_fp, post_fingerprint)
-        if not fp_match:
-            diff_msg = "\n".join(mutated)
-            print(f"\n❌ [Triad Gate BLOCKED] Working tree files mutated on disk during evaluation:\n{diff_msg}", file=sys.stderr)
-            sys.exit(1)
-        ret, post_idx, _ = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
-        if ret != 0 or post_idx.strip() != c_tree:
-            print("\n❌ [Triad Gate BLOCKED] Git index was modified during evaluation.", file=sys.stderr)
-            sys.exit(1)
-        _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="post-validation")
+        return
 
-    print(f"[Triad Gate] Running pre-commit verification in {cwd}...\n")
-    max_retries = max(0, getattr(args, "max_retries", 1))
-
-    tsconfig = cwd / "tsconfig.json"
-    package_json = cwd / _PACKAGE_JSON
-    test_timeout = int(os.environ.get("TRIAD_TEST_TIMEOUT", getattr(args, "test_timeout", 300)))
-
-    attempt = 0
-    candidate_tree = None
-    while attempt <= max_retries:
-        _import_index.cache_clear()
-        if attempt > 0 and gate_pycache_dir and gate_pycache_dir.exists():
-            shutil.rmtree(str(gate_pycache_dir), ignore_errors=True)
-            gate_pycache_dir.mkdir(parents=True, exist_ok=True)
-        # Capture candidate tree snapshot before running validation checks
-        ret, candidate_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
-        if ret != 0 or not candidate_tree.strip():
-            print(f"\n❌ [Triad Gate Error] Failed to capture candidate tree snapshot: {err}", file=sys.stderr)
-            sys.exit(1)
-        candidate_tree = candidate_tree.strip()
-
-        # Capture content-based baseline working-tree snapshot and filesystem fingerprint
-        try:
-            initial_wt_tree = snapshot_worktree_tree(cwd, head_tree=candidate_tree, env=exec_env)
-            initial_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
-        except Exception as e:
-            print(f"\n❌ [Triad Gate Error] Failed to establish working tree baseline: {e}", file=sys.stderr)
-            sys.exit(1)
-
-        # Check for uncommitted source dependencies first
-        _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="pre-validation")
-
-        # Verify working tree parity with candidate index
-        if in_worktree:
-            if initial_wt_tree != candidate_tree:
-                print("\n❌ [Triad Gate Error] Isolated working tree differs from candidate index.", file=sys.stderr)
-                sys.exit(1)
-            # Certify checkout-byte representation in isolated worktree
-            wt_mismatches = _eng("_verify_checkout_representation", _verify_checkout_representation)(cwd, candidate_tree, exec_env=exec_env)
-            if wt_mismatches:
-                diff_msg = ":\n" + "\n".join(wt_mismatches)
-                print(f"\n❌ [Triad Gate Error] Isolated worktree bytes do not match expected checkout representation{diff_msg}", file=sys.stderr)
-                sys.exit(1)
-        else:
-            # Direct gate execution: ensure actual working-tree bytes match the candidate index
-            if initial_wt_tree != candidate_tree:
-                _, unstaged_diff, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", candidate_tree, initial_wt_tree], cwd=cwd, env=exec_env)
-                diff_msg = ":\n" + unstaged_diff.strip() if unstaged_diff.strip() else ""
-                print(f"\n❌ [Triad Gate BLOCKED] Working tree differs from candidate index{diff_msg}", file=sys.stderr)
-                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
-                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
-                sys.exit(1)
-
-            run_subprocess_tree_safe(["git", "update-index", "-q", "--refresh"], cwd=cwd, env=exec_env)
-            _, diff_files, _ = run_subprocess_tree_safe(["git", "diff-files", "--no-color", "--name-status"], cwd=cwd, env=exec_env)
-            if diff_files.strip():
-                print(f"\n❌ [Triad Gate BLOCKED] Tracked files have unstaged modifications:\n{diff_files.strip()}", file=sys.stderr)
-                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
-                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
-                sys.exit(1)
-
-            # Certify filesystem bytes against expected checkout representation for tracked files (detecting clean-filter bypasses)
-            mismatched_files = _verify_checkout_representation(cwd, candidate_tree, exec_env=exec_env)
-            if mismatched_files:
-                diff_msg = ":\n" + "\n".join(mismatched_files)
-                print(f"\n❌ [Triad Gate BLOCKED] Tracked files do not match expected checkout representation{diff_msg}", file=sys.stderr)
-                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
-                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
-                sys.exit(1)
-
-        # Query which files changed between target_base and candidate_tree
-        ret_df, changed_files_raw, _ = run_subprocess_tree_safe(
-            ["git", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z", target_base, candidate_tree, "--"],
-            cwd=cwd, env=exec_env
-        )
-        changed_files = [f.strip() for f in changed_files_raw.split("\0") if f.strip()]
-        if changed_files:
-            affects_code = _affects_code(changed_files)
-            affects_ts = _affects_typescript(changed_files)
-        else:
-            affects_code = True
-            affects_ts = True
-
-        # Step 1: TypeScript Check
-        if not affects_code:
-            print("[Step 1/3] Only documentation / non-code assets changed. Skipping TypeScript check.")
-        elif not affects_ts:
-            print("[Step 1/3] No TypeScript or JavaScript files changed. Skipping tsc check.")
-        elif tsconfig.exists():
-            nm_dir = cwd / "node_modules"
-            if not nm_dir.exists() and package_json.exists():
-                print(f"\n❌ [Triad Gate Error] tsconfig.json found but node_modules does not exist in {cwd}.", file=sys.stderr)
-                print("Cannot certify TypeScript compilation without installed dependencies.", file=sys.stderr)
-                print("Run 'npm install' or ensure node_modules is present before running pre-commit verification.", file=sys.stderr)
-                sys.exit(1)
-
-            print("[Step 1/3] Verifying TypeScript type safety (npx tsc --noEmit)...")
-            ret, out, err = run_subprocess_tree_safe([NPX_CMD, "tsc", "--noEmit"], cwd=cwd, timeout=test_timeout, env=exec_env)
-            if ret != 0:
-                attempt, candidate_tree = _handle_validation_failure(
-                    stage_label="Step 1 FAILED] TypeScript errors detected",
-                    exhausted_label="TypeScript errors persist after retry budget exhausted.",
-                    diag_output=f"STDOUT:\n{out}\nSTDERR:\n{err}".strip(),
-                    cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
-                    candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
-                )
-                continue
-            print("✓ TypeScript: 0 errors.")
-        else:
-            print("[Step 1/3] No tsconfig.json found. Skipping tsc check.")
-
-        # Step 2: Test Suites (Supports polyglot projects: Node/Jest/Vitest AND Python/Unittest/Pytest)
-        ran_any_tests = False
-        step2_failed = False
-
-        if not affects_code:
-            print("[Step 2/3] Only documentation / non-code assets changed. Skipping test suite.")
-        else:
-            if package_json.exists():
-                try:
-                    with open(package_json, "r", encoding="utf-8") as f:
-                        pkg_data = json.load(f)
-                    scripts = pkg_data.get("scripts", {})
-                    script = str(scripts.get("test") or "")
-                    # Vitest's `--run` is appended below. A Python test script is already
-                    # executed by the Python runner, and that extra flag breaks pytest.
-                    if "test" in scripts and not re.search(r"\b(pytest|unittest)\b", script):
-                        ran_any_tests = True
-                        print("[Step 2/3] Running local test suite (npm test)...")
-                        test_cmd = [NPM_CMD, "test", "--", "--run"]
-                        ret, out, err = run_subprocess_tree_safe(test_cmd, cwd=cwd, timeout=test_timeout, env=exec_env)
-
-                        if ret != 0:
-                            step2_failed = True
-                            attempt, candidate_tree = _handle_validation_failure(
-                                stage_label="Step 2 FAILED] Node test suite failed",
-                                exhausted_label="Test suite still failing after retry budget exhausted.",
-                                diag_output=f"STDOUT:\n{out}\nSTDERR:\n{err}".strip(),
-                                cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
-                                candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
-                            )
-                            continue
-                        print("✓ Node/npm tests passed successfully.")
-                except SystemExit:
-                    raise
-                except Exception as e:
-                    print(f"\n❌ [Triad Gate: Step 2 FAILED] Error executing Node test runner: {e}")
-                    sys.exit(1)
-
-            # Python test discovery: run all configured suites (supports targeted test patterns)
-            py_test_targets = []
-            if (cwd / "triad" / "tests").exists():
-                py_test_targets.append("triad/tests")
-            if (cwd / "tests").exists():
-                py_test_targets.append("tests")
-
-            raw_target_arg = getattr(args, "target", "") or exec_env.get("TRIAD_TEST_TARGET", "")
-            norm_target = _normalize_target(raw_target_arg)
-            explicit_target = norm_target != _DEFAULT_TEST_PATTERN
-            target_source = ""
-            if attempt > 0:
-                # Post-heal retry verification: always execute full test suite to guarantee zero side regressions
-                test_pattern = _DEFAULT_TEST_PATTERN
-            elif _is_ci(exec_env):
-                if explicit_target:
-                    print("[Triad Gate Notice] CI environment detected; running full test suite 'test_*.py'.")
-                test_pattern = _DEFAULT_TEST_PATTERN
-            elif explicit_target:
-                test_pattern = norm_target
-            elif getattr(args, "targeted", False) or exec_env.get("TRIAD_TARGETED_TESTS") == "1":
-                target_source = "--targeted" if getattr(args, "targeted", False) else "TRIAD_TARGETED_TESTS"
-                test_pattern = _resolve_targeted_test_pattern(changed_files, cwd)
-            else:
-                test_pattern = _DEFAULT_TEST_PATTERN
-
-            setattr(args, "_active_test_pattern", test_pattern)
-            all_py_test_targets = py_test_targets.copy()
-            is_targeted = test_pattern != _DEFAULT_TEST_PATTERN
-            explicit_target = explicit_target and is_targeted
-            active_patterns = [p.strip() for p in test_pattern.split(",") if p.strip()]
-            if is_targeted:
-                banner_source = "explicit --target" if explicit_target else f"auto-resolved via {target_source}"
-                print(f"[Step 2/3] [TARGETED GATE] Running test pattern(s) '{test_pattern}' ({banner_source})...")
-
-                # Filter target directories to only those containing matching test files
-                active_targets = []
-                for target_dir in py_test_targets:
-                    td_path = cwd / target_dir
-                    if any(any(td_path.rglob(pat)) for pat in active_patterns):
-                        active_targets.append(target_dir)
-
-                if not active_targets and py_test_targets:
-                    if explicit_target:
-                        print(
-                            f"\n[Triad Gate: Step 2 FAILED] Targeted test pattern '{test_pattern}' matched 0 test files in {py_test_targets}.",
-                            file=sys.stderr,
-                        )
-                        sys.exit(5)
-                    else:
-                        print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test files in {py_test_targets}; falling back to full test suite.")
-                        test_pattern = _DEFAULT_TEST_PATTERN
-                        setattr(args, "_active_test_pattern", test_pattern)
-                        is_targeted = False
-                        active_patterns = [test_pattern]
-                        active_targets = py_test_targets
-                py_test_targets = active_targets
-
-            target_idx = 0
-            while target_idx < len(py_test_targets):
-                py_test_target = py_test_targets[target_idx]
-                target_idx += 1
-                ran_any_tests = True
-                pattern_desc = f", pattern: {test_pattern}" if is_targeted else ""
-                print(f"[Step 2/3] Running Python unit test suite ({py_test_target}{pattern_desc})...")
-                py_test_env = dict(exec_env)
-                if gate_pycache_dir and gate_pycache_dir.exists():
-                    py_test_env["PYTHONPYCACHEPREFIX"] = str(gate_pycache_dir)
-                    py_test_env.pop("PYTHONDONTWRITEBYTECODE", None)
-                else:
-                    py_test_env["PYTHONDONTWRITEBYTECODE"] = "1"
-                py_test_env["TRIAD_GATE_ACTIVE"] = "1"
-                if in_worktree:
-                    py_test_env["TRIAD_ISOLATED_WORKTREE"] = "1"
-                    orig_pp = py_test_env.get("PYTHONPATH", "")
-                    sanitized_pp_parts = [str(cwd.resolve())]
-                    originating_root_val = getattr(args, "_originating_root", None)
-                    originating_root = Path(originating_root_val).resolve() if originating_root_val else None
-                    if not originating_root:
-                        try:
-                            originating_root = get_repo_root(cwd, env=exec_env)
-                        except Exception:
-                            pass
-
-                    parent_root = None
-                    try:
-                        ret_c, out_c, _ = run_subprocess_tree_safe(
-                            ["git", "rev-parse", "--git-common-dir"],
-                            cwd=cwd, env=exec_env
-                        )
-                        if ret_c == 0 and out_c.strip():
-                            common_git = Path(out_c.strip())
-                            if not common_git.is_absolute():
-                                common_git = (cwd / common_git).resolve()
-                            parent_root = common_git.parent.resolve()
-                    except Exception:
-                        pass
-                    if not parent_root:
-                        try:
-                            parent_root = get_repo_root(cwd, env=exec_env)
-                        except Exception:
-                            pass
-
-                    if not parent_root and not originating_root:
-                        print("\n❌ [Triad Gate Error] Failed to establish parent repository exclusion boundary for Python import isolation.", file=sys.stderr)
-                        sys.exit(1)
-
-                    excluded_roots: List[Path] = []
-                    for candidate_root in [parent_root, originating_root]:
-                        if candidate_root and candidate_root not in excluded_roots and candidate_root != cwd.resolve():
-                            excluded_roots.append(candidate_root)
-
-                    if orig_pp:
-                        for part in orig_pp.split(os.pathsep):
-                            if not part:
-                                continue
-                            try:
-                                resolved_part = Path(part).resolve()
-                                is_venv_dep = any(seg.lower() in ("site-packages", "dist-packages") for seg in resolved_part.parts)
-                                is_excluded = any(
-                                    (resolved_part == ex or ex in resolved_part.parents)
-                                    for ex in excluded_roots
-                                )
-                                if is_excluded and not is_venv_dep:
-                                    if not (cwd.resolve() == resolved_part or cwd.resolve() in resolved_part.parents):
-                                        continue
-                                if str(resolved_part) not in sanitized_pp_parts:
-                                    sanitized_pp_parts.append(str(resolved_part))
-                            except Exception:
-                                pass
-                    py_test_env["PYTHONPATH"] = os.pathsep.join(sanitized_pp_parts)
-
-                gate_python = _resolve_gate_python(cwd, excluded_roots if in_worktree else None)
-                is_parallel_requested = bool(getattr(args, "parallel", False) or py_test_env.get("TRIAD_PARALLEL_TESTS") == "1")
-                target_patterns = [pat for pat in active_patterns if any((cwd / py_test_target).rglob(pat))] if is_targeted else active_patterns
-                if not target_patterns:
-                    target_patterns = [_DEFAULT_TEST_PATTERN]
-                if in_worktree:
-                    if is_parallel_requested:
-                        print("[Step 2/3] [Notice] --parallel is bypassed in isolated worktree mode (worktree runner manages process isolation).")
-                    isolation_script = _build_python_isolation_script(cwd, py_test_target, excluded_roots, pattern=target_patterns)
-                    test_cmd = [gate_python, "-c", isolation_script]
-                else:
-                    if is_targeted:
-                        if is_parallel_requested:
-                            print("[Step 2/3] [Notice] --parallel is bypassed for targeted test pattern(s).")
-                        if len(target_patterns) > 1:
-                            multi_script = _build_python_multi_pattern_script(py_test_target, target_patterns)
-                            test_cmd = [gate_python, "-c", multi_script]
-                        else:
-                            test_cmd = [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", target_patterns[0]]
-                    elif is_parallel_requested:
-                        xdist_cmd = _resolve_pytest_xdist_cmd(py_test_target, cwd=cwd, env=py_test_env, python_exe=gate_python)
-                        if xdist_cmd:
-                            print("[Step 2/3] [PARALLEL] Executing test suite via pytest-xdist across CPU cores...")
-                            test_cmd = xdist_cmd
-                        else:
-                            print("[Step 2/3] [Notice] pytest-xdist not detected; executing sequentially via unittest.")
-                            test_cmd = [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", test_pattern]
-                    else:
-                        test_cmd = [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", test_pattern]
-                ret, out, err = run_subprocess_tree_safe(test_cmd, cwd=cwd, timeout=test_timeout, env=py_test_env)
-
-                diag_output = f"STDOUT:\n{out}\nSTDERR:\n{err}".strip()
-                is_empty_suite = ("Ran 0 tests" in diag_output) or ("collected 0 items" in diag_output) or (ret == 5)
-                if is_empty_suite:
-                    if explicit_target:
-                        print(
-                            f"\n[Triad Gate: Step 2 FAILED] Explicit test target '{test_pattern}' matched 0 test cases.\n{diag_output}",
-                            file=sys.stderr,
-                        )
-                        sys.exit(5)
-                    elif is_targeted:
-                        print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test cases; falling back to full test suite.")
-                        test_pattern = _DEFAULT_TEST_PATTERN
-                        setattr(args, "_active_test_pattern", test_pattern)
-                        is_targeted = False
-                        active_patterns = [test_pattern]
-                        py_test_targets = list(all_py_test_targets)
-                        target_idx = 0
-                        continue
-
-                if ret != 0 or is_empty_suite:
-                    step2_failed = True
-                    reason = "discovering 0 tests" if is_empty_suite else "failures"
-                    attempt, candidate_tree = _handle_validation_failure(
-                        stage_label=f"Step 2 FAILED] Python test suite failed ({reason})",
-                        exhausted_label="Python test suite still failing after retry budget exhausted.",
-                        diag_output=diag_output,
-                        cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
-                        candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
-                    )
-                    break  # breaks out of targets loop to restart validation
-                print(f"✓ Python tests ({py_test_target}) passed successfully.")
-
-            if step2_failed:
-                continue
-
-            if not ran_any_tests:
-                print("[Step 2/3] No test runner found (package.json / Python tests). Skipping.")
-                setattr(args, "_active_test_pattern", None)
-
-        # Check for uncommitted source dependencies created during validation
-        _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="post-validation")
-
-        # Content-based mutation verification: detect any content, addition, deletion, or revert
-        final_wt_tree = snapshot_worktree_tree(cwd, head_tree=candidate_tree, env=exec_env)
-        if final_wt_tree != initial_wt_tree:
-            ret, diff_summary, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", initial_wt_tree, final_wt_tree], cwd=cwd, env=exec_env)
-            print(f"\n❌ [Triad Gate BLOCKED] Validation checks modified working-tree files during verification:\n{diff_summary}", file=sys.stderr)
-            sys.exit(1)
-
-        # Filesystem content fingerprint verification: detect any byte-level mutation masked by Git clean/smudge filters
-        final_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
-        fp_match, mutated = fingerprints_match(initial_fingerprint, final_fingerprint)
-        if not fp_match:
-            diff_msg = "\n".join(mutated)
-            print(f"\n❌ [Triad Gate BLOCKED] Validation checks modified working-tree files during verification:\n{diff_msg}", file=sys.stderr)
-            sys.exit(1)
-
-        ret, check_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
-        if ret != 0:
-            print(f"\n❌ [Triad Gate BLOCKED] Failed to capture verification tree: {err}", file=sys.stderr)
-            sys.exit(1)
-        if check_tree.strip() != candidate_tree:
-            print(f"\n❌ [Triad Gate BLOCKED] Candidate tree changed during validation (expected {candidate_tree}, got {check_tree.strip()}).", file=sys.stderr)
-            sys.exit(1)
-
-        # All steps verified clean
-        break
-
-    _verify_final_stability(candidate_tree, initial_wt_tree, initial_fingerprint)
-
-    # Step 3: Advisory Council Diff Signoff
-    print("\n[Step 3/3] Submitting diff to Advisory Council for pre-commit signoff...")
-    try:
-        # 1. Determine whether changes exist strictly from tree identity
-        if candidate_tree == target_base:
-            _verify_final_stability(candidate_tree, initial_wt_tree, initial_fingerprint)
-            setattr(args, "_validated_tree", candidate_tree)
-            print("✓ No changes detected in git working tree. Gate passed.")
-            return
-
-        # 2. Extract immutable unified diff bypassing any external diff drivers or textconv filters
-        diff_cmd = ["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", target_base, candidate_tree, "--"]
-        ret, diff, err = run_subprocess_tree_safe(diff_cmd, cwd=cwd, env=exec_env)
-        if ret != 0 or not diff or not diff.strip():
-            err_msg = err.strip() if err.strip() else "diff produced empty output despite different tree object IDs"
-            raise RuntimeError(f"Failed to generate diff against baseline ({target_base[:10]} != {candidate_tree[:10]}): {err_msg}")
-        raw_diff = diff
-        diff = strip_diff_bloat(diff)
-    except Exception as e:
-        print(f"\n❌ [Triad Gate BLOCKED] Failed to retrieve git diff: {e}", file=sys.stderr)
+    if initial_wt_tree != candidate_tree:
+        _, unstaged_diff, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", candidate_tree, initial_wt_tree], cwd=cwd, env=exec_env)
+        diff_msg = ":\n" + unstaged_diff.strip() if unstaged_diff.strip() else ""
+        print(f"\n❌ [Triad Gate BLOCKED] Working tree differs from candidate index{diff_msg}", file=sys.stderr)
+        print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+        print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
         sys.exit(1)
 
-    engine = getattr(args, "engine", "auto")
-    if engine == "auto" and os.environ.get("TRIAD_GATE_ENGINE"):
-        engine = os.environ["TRIAD_GATE_ENGINE"].strip() or "auto"
-    competition = getattr(args, "competition", False)
+    run_subprocess_tree_safe(["git", "update-index", "-q", "--refresh"], cwd=cwd, env=exec_env)
+    _, diff_files, _ = run_subprocess_tree_safe(["git", "diff-files", "--no-color", "--name-status"], cwd=cwd, env=exec_env)
+    if diff_files.strip():
+        print(f"\n❌ [Triad Gate BLOCKED] Tracked files have unstaged modifications:\n{diff_files.strip()}", file=sys.stderr)
+        print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+        print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
+        sys.exit(1)
+
+    mismatched_files = _verify_checkout_representation(cwd, candidate_tree, exec_env=exec_env)
+    if mismatched_files:
+        print("\n❌ [Triad Gate BLOCKED] Tracked files do not match expected checkout representation:\n" + "\n".join(mismatched_files), file=sys.stderr)
+        print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+        print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
+        sys.exit(1)
+
+
+def _run_ts_validation_stage(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    candidate_tree: str,
+    attempt: int,
+    max_retries: int,
+    affects_code: bool,
+    affects_ts: bool,
+    test_timeout: int,
+) -> Tuple[bool, int, str]:
+    """Run Step 1 TypeScript check. Returns (retry_needed, attempt, candidate_tree)."""
+    tsconfig = cwd / "tsconfig.json"
+    package_json = cwd / _PACKAGE_JSON
+    if not affects_code:
+        print("[Step 1/3] Only documentation / non-code assets changed. Skipping TypeScript check.")
+        return False, attempt, candidate_tree
+    if not affects_ts:
+        print("[Step 1/3] No TypeScript or JavaScript files changed. Skipping tsc check.")
+        return False, attempt, candidate_tree
+    if not tsconfig.exists():
+        print("[Step 1/3] No tsconfig.json found. Skipping tsc check.")
+        return False, attempt, candidate_tree
+    if not (cwd / "node_modules").exists() and package_json.exists():
+        print(f"\n❌ [Triad Gate Error] tsconfig.json found but node_modules does not exist in {cwd}.", file=sys.stderr)
+        print("Cannot certify TypeScript compilation without installed dependencies.", file=sys.stderr)
+        print("Run 'npm install' or ensure node_modules is present before running pre-commit verification.", file=sys.stderr)
+        sys.exit(1)
+
+    print("[Step 1/3] Verifying TypeScript type safety (npx tsc --noEmit)...")
+    ret, out, err = run_subprocess_tree_safe([NPX_CMD, "tsc", "--noEmit"], cwd=cwd, timeout=test_timeout, env=exec_env)
+    if ret != 0:
+        attempt, candidate_tree = _handle_validation_failure(
+            stage_label="Step 1 FAILED] TypeScript errors detected",
+            exhausted_label="TypeScript errors persist after retry budget exhausted.",
+            diag_output=f"STDOUT:\n{out}\nSTDERR:\n{err}".strip(),
+            cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
+            candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
+        )
+        return True, attempt, candidate_tree
+    print("✓ TypeScript: 0 errors.")
+    return False, attempt, candidate_tree
+
+
+def _run_node_validation_stage(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    candidate_tree: str,
+    attempt: int,
+    max_retries: int,
+    test_timeout: int,
+) -> Tuple[bool, bool, int, str]:
+    """Run Node/npm test script if present. Returns (ran_any, retry_needed, attempt, candidate_tree)."""
+    package_json = cwd / _PACKAGE_JSON
+    if not package_json.exists():
+        return False, False, attempt, candidate_tree
+    try:
+        with open(package_json, "r", encoding="utf-8") as f:
+            scripts = json.load(f).get("scripts", {})
+        script = str(scripts.get("test") or "")
+        if "test" not in scripts or re.search(r"\b(pytest|unittest)\b", script):
+            return False, False, attempt, candidate_tree
+        print("[Step 2/3] Running local test suite (npm test)...")
+        ret, out, err = run_subprocess_tree_safe([NPM_CMD, "test", "--", "--run"], cwd=cwd, timeout=test_timeout, env=exec_env)
+        if ret != 0:
+            attempt, candidate_tree = _handle_validation_failure(
+                stage_label="Step 2 FAILED] Node test suite failed",
+                exhausted_label="Test suite still failing after retry budget exhausted.",
+                diag_output=f"STDOUT:\n{out}\nSTDERR:\n{err}".strip(),
+                cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
+                candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
+            )
+            return True, True, attempt, candidate_tree
+        print("✓ Node/npm tests passed successfully.")
+        return True, False, attempt, candidate_tree
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"\n❌ [Triad Gate: Step 2 FAILED] Error executing Node test runner: {e}")
+        sys.exit(1)
+
+
+def _choose_test_pattern(args: Any, exec_env: Dict[str, str], changed_files: List[str], cwd: Path, attempt: int) -> Tuple[str, bool, str]:
+    """Choose raw test pattern, explicit_target flag, and target_source label."""
+    raw_target_arg = getattr(args, "target", "") or exec_env.get("TRIAD_TEST_TARGET", "")
+    norm_target = _normalize_target(raw_target_arg)
+    explicit_target = norm_target != _DEFAULT_TEST_PATTERN
+    if attempt > 0:
+        return _DEFAULT_TEST_PATTERN, False, ""
+    if _is_ci(exec_env):
+        if explicit_target:
+            print("[Triad Gate Notice] CI environment detected; running full test suite 'test_*.py'.")
+        return _DEFAULT_TEST_PATTERN, False, ""
+    if explicit_target:
+        return norm_target, True, ""
+    if getattr(args, "targeted", False) or exec_env.get("TRIAD_TARGETED_TESTS") == "1":
+        target_source = "--targeted" if getattr(args, "targeted", False) else "TRIAD_TARGETED_TESTS"
+        return _resolve_targeted_test_pattern(changed_files, cwd), False, target_source
+    return _DEFAULT_TEST_PATTERN, False, ""
+
+
+def _select_python_test_plan(args: Any, exec_env: Dict[str, str], changed_files: List[str], cwd: Path, attempt: int) -> Tuple[str, bool, bool, List[str], List[str], List[str]]:
+    """Determine Python test suites and patterns to execute."""
+    py_test_targets = [d for d in ("triad/tests", "tests") if (cwd / d).exists()]
+    test_pattern, explicit_target, target_source = _choose_test_pattern(args, exec_env, changed_files, cwd, attempt)
+    setattr(args, "_active_test_pattern", test_pattern)
+    all_py_test_targets = py_test_targets.copy()
+    is_targeted = test_pattern != _DEFAULT_TEST_PATTERN
+    explicit_target = explicit_target and is_targeted
+    active_patterns = [p.strip() for p in test_pattern.split(",") if p.strip()]
+    if is_targeted:
+        banner_source = "explicit --target" if explicit_target else f"auto-resolved via {target_source}"
+        print(f"[Step 2/3] [TARGETED GATE] Running test pattern(s) '{test_pattern}' ({banner_source})...")
+        active_targets = [td for td in py_test_targets if any(any((cwd / td).rglob(pat)) for pat in active_patterns)]
+        if not active_targets and py_test_targets:
+            if explicit_target:
+                print(f"\n[Triad Gate: Step 2 FAILED] Targeted test pattern '{test_pattern}' matched 0 test files in {py_test_targets}.", file=sys.stderr)
+                sys.exit(5)
+            print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test files in {py_test_targets}; falling back to full test suite.")
+            test_pattern = _DEFAULT_TEST_PATTERN
+            setattr(args, "_active_test_pattern", test_pattern)
+            is_targeted = False
+            active_patterns = [test_pattern]
+            active_targets = py_test_targets
+        py_test_targets = active_targets
+    return test_pattern, is_targeted, explicit_target, active_patterns, py_test_targets, all_py_test_targets
+
+
+def _discover_common_parent_root(cwd: Path, exec_env: Dict[str, str]) -> Optional[Path]:
+    """Resolve git common parent directory or fall back to get_repo_root."""
+    try:
+        ret_c, out_c, _ = run_subprocess_tree_safe(["git", "rev-parse", "--git-common-dir"], cwd=cwd, env=exec_env)
+        if ret_c == 0 and out_c.strip():
+            common_git = Path(out_c.strip())
+            if not common_git.is_absolute():
+                common_git = (cwd / common_git).resolve()
+            return common_git.parent.resolve()
+    except Exception:
+        pass
+    try:
+        return get_repo_root(cwd, env=exec_env)
+    except Exception:
+        return None
+
+
+def _resolve_worktree_excluded_roots(cwd: Path, exec_env: Dict[str, str], args: Any) -> List[Path]:
+    """Identify parent repository roots to exclude from PYTHONPATH inside an isolated worktree."""
+    originating_root_val = getattr(args, "_originating_root", None)
+    originating_root = Path(originating_root_val).resolve() if originating_root_val else None
+    if not originating_root:
+        try:
+            originating_root = get_repo_root(cwd, env=exec_env)
+        except Exception:
+            pass
+    parent_root = _discover_common_parent_root(cwd, exec_env)
+    if not parent_root and not originating_root:
+        print("\n❌ [Triad Gate Error] Failed to establish parent repository exclusion boundary for Python import isolation.", file=sys.stderr)
+        sys.exit(1)
+    excluded_roots: List[Path] = []
+    for cand in (parent_root, originating_root):
+        if cand and cand not in excluded_roots and cand != cwd.resolve():
+            excluded_roots.append(cand)
+    return excluded_roots
+
+
+def _sanitize_worktree_pythonpath(orig_pp: str, cwd: Path, excluded_roots: List[Path]) -> str:
+    """Filter parent repository paths out of PYTHONPATH while retaining site-packages/dist-packages."""
+    sanitized = [str(cwd.resolve())]
+    for part in orig_pp.split(os.pathsep):
+        if not part:
+            continue
+        try:
+            resolved_part = Path(part).resolve()
+            is_venv_dep = any(seg.lower() in ("site-packages", "dist-packages") for seg in resolved_part.parts)
+            is_excluded = any(resolved_part == ex or ex in resolved_part.parents for ex in excluded_roots)
+            if is_excluded and not is_venv_dep and not (cwd.resolve() == resolved_part or cwd.resolve() in resolved_part.parents):
+                continue
+            if str(resolved_part) not in sanitized:
+                sanitized.append(str(resolved_part))
+        except Exception:
+            pass
+    return os.pathsep.join(sanitized)
+
+
+def _build_python_suite_cmd(
+    cwd: Path,
+    py_test_target: str,
+    py_test_env: Dict[str, str],
+    gate_python: str,
+    in_worktree: bool,
+    excluded_roots: List[Path],
+    is_targeted: bool,
+    is_parallel: bool,
+    test_pattern: str,
+    target_patterns: List[str],
+) -> List[str]:
+    """Construct Python test execution command for worktree, targeted, or parallel runs."""
+    if in_worktree:
+        if is_parallel:
+            print("[Step 2/3] [Notice] --parallel is bypassed in isolated worktree mode (worktree runner manages process isolation).")
+        return [gate_python, "-c", _build_python_isolation_script(cwd, py_test_target, excluded_roots, pattern=target_patterns)]
+    if is_targeted:
+        if is_parallel:
+            print("[Step 2/3] [Notice] --parallel is bypassed for targeted test pattern(s).")
+        if len(target_patterns) > 1:
+            return [gate_python, "-c", _build_python_multi_pattern_script(py_test_target, target_patterns)]
+        return [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", target_patterns[0]]
+    if is_parallel:
+        xdist_cmd = _resolve_pytest_xdist_cmd(py_test_target, cwd=cwd, env=py_test_env, python_exe=gate_python)
+        if xdist_cmd:
+            print("[Step 2/3] [PARALLEL] Executing test suite via pytest-xdist across CPU cores...")
+            return xdist_cmd
+        print("[Step 2/3] [Notice] pytest-xdist not detected; executing sequentially via unittest.")
+    return [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", test_pattern]
+
+
+def _build_python_test_env(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    gate_pycache_dir: Optional[Path],
+) -> Tuple[Dict[str, str], List[Path]]:
+    """Prepare isolated environment dict and excluded roots for Python test execution."""
+    py_test_env = dict(exec_env)
+    if gate_pycache_dir and gate_pycache_dir.exists():
+        py_test_env["PYTHONPYCACHEPREFIX"] = str(gate_pycache_dir)
+        py_test_env.pop("PYTHONDONTWRITEBYTECODE", None)
+    else:
+        py_test_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    py_test_env["TRIAD_GATE_ACTIVE"] = "1"
+
+    excluded_roots: List[Path] = []
+    if in_worktree:
+        py_test_env["TRIAD_ISOLATED_WORKTREE"] = "1"
+        excluded_roots = _resolve_worktree_excluded_roots(cwd, exec_env, args)
+        py_test_env["PYTHONPATH"] = _sanitize_worktree_pythonpath(py_test_env.get("PYTHONPATH", ""), cwd, excluded_roots)
+    return py_test_env, excluded_roots
+
+
+def _exec_single_python_target(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    py_test_target: str,
+    test_pattern: str,
+    is_targeted: bool,
+    active_patterns: List[str],
+    test_timeout: int,
+    gate_pycache_dir: Optional[Path],
+) -> Tuple[int, str]:
+    """Build environment + command and run one Python test target directory."""
+    pattern_desc = f", pattern: {test_pattern}" if is_targeted else ""
+    print(f"[Step 2/3] Running Python unit test suite ({py_test_target}{pattern_desc})...")
+    py_test_env, excluded_roots = _build_python_test_env(cwd, exec_env, args, in_worktree, gate_pycache_dir)
+    gate_python = _resolve_gate_python(cwd, excluded_roots if in_worktree else None)
+    is_parallel = bool(getattr(args, "parallel", False) or py_test_env.get("TRIAD_PARALLEL_TESTS") == "1")
+    target_patterns = [pat for pat in active_patterns if any((cwd / py_test_target).rglob(pat))] if is_targeted else active_patterns
+    test_cmd = _build_python_suite_cmd(
+        cwd, py_test_target, py_test_env, gate_python, in_worktree, excluded_roots,
+        is_targeted, is_parallel, test_pattern, target_patterns or [_DEFAULT_TEST_PATTERN],
+    )
+    ret, out, err = run_subprocess_tree_safe(test_cmd, cwd=cwd, timeout=test_timeout, env=py_test_env)
+    return ret, f"STDOUT:\n{out}\nSTDERR:\n{err}".strip()
+
+
+def _run_python_validation_stage(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    candidate_tree: str,
+    attempt: int,
+    max_retries: int,
+    changed_files: List[str],
+    test_timeout: int,
+    gate_pycache_dir: Optional[Path],
+) -> Tuple[bool, bool, int, str]:
+    """Run Python unit test suites. Returns (ran_any, retry_needed, attempt, candidate_tree)."""
+    test_pattern, is_targeted, explicit_target, active_patterns, py_test_targets, all_py_test_targets = _select_python_test_plan(
+        args, exec_env, changed_files, cwd, attempt
+    )
+    ran_any = False
+    target_idx = 0
+    while target_idx < len(py_test_targets):
+        py_test_target = py_test_targets[target_idx]
+        target_idx += 1
+        ran_any = True
+        ret, diag_output = _exec_single_python_target(
+            cwd, exec_env, args, in_worktree, py_test_target,
+            test_pattern, is_targeted, active_patterns, test_timeout, gate_pycache_dir,
+        )
+        is_empty_suite = ("Ran 0 tests" in diag_output) or ("collected 0 items" in diag_output) or (ret == 5)
+        if is_empty_suite and explicit_target:
+            print(f"\n[Triad Gate: Step 2 FAILED] Explicit test target '{test_pattern}' matched 0 test cases.\n{diag_output}", file=sys.stderr)
+            sys.exit(5)
+        if is_empty_suite and is_targeted:
+            print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test cases; falling back to full test suite.")
+            test_pattern = _DEFAULT_TEST_PATTERN
+            setattr(args, "_active_test_pattern", test_pattern)
+            is_targeted, active_patterns, py_test_targets, target_idx = False, [test_pattern], list(all_py_test_targets), 0
+            continue
+        if ret != 0 or is_empty_suite:
+            reason = "discovering 0 tests" if is_empty_suite else "failures"
+            attempt, candidate_tree = _handle_validation_failure(
+                stage_label=f"Step 2 FAILED] Python test suite failed ({reason})",
+                exhausted_label="Python test suite still failing after retry budget exhausted.",
+                diag_output=diag_output,
+                cwd=cwd, exec_env=exec_env, args=args, in_worktree=in_worktree,
+                candidate_tree=candidate_tree, attempt=attempt, max_retries=max_retries,
+            )
+            return ran_any, True, attempt, candidate_tree
+        print(f"✓ Python tests ({py_test_target}) passed successfully.")
+    return ran_any, False, attempt, candidate_tree
+
+
+def _verify_post_validation_tree(cwd: Path, exec_env: Dict[str, str], in_worktree: bool, candidate_tree: str, initial_wt_tree: str, initial_fingerprint: dict) -> None:
+    """Verify working tree and index did not mutate during Steps 1 and 2."""
+    _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="post-validation")
+    final_wt_tree = snapshot_worktree_tree(cwd, head_tree=candidate_tree, env=exec_env)
+    if final_wt_tree != initial_wt_tree:
+        _, diff_summary, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", initial_wt_tree, final_wt_tree], cwd=cwd, env=exec_env)
+        print(f"\n❌ [Triad Gate BLOCKED] Validation checks modified working-tree files during verification:\n{diff_summary}", file=sys.stderr)
+        sys.exit(1)
+    final_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
+    fp_match, mutated = fingerprints_match(initial_fingerprint, final_fingerprint)
+    if not fp_match:
+        print("\n❌ [Triad Gate BLOCKED] Validation checks modified working-tree files during verification:\n" + "\n".join(mutated), file=sys.stderr)
+        sys.exit(1)
+    ret, check_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
+    if ret != 0:
+        print(f"\n❌ [Triad Gate BLOCKED] Failed to capture verification tree: {err}", file=sys.stderr)
+        sys.exit(1)
+    if check_tree.strip() != candidate_tree:
+        print(f"\n❌ [Triad Gate BLOCKED] Candidate tree changed during validation (expected {candidate_tree}, got {check_tree.strip()}).", file=sys.stderr)
+        sys.exit(1)
+
+
+def _compute_gate_high_stakes(diff: str) -> bool:
+    """Assess whether diff touches high-stakes areas; fail closed to True on error."""
     try:
         from triad.intent_engine import is_high_stakes
     except ImportError:
         from intent_engine import is_high_stakes
     try:
-        gate_high_stakes = is_high_stakes(diff)
+        return is_high_stakes(diff)
     except Exception:
-        gate_high_stakes = True
+        return True
+
+
+def _run_advisory_signoff_stage(args: Any, cwd: Path, exec_env: Dict[str, str], target_base: str, candidate_tree: str) -> Tuple[str, bool, Optional[dict]]:
+    """Generate diff and obtain Advisory Council pre-commit signoff response."""
+    diff_cmd = ["git", "diff", "--no-color", "--no-ext-diff", "--no-textconv", target_base, candidate_tree, "--"]
+    ret, diff, err = run_subprocess_tree_safe(diff_cmd, cwd=cwd, env=exec_env)
+    if ret != 0 or not diff or not diff.strip():
+        err_msg = err.strip() if err.strip() else "diff produced empty output despite different tree object IDs"
+        raise RuntimeError(f"Failed to generate diff against baseline ({target_base[:10]} != {candidate_tree[:10]}): {err_msg}")
+    raw_diff = diff
+    diff = strip_diff_bloat(diff)
+
+    engine = getattr(args, "engine", "auto")
+    if engine == "auto" and os.environ.get("TRIAD_GATE_ENGINE"):
+        engine = os.environ["TRIAD_GATE_ENGINE"].strip() or "auto"
+    competition = getattr(args, "competition", False)
     trivial_verdict, engine, competition = _resolve_triage_route(
-        raw_diff, gate_high_stakes, engine, competition, allow_downgrade=False
+        raw_diff, _compute_gate_high_stakes(diff), engine, competition, allow_downgrade=False
     )
     if trivial_verdict is not None:
-        resp = trivial_verdict
-        competition = False
-    elif competition:
+        return trivial_verdict, False, None
+    if competition:
         try:
             from triad.competition import query_competition_council
         except ImportError:
@@ -1483,71 +1497,179 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
         session = query_competition_council(
             _gate_signoff_prompt(diff, first_line=False)
             + "\nUnder Section 4 (Final Adjudicated Verdict & Action Plan), explicitly state either 'VERDICT: APPROVED' or 'VERDICT: REJECTED'.",
-            diff=diff,
-            mode="review_diff",
-            timeout=getattr(args, "timeout", 240),
-            advisor_names=adv_pair
+            diff=diff, mode="review_diff", timeout=getattr(args, "timeout", 240), advisor_names=adv_pair,
         )
-        resp = session.get("synthesis", "")
-    else:
-        resp = query_advisory_council(
-            _gate_signoff_prompt(diff),
-            diff=diff,
-            mode="review_diff",
-            engine=engine,
-            timeout=getattr(args, "timeout", 240)
-        )
-    print("\n[Advisory Council Signoff]:")
-    print(resp)
+        return session.get("synthesis", ""), True, session
+    resp = query_advisory_council(
+        _gate_signoff_prompt(diff), diff=diff, mode="review_diff", engine=engine, timeout=getattr(args, "timeout", 240),
+    )
+    return resp, False, None
 
-    # Parse verdict fail-closed: distinguish outages from explicit verdicts
-    resp_clean = (resp or "").strip()
+
+def _is_signoff_outage(resp_clean: str, competition: bool, session: Optional[dict]) -> bool:
+    """Return True when the Advisory Council returned an empty/error/outage response."""
     council_errored = bool(competition and isinstance(session, dict) and session.get("status") == "error")
-    if (
+    return (
         not resp_clean
-        or resp_clean.startswith("[Error")
-        or resp_clean.startswith("[error")
+        or resp_clean.startswith(("[Error", "[error"))
         or council_errored
         or classify_advisor_response(resp_clean) in ("limit", "error", "timeout", "empty")
-    ):
+    )
+
+
+def _evaluate_signoff_verdict(resp: str, competition: bool, session: Optional[dict]) -> bool:
+    """Validate Advisory Council signoff response fail-closed; return True if approved."""
+    resp_clean = (resp or "").strip()
+    if _is_signoff_outage(resp_clean, competition, session):
         print("\n❌ [Triad Gate BLOCKED] Advisory Council execution error or service outage.")
         if resp_clean:
             print(f"Details: {resp_clean[:200]}")
         sys.exit(1)
 
-    # Fail closed: a competition council that ran degraded (one advisor failed) or without
-    # quorum must never approve a pre-commit signoff.
-    if competition and (
-        not isinstance(session, dict)
-        or session.get("status") == "degraded"
-        or not session.get("quorum_met")
-    ):
+    if competition and (not isinstance(session, dict) or session.get("status") == "degraded" or not session.get("quorum_met")):
         print("\n❌ [Triad Gate BLOCKED] Competition council degraded or quorum not met; refusing to approve.")
         notify_event("Pre-Commit Gate Blocked", "Competition council degraded or quorum not met.", status="failed", timeout=1.5)
         sys.exit(1)
 
-    # Rejection anywhere in the response takes precedence and immediately blocks
-    is_rejected = bool(re.search(r"\bVERDICT:\s*REJECTED\b", resp_clean, re.IGNORECASE))
-    if is_rejected:
+    if re.search(r"\bVERDICT:\s*REJECTED\b", resp_clean, re.IGNORECASE):
         print("\n❌ [Triad Gate BLOCKED] Advisory Council explicitly rejected the diff.")
         print("Address the advisory council findings above before committing.")
         notify_event("Pre-Commit Gate Rejected", "Advisory Council explicitly rejected the diff.", status="failed", timeout=1.5)
         sys.exit(1)
 
     if competition:
-        is_approved = bool(re.search(r"\bVERDICT:\s*APPROVED\b", resp_clean, re.IGNORECASE))
-    else:
-        # Approval must be explicitly declared on the opening non-empty line of the active advisor response
-        non_empty_lines = [l.strip() for l in resp_clean.splitlines() if l.strip()]
-        while non_empty_lines and non_empty_lines[0].startswith("[") and ("failover" in non_empty_lines[0].lower() or "auto-failover" in non_empty_lines[0].lower()):
-            non_empty_lines.pop(0)
-        first_line = non_empty_lines[0] if non_empty_lines else ""
-        first_line_clean = re.sub(r"[\*#_`]", "", first_line).strip()
-        is_approved = bool(re.match(r"^VERDICT:\s*APPROVED\b", first_line_clean, re.IGNORECASE))
+        return bool(re.search(r"\bVERDICT:\s*APPROVED\b", resp_clean, re.IGNORECASE))
+    non_empty_lines = [l.strip() for l in resp_clean.splitlines() if l.strip()]
+    while non_empty_lines and non_empty_lines[0].startswith("[") and "failover" in non_empty_lines[0].lower():
+        non_empty_lines.pop(0)
+    first_line = non_empty_lines[0] if non_empty_lines else ""
+    first_line_clean = re.sub(r"[\*#_`]", "", first_line).strip()
+    return bool(re.match(r"^VERDICT:\s*APPROVED\b", first_line_clean, re.IGNORECASE))
 
-    if is_approved:
-        # Common final stability check: verify both working tree and index did not mutate
-        _verify_final_stability()
+
+def _capture_attempt_baseline(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    in_worktree: bool,
+    attempt: int,
+    gate_pycache_dir: Optional[Path],
+) -> Tuple[str, str, dict]:
+    """Reset pycache on retries, capture candidate tree, baseline snapshot, and fingerprint."""
+    _import_index.cache_clear()
+    if attempt > 0 and gate_pycache_dir and gate_pycache_dir.exists():
+        shutil.rmtree(str(gate_pycache_dir), ignore_errors=True)
+        gate_pycache_dir.mkdir(parents=True, exist_ok=True)
+    ret, candidate_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
+    if ret != 0 or not candidate_tree.strip():
+        print(f"\n❌ [Triad Gate Error] Failed to capture candidate tree snapshot: {err}", file=sys.stderr)
+        sys.exit(1)
+    candidate_tree = candidate_tree.strip()
+    try:
+        initial_wt_tree = snapshot_worktree_tree(cwd, head_tree=candidate_tree, env=exec_env)
+        initial_fingerprint = compute_working_tree_fingerprint(cwd, env=exec_env)
+    except Exception as e:
+        print(f"\n❌ [Triad Gate Error] Failed to establish working tree baseline: {e}", file=sys.stderr)
+        sys.exit(1)
+    _check_no_uncommitted_source_dependencies(cwd, exec_env, in_worktree=in_worktree, stage_name="pre-validation")
+    _verify_pre_check_parity(cwd, candidate_tree, initial_wt_tree, in_worktree, exec_env)
+    return candidate_tree, initial_wt_tree, initial_fingerprint
+
+
+def _run_step1_and_step2_attempt(
+    cwd: Path,
+    exec_env: Dict[str, str],
+    args: Any,
+    in_worktree: bool,
+    target_base: str,
+    attempt: int,
+    max_retries: int,
+    test_timeout: int,
+    gate_pycache_dir: Optional[Path],
+) -> Tuple[bool, int, str, str, dict]:
+    """Execute one validation attempt (parity + tsc + tests + post-check)."""
+    candidate_tree, initial_wt_tree, initial_fingerprint = _capture_attempt_baseline(
+        cwd, exec_env, in_worktree, attempt, gate_pycache_dir,
+    )
+    _, changed_files_raw, _ = run_subprocess_tree_safe(
+        ["git", "diff", "--no-color", "--no-ext-diff", "--no-renames", "--name-only", "-z", target_base, candidate_tree, "--"],
+        cwd=cwd, env=exec_env,
+    )
+    changed_files = [f.strip() for f in changed_files_raw.split("\0") if f.strip()]
+    affects_code = _affects_code(changed_files) if changed_files else True
+    affects_ts = _affects_typescript(changed_files) if changed_files else True
+
+    ts_retry, attempt, candidate_tree = _run_ts_validation_stage(
+        cwd, exec_env, args, in_worktree, candidate_tree, attempt, max_retries, affects_code, affects_ts, test_timeout,
+    )
+    if ts_retry:
+        return True, attempt, candidate_tree, initial_wt_tree, initial_fingerprint
+
+    if not affects_code:
+        print("[Step 2/3] Only documentation / non-code assets changed. Skipping test suite.")
+    else:
+        ran_node, node_retry, attempt, candidate_tree = _run_node_validation_stage(
+            cwd, exec_env, args, in_worktree, candidate_tree, attempt, max_retries, test_timeout,
+        )
+        if node_retry:
+            return True, attempt, candidate_tree, initial_wt_tree, initial_fingerprint
+        ran_py, py_retry, attempt, candidate_tree = _run_python_validation_stage(
+            cwd, exec_env, args, in_worktree, candidate_tree, attempt, max_retries, changed_files, test_timeout, gate_pycache_dir,
+        )
+        if py_retry:
+            return True, attempt, candidate_tree, initial_wt_tree, initial_fingerprint
+        if not (ran_node or ran_py):
+            print("[Step 2/3] No test runner found (package.json / Python tests). Skipping.")
+            setattr(args, "_active_test_pattern", None)
+
+    _verify_post_validation_tree(cwd, exec_env, in_worktree, candidate_tree, initial_wt_tree, initial_fingerprint)
+    return False, attempt, candidate_tree, initial_wt_tree, initial_fingerprint
+
+
+def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool = False, review_base: Optional[str] = None, cwd: Optional[Path] = None, gate_pycache_dir: Optional[Path] = None):
+    _import_index.cache_clear()
+    cwd = (cwd or Path.cwd()).resolve()
+    exec_env = dict(os.environ if env is None else env)
+    exec_env["TRIAD_GATE_ACTIVE"] = "1"
+    in_worktree = getattr(args, "_in_worktree", False) or in_worktree
+    review_base = getattr(args, "_review_base", None) or review_base
+
+    _check_apply_verified_safety(args, exec_env)
+    ret_head, initial_head_commit, _ = run_subprocess_tree_safe(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, env=exec_env)
+    initial_head_commit = initial_head_commit.strip() if ret_head == 0 else "UNBORN"
+    target_base = _resolve_gate_target_base(review_base, cwd, exec_env)
+
+    print(f"[Triad Gate] Running pre-commit verification in {cwd}...\n")
+    max_retries = max(0, getattr(args, "max_retries", 1))
+    test_timeout = int(os.environ.get("TRIAD_TEST_TIMEOUT", getattr(args, "test_timeout", 300)))
+
+    attempt = 0
+    candidate_tree, initial_wt_tree, initial_fingerprint = "", "", {}
+    while attempt <= max_retries:
+        retry, attempt, candidate_tree, initial_wt_tree, initial_fingerprint = _run_step1_and_step2_attempt(
+            cwd, exec_env, args, in_worktree, target_base, attempt, max_retries, test_timeout, gate_pycache_dir,
+        )
+        if not retry:
+            break
+
+    _verify_final_stability(cwd, exec_env, initial_head_commit, candidate_tree, initial_wt_tree, initial_fingerprint, in_worktree)
+
+    print("\n[Step 3/3] Submitting diff to Advisory Council for pre-commit signoff...")
+    if candidate_tree == target_base:
+        _verify_final_stability(cwd, exec_env, initial_head_commit, candidate_tree, initial_wt_tree, initial_fingerprint, in_worktree)
+        setattr(args, "_validated_tree", candidate_tree)
+        print("✓ No changes detected in git working tree. Gate passed.")
+        return
+
+    try:
+        resp, competition, session = _run_advisory_signoff_stage(args, cwd, exec_env, target_base, candidate_tree)
+    except Exception as e:
+        print(f"\n❌ [Triad Gate BLOCKED] Failed to retrieve git diff: {e}", file=sys.stderr)
+        sys.exit(1)
+    print("\n[Advisory Council Signoff]:")
+    print(resp)
+
+    if _evaluate_signoff_verdict(resp, competition, session):
+        _verify_final_stability(cwd, exec_env, initial_head_commit, candidate_tree, initial_wt_tree, initial_fingerprint, in_worktree)
         setattr(args, "_validated_tree", candidate_tree)
         print("\n✓ [Triad Gate COMPLETE] Advisory Council approved pre-commit signoff.")
     else:

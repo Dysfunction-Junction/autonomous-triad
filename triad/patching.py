@@ -59,43 +59,110 @@ def fenced_blocks(text: str, *languages: str):
             yield body.strip()
 
 
+def _lock_fd_nb(fd: int) -> None:
+    """Acquire non-blocking exclusive advisory lock on open file descriptor fd."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_fd_quiet(fd: int) -> None:
+    """Release advisory lock on open file descriptor fd, ignoring errors."""
+    if os.name == "nt":
+        import msvcrt
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+    else:
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+
+
+def _read_all_fd(fd: int) -> bytes:
+    """Read all bytes from open file descriptor fd starting at current offset."""
+    chunks: List[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_all_fd(fd: int, data: bytes) -> None:
+    """Write all bytes in data to open file descriptor fd."""
+    total_written = 0
+    while total_written < len(data):
+        n = os.write(fd, data[total_written:])
+        if n <= 0:
+            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
+        total_written += n
+
+
+def _fchmod_and_verify(fd: int, p: Path, target_mode: Optional[int]) -> bool:
+    """Restore target_mode on fd (non-Windows) and verify mode bits match."""
+    if target_mode is None or os.name == "nt":
+        return True
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, target_mode)
+    else:
+        os.chmod(str(p), target_mode)
+    return (os.fstat(fd).st_mode & 0o777) == (target_mode & 0o777)
+
+
+def _write_new_fd_bytes(p: Path, data: bytes, target_mode: Optional[int]) -> bool:
+    """Atomically create regular file p with O_EXCL|O_NOFOLLOW, write data, and apply target_mode."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags, target_mode or 0o666)
+    except OSError:
+        return False
+    try:
+        _write_all_fd(fd, data)
+        return _fchmod_and_verify(fd, p, target_mode)
+    finally:
+        os.close(fd)
+
+
+def _select_patch_apply_cmd(temp_patch_path: str, target_dir: Path, exec_env: Dict[str, str], allow_3way: bool) -> Optional[List[str]]:
+    """Run git apply --check (with optional --3way fallback) and return the apply command or None."""
+    check_cmd = ["git", "apply", "--check", "--whitespace=fix", "--ignore-whitespace", "--", temp_patch_path]
+    check_res = subprocess.run(check_cmd, cwd=str(target_dir), env=exec_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if check_res.returncode == 0:
+        return ["git", "apply", "--whitespace=fix", "--ignore-whitespace", "--", temp_patch_path]
+    if not allow_3way:
+        return None
+    check_3way = ["git", "apply", "--check", "--3way", "--", temp_patch_path]
+    if subprocess.run(check_3way, cwd=str(target_dir), env=exec_env, capture_output=True, text=True, encoding="utf-8", errors="replace").returncode != 0:
+        return None
+    return ["git", "apply", "--3way", "--", temp_patch_path]
+
+
 def apply_patch_text(patch_text: str, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None, allow_3way: bool = False) -> bool:
     """Extracts unified diff from model response, validates with git apply --check, and applies it."""
     raw_diff = next(fenced_blocks(patch_text, "", "diff", "patch"), patch_text.strip())
-
-    # Verify minimum diff headers
-    has_diff_headers = (
-        ("diff --git " in raw_diff or ("--- " in raw_diff and "+++" in raw_diff))
-        and "@@ " in raw_diff
-    )
+    has_diff_headers = ("diff --git " in raw_diff or ("--- " in raw_diff and "+++" in raw_diff)) and "@@ " in raw_diff
     if not has_diff_headers:
         return False
 
     target_dir = cwd or Path.cwd()
     exec_env = env if env is not None else clean_git_env()
-
-    # Create safe unique temp patch file
     fd, temp_patch_path = tempfile.mkstemp(suffix=".patch", prefix="triad_heal_")
     try:
         with open(fd, "w", encoding="utf-8") as f:
             f.write(raw_diff + "\n")
-
-        # 1. Check dry-run with whitespace tolerance for Windows
-        check_cmd = ["git", "apply", "--check", "--whitespace=fix", "--ignore-whitespace", "--", temp_patch_path]
-        check_res = subprocess.run(check_cmd, cwd=str(target_dir), env=exec_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if check_res.returncode != 0:
-            if not allow_3way:
-                return False
-            # Fallback retry with 3-way merge (strictly isolated to ephemeral worktrees)
-            check_cmd = ["git", "apply", "--check", "--3way", "--", temp_patch_path]
-            check_res = subprocess.run(check_cmd, cwd=str(target_dir), env=exec_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if check_res.returncode != 0:
-                return False
-            apply_cmd = ["git", "apply", "--3way", "--", temp_patch_path]
-        else:
-            apply_cmd = ["git", "apply", "--whitespace=fix", "--ignore-whitespace", "--", temp_patch_path]
-
-        # 2. Apply patch
+        apply_cmd = _select_patch_apply_cmd(temp_patch_path, target_dir, exec_env, allow_3way)
+        if apply_cmd is None:
+            return False
         apply_res = subprocess.run(apply_cmd, cwd=str(target_dir), env=exec_env, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return apply_res.returncode == 0
     except Exception:
@@ -140,6 +207,32 @@ def _modes_match(mode1: Optional[int], mode2: Optional[int], is_git_comparison: 
     return False
 
 
+def _resolve_mutation_lock_file(repo_path: Path) -> Path:
+    """Resolve lockfile path inside git metadata or hashed temp directory."""
+    lock_name = "triad_mutation.lock"
+    try:
+        ret, out, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rev-parse", "--git-path", lock_name], cwd=repo_path)
+        if ret == 0 and out.strip():
+            p = Path(out.strip())
+            return p if p.is_absolute() else (repo_path / p).resolve()
+    except Exception:
+        pass
+    git_dir = repo_path / ".git"
+    if git_dir.is_dir():
+        return git_dir / lock_name
+    if git_dir.is_file():
+        try:
+            content = git_dir.read_text(encoding="utf-8", errors="replace").strip()
+            if content.startswith("gitdir:"):
+                return Path(content[len("gitdir:"):].strip()).resolve() / lock_name
+        except Exception:
+            pass
+    h = hashlib.sha256(str(repo_path).encode("utf-8")).hexdigest()[:12]
+    if not re.fullmatch(r"[0-9a-f]{12}", h):
+        raise ValueError("Computed mutation-lock hash was not a well-formed hex digest")
+    return Path(tempfile.gettempdir()) / f"triad_mutation_{h}.lock"
+
+
 @contextlib.contextmanager
 def acquire_repo_mutation_lock(repo_root: Union[str, Path]):
     """
@@ -147,41 +240,9 @@ def acquire_repo_mutation_lock(repo_root: Union[str, Path]):
     Prevents concurrent writers from interleaving mutations in the same repository.
     Ensures lockfile always resides in git metadata or system temp, never in the working tree.
     """
-    repo_path = Path(repo_root).resolve()
-    lock_file = None
-    lock_name = "triad_mutation.lock"
-    try:
-        ret, out, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rev-parse", "--git-path", lock_name], cwd=repo_path)
-        if ret == 0 and out.strip():
-            p = Path(out.strip())
-            lock_file = p if p.is_absolute() else (repo_path / p).resolve()
-    except Exception:
-        pass
-
-    if lock_file is None:
-        git_dir = repo_path / ".git"
-        if git_dir.is_dir():
-            lock_file = git_dir / lock_name
-        elif git_dir.is_file():
-            try:
-                content = git_dir.read_text(encoding="utf-8", errors="replace").strip()
-                if content.startswith("gitdir:"):
-                    gitdir = content[len("gitdir:"):].strip()
-                    lock_file = (Path(gitdir).resolve()) / lock_name
-            except Exception:
-                pass
-        if lock_file is None:
-            import hashlib
-            h = hashlib.sha256(str(repo_path).encode("utf-8")).hexdigest()[:12]
-            if not re.fullmatch(r"[0-9a-f]{12}", h):
-                raise ValueError("Computed mutation-lock hash was not a well-formed hex digest")
-            lock_file = Path(tempfile.gettempdir()) / f"triad_mutation_{h}.lock"
-
+    lock_file = _resolve_mutation_lock_file(Path(repo_root).resolve())
     lock_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # O_NOFOLLOW: this path can fall back to a name derived from a hash of the
-    # repo path inside the shared system temp directory, so it must never
-    # follow a pre-planted symlink there.
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(str(lock_file), flags, 0o600)
@@ -189,35 +250,14 @@ def acquire_repo_mutation_lock(repo_root: Union[str, Path]):
         raise RuntimeError(f"Could not open repository mutation lockfile {lock_file}: {e}")
 
     try:
-        if os.name == "nt":
-            import msvcrt
-            os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except (OSError, IOError) as e:
-                raise RuntimeError(f"Could not acquire repository mutation lock on {lock_file}: {e}")
-        else:
-            import fcntl
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except (OSError, IOError) as e:
-                raise RuntimeError(f"Could not acquire repository mutation lock on {lock_file}: {e}")
+        try:
+            _lock_fd_nb(fd)
+        except (OSError, IOError) as e:
+            raise RuntimeError(f"Could not acquire repository mutation lock on {lock_file}: {e}")
         yield lock_file
     finally:
         try:
-            if os.name == "nt":
-                import msvcrt
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except Exception:
-                    pass
-            else:
-                import fcntl
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except Exception:
-                    pass
+            _unlock_fd_quiet(fd)
         finally:
             try:
                 os.close(fd)
@@ -278,6 +318,22 @@ def _validate_and_resolve_contained_path(target_dir: Path, rel_p: str) -> Option
     return file_p
 
 
+def _parse_diff_tree_meta(meta_bytes: bytes) -> Tuple[str, str, str, str, str]:
+    """Decode and validate one metadata token from `git diff-tree -r -z`."""
+    if not meta_bytes.startswith(b":"):
+        raise ValueError(f"Malformed diff-tree record: {meta_bytes!r}")
+    parts = meta_bytes[1:].split()
+    if len(parts) < 5:
+        raise ValueError(f"Incomplete diff-tree metadata: {meta_bytes!r}")
+    return (
+        parts[0].decode("ascii", errors="strict"),
+        parts[1].decode("ascii", errors="strict"),
+        parts[2].decode("ascii", errors="strict"),
+        parts[3].decode("ascii", errors="strict"),
+        parts[4].decode("ascii", errors="strict"),
+    )
+
+
 def parse_diff_tree_records(raw_bytes: bytes) -> List[Dict[str, Any]]:
     """
     Parse git diff-tree -r -z output into structured change records.
@@ -294,36 +350,22 @@ def parse_diff_tree_records(raw_bytes: bytes) -> List[Dict[str, Any]]:
         if not meta_bytes:
             i += 1
             continue
-        if not meta_bytes.startswith(b":"):
-            raise ValueError(f"Malformed diff-tree record: {meta_bytes!r}")
-        parts = meta_bytes[1:].split()
-        if len(parts) < 5:
-            raise ValueError(f"Incomplete diff-tree metadata: {meta_bytes!r}")
-        src_mode = parts[0].decode("ascii", errors="strict")
-        dst_mode = parts[1].decode("ascii", errors="strict")
-        src_sha = parts[2].decode("ascii", errors="strict")
-        dst_sha = parts[3].decode("ascii", errors="strict")
-        status = parts[4].decode("ascii", errors="strict")
+        src_mode, dst_mode, src_sha, dst_sha, status = _parse_diff_tree_meta(meta_bytes)
         i += 1
         if i >= len(tokens):
             raise ValueError("Truncated diff-tree stream: missing path")
         path1 = os.fsdecode(tokens[i])
         i += 1
         path2 = None
-        if status.startswith("R") or status.startswith("C"):
+        if status.startswith(("R", "C")):
             if i >= len(tokens):
                 raise ValueError("Truncated diff-tree stream: missing rename/copy destination path")
             path2 = os.fsdecode(tokens[i])
             i += 1
         records.append({
-            "src_mode": src_mode,
-            "dst_mode": dst_mode,
-            "src_sha": src_sha,
-            "dst_sha": dst_sha,
-            "status": status,
-            "src_path": path1,
-            "dst_path": path2 or path1,
-            "is_rename_or_copy": bool(path2)
+            "src_mode": src_mode, "dst_mode": dst_mode,
+            "src_sha": src_sha, "dst_sha": dst_sha, "status": status,
+            "src_path": path1, "dst_path": path2 or path1, "is_rename_or_copy": bool(path2),
         })
     return records
 
@@ -367,6 +409,188 @@ def _content_matches(cur: Optional[bytes], expected: Optional[bytes]) -> bool:
     return cur.replace(b"\r\n", b"\n") == expected.replace(b"\r\n", b"\n")
 
 
+def _verify_existing_for_symlink_restore(p: Path, info: Dict[str, Any], is_link: bool) -> bool:
+    """Verify and unlink an existing symlink or regular file before restoring a baseline symlink."""
+    if is_link:
+        expected_link = info.get("expected_target_link")
+        if expected_link is None:
+            print(f"⚠️ [Triad Conflict] Symlink on {p} was not expected by mutation during rollback. Refusing destructive removal.", file=sys.stderr)
+            return False
+        try:
+            if os.readlink(p) != expected_link:
+                print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during rollback. Preserving symlink.", file=sys.stderr)
+                return False
+        except OSError:
+            return False
+        p.unlink()
+        return True
+    if p.exists():
+        expected_bytes = info.get("expected_target_bytes")
+        if expected_bytes is None:
+            print(f"⚠️ [Triad Conflict] Path {p} was replaced with a non-symlink concurrently during rollback. Preserving user path.", file=sys.stderr)
+            return False
+        try:
+            if p.read_bytes() != expected_bytes:
+                print(f"⚠️ [Triad Conflict] File content on {p} modified concurrently during rollback. Preserving user path.", file=sys.stderr)
+                return False
+        except OSError:
+            return False
+        p.unlink()
+    return True
+
+
+def _restore_symlink_entry(p: Path, info: Dict[str, Any]) -> bool:
+    """Restore a baseline symlink at p after verifying no concurrent replacement occurred."""
+    try:
+        st = os.lstat(p)
+        is_link = stat.S_ISLNK(st.st_mode)
+        is_real_dir = stat.S_ISDIR(st.st_mode)
+    except (FileNotFoundError, OSError):
+        is_link = False
+        is_real_dir = False
+
+    if is_real_dir:
+        print(f"⚠️ [Triad Conflict] Path {p} is a real directory; refusing destructive removal during symlink rollback.", file=sys.stderr)
+        return False
+    if not _verify_existing_for_symlink_restore(p, info, is_link):
+        return False
+    os.symlink(info["link_target"], p)
+    return True
+
+
+def _restore_existing_regular_fd(p: Path, info: Dict[str, Any], target_mode: Optional[int]) -> bool:
+    """Lock existing regular file p with O_NOFOLLOW, verify baseline/target bytes, and restore."""
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError:
+        return False
+    try:
+        try:
+            _lock_fd_nb(fd)
+        except (OSError, IOError) as e:
+            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving user path.", file=sys.stderr)
+            return False
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return False
+        cur_fd_bytes = _read_all_fd(fd)
+        if cur_fd_bytes == info["bytes"]:
+            try:
+                return _fchmod_and_verify(fd, p, target_mode)
+            except Exception as e:
+                print(f"⚠️ [Triad Rollback Error] Failed restoring mode on {p}: {e}", file=sys.stderr)
+                return False
+        expected_target = info.get("expected_target_bytes")
+        if expected_target is not None and cur_fd_bytes != expected_target:
+            return False
+        if os.fstat(fd).st_size != len(cur_fd_bytes):
+            return False
+        os.lseek(fd, 0, os.SEEK_SET)
+        if _read_all_fd(fd) != cur_fd_bytes:
+            return False
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        _write_all_fd(fd, info["bytes"])
+        try:
+            return _fchmod_and_verify(fd, p, target_mode)
+        except Exception as e:
+            print(f"⚠️ [Triad Rollback Error] Failed restoring mode on {p}: {e}", file=sys.stderr)
+            return False
+    finally:
+        _unlock_fd_quiet(fd)
+        os.close(fd)
+
+
+def _unlink_symlink_before_regular_restore(p: Path, info: Dict[str, Any]) -> bool:
+    """Verify expected symlink target and unlink it before restoring regular file p."""
+    expected_link = info.get("expected_target_link")
+    if not info.get("expected_target_is_link") or expected_link is None:
+        print(f"⚠️ [Triad Conflict] Path {p} has unexpected symlink during regular file rollback. Preserving user path.", file=sys.stderr)
+        return False
+    try:
+        if os.readlink(p) != expected_link:
+            print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during regular file rollback. Preserving symlink.", file=sys.stderr)
+            return False
+    except OSError:
+        return False
+    p.unlink()
+    return True
+
+
+def _write_or_restore_regular_target(p: Path, info: Dict[str, Any], target_mode: Optional[int]) -> bool:
+    """Dispatch regular file restoration across symlink-in-place, existing file, or absent path."""
+    if p.is_symlink():
+        return _unlink_symlink_before_regular_restore(p, info) and _write_new_fd_bytes(p, info["bytes"], target_mode)
+    if p.exists():
+        return _restore_existing_regular_fd(p, info, target_mode)
+    return _write_new_fd_bytes(p, info["bytes"], target_mode)
+
+
+def _restore_regular_entry(p: Path, info: Dict[str, Any]) -> bool:
+    """Restore a baseline regular file at p."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if stat.S_ISDIR(os.lstat(p).st_mode):
+            print(f"⚠️ [Triad Conflict] Path {p} is a real directory; refusing destructive removal during regular file rollback.", file=sys.stderr)
+            return False
+    except (FileNotFoundError, OSError):
+        pass
+
+    if info.get("expected_target_exists") is False and (p.is_symlink() or p.exists()):
+        print(f"⚠️ [Triad Conflict] Path {p} was recreated concurrently during rollback. Preserving user path.", file=sys.stderr)
+        return False
+
+    target_mode = info.get("mode")
+    if not _write_or_restore_regular_target(p, info, target_mode):
+        return False
+    if p.read_bytes() != info["bytes"]:
+        return False
+    if target_mode is not None and os.name != "nt" and (os.lstat(p).st_mode & 0o777) != (target_mode & 0o777):
+        return False
+    return True
+
+
+def _restore_absent_entry(p: Path, info: Dict[str, Any]) -> bool:
+    """Remove a newly created symlink or regular file at p if unmodified."""
+    if p.is_dir():
+        print(f"⚠️ [Triad Conflict] Path {p} is a directory; refusing destructive removal during rollback.", file=sys.stderr)
+        return False
+    if p.is_symlink():
+        try:
+            cur_link = os.readlink(p)
+            if info.get("expected_target_link") is not None and cur_link != info.get("expected_target_link"):
+                print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during rollback. Preserving symlink.", file=sys.stderr)
+                return False
+        except OSError:
+            return False
+        p.unlink()
+        return True
+    if not p.is_file():
+        return True
+
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError:
+        return False
+    try:
+        try:
+            _lock_fd_nb(fd)
+        except (OSError, IOError) as e:
+            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving file.", file=sys.stderr)
+            return False
+        cur_bytes = _read_all_fd(fd)
+        if info.get("expected_target_bytes") is not None and cur_bytes != info.get("expected_target_bytes"):
+            print(f"⚠️ [Triad Conflict] Concurrent write detected on newly created file {p} before unlink. Preserving file.", file=sys.stderr)
+            return False
+    finally:
+        _unlock_fd_quiet(fd)
+        os.close(fd)
+    p.unlink()
+    return True
+
+
 def _restore_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
     """
     Restore a single path to its original baseline state, returning True on success.
@@ -383,321 +607,238 @@ def _restore_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
             return False
         if _validate_and_resolve_contained_path(target_dir, rel_p) is None:
             return False
-
         if info["is_symlink"]:
-            try:
-                st = os.lstat(p)
-                is_link = stat.S_ISLNK(st.st_mode)
-                is_real_dir = stat.S_ISDIR(st.st_mode)
-            except (FileNotFoundError, OSError):
-                st = None
-                is_link = False
-                is_real_dir = False
-
-            if is_real_dir:
-                print(f"⚠️ [Triad Conflict] Path {p} is a real directory; refusing destructive removal during symlink rollback.", file=sys.stderr)
-                return False
-
-            if is_link:
-                expected_link = info.get("expected_target_link")
-                if expected_link is not None:
-                    try:
-                        cur_link = os.readlink(p)
-                        if cur_link != expected_link:
-                            print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during rollback. Preserving symlink.", file=sys.stderr)
-                            return False
-                    except OSError:
-                        return False
-                else:
-                    print(f"⚠️ [Triad Conflict] Symlink on {p} was not expected by mutation during rollback. Refusing destructive removal.", file=sys.stderr)
-                    return False
-                p.unlink()
-            elif p.exists():
-                expected_bytes = info.get("expected_target_bytes")
-                if expected_bytes is not None:
-                    try:
-                        if p.read_bytes() != expected_bytes:
-                            print(f"⚠️ [Triad Conflict] File content on {p} modified concurrently during rollback. Preserving user path.", file=sys.stderr)
-                            return False
-                    except OSError:
-                        return False
-                    p.unlink()
-                else:
-                    print(f"⚠️ [Triad Conflict] Path {p} was replaced with a non-symlink concurrently during rollback. Preserving user path.", file=sys.stderr)
-                    return False
-            os.symlink(info["link_target"], p)
-            return True
-        elif info["is_regular"]:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                st = os.lstat(p)
-                is_real_dir = stat.S_ISDIR(st.st_mode)
-            except (FileNotFoundError, OSError):
-                is_real_dir = False
-            if is_real_dir:
-                print(f"⚠️ [Triad Conflict] Path {p} is a real directory; refusing destructive removal during regular file rollback.", file=sys.stderr)
-                return False
-
-            # If operation had deleted this file (expected_target_exists is False),
-            # any existing path or symlink means it was recreated concurrently. We must refuse to overwrite it!
-            if info.get("expected_target_exists") is False:
-                if p.is_symlink() or p.exists():
-                    print(f"⚠️ [Triad Conflict] Path {p} was recreated concurrently during rollback. Preserving user path.", file=sys.stderr)
-                    return False
-
-            target_mode = info.get("mode")
-            if p.is_symlink():
-                expected_target_is_link = info.get("expected_target_is_link")
-                expected_target_link = info.get("expected_target_link")
-                if not expected_target_is_link or expected_target_link is None:
-                    print(f"⚠️ [Triad Conflict] Path {p} has unexpected symlink during regular file rollback. Preserving user path.", file=sys.stderr)
-                    return False
-                try:
-                    cur_link = os.readlink(p)
-                    if cur_link != expected_target_link:
-                        print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during regular file rollback. Preserving symlink.", file=sys.stderr)
-                        return False
-                except OSError:
-                    return False
-                p.unlink()
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                file_mode = target_mode or 0o666
-                try:
-                    fd = os.open(str(p), flags, file_mode)
-                except OSError:
-                    return False
-                try:
-                    data = info["bytes"]
-                    total_written = 0
-                    while total_written < len(data):
-                        n = os.write(fd, data[total_written:])
-                        if n <= 0:
-                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
-                        total_written += n
-                    if target_mode is not None and os.name != "nt":
-                        if hasattr(os, "fchmod"):
-                            os.fchmod(fd, target_mode)
-                        else:
-                            os.chmod(str(p), target_mode)
-                        if (os.fstat(fd).st_mode & 0o777) != (target_mode & 0o777):
-                            return False
-                finally:
-                    os.close(fd)
-            elif p.exists():
-                flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                try:
-                    fd = os.open(str(p), flags)
-                except OSError:
-                    return False
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        except (OSError, IOError) as e:
-                            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving user path.", file=sys.stderr)
-                            return False
-                    else:
-                        import fcntl
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except (OSError, IOError) as e:
-                            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving user path.", file=sys.stderr)
-                            return False
-
-                    fd_st = os.fstat(fd)
-                    if not stat.S_ISREG(fd_st.st_mode):
-                        return False
-
-                    # Read all descriptor bytes directly from open fd
-                    cur_fd_bytes = b""
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        cur_fd_bytes += chunk
-
-                    needs_mode_restore = False
-                    if target_mode is not None and os.name != "nt":
-                        if (fd_st.st_mode & 0o777) != (target_mode & 0o777):
-                            needs_mode_restore = True
-
-                    # Exact byte equality check: if already matches baseline bytes:
-                    if cur_fd_bytes == info["bytes"]:
-                        if needs_mode_restore:
-                            try:
-                                if hasattr(os, "fchmod"):
-                                    os.fchmod(fd, target_mode)
-                                else:
-                                    os.chmod(str(p), target_mode)
-                                cur_mode = os.fstat(fd).st_mode & 0o777
-                                if cur_mode != (target_mode & 0o777):
-                                    return False
-                            except Exception as e:
-                                print(f"⚠️ [Triad Rollback Error] Failed restoring mode on {p}: {e}", file=sys.stderr)
-                                return False
-                        return True
-
-                    # Verify descriptor content matches expected target bytes (exact byte equality)
-                    expected_target = info.get("expected_target_bytes")
-                    if expected_target is not None and cur_fd_bytes != expected_target:
-                        # Descriptor content mutated concurrently!
-                        return False
-
-                    # Re-verify stat and re-read descriptor bytes immediately before truncate to guard against TOCTOU
-                    pre_st = os.fstat(fd)
-                    if pre_st.st_size != len(cur_fd_bytes):
-                        return False
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    pre_bytes = b""
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        pre_bytes += chunk
-                    if pre_bytes != cur_fd_bytes:
-                        return False
-
-                    os.ftruncate(fd, 0)
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    data = info["bytes"]
-                    total_written = 0
-                    while total_written < len(data):
-                        n = os.write(fd, data[total_written:])
-                        if n <= 0:
-                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
-                        total_written += n
-
-                    if target_mode is not None and os.name != "nt":
-                        try:
-                            if hasattr(os, "fchmod"):
-                                os.fchmod(fd, target_mode)
-                            else:
-                                os.chmod(str(p), target_mode)
-                            cur_mode = os.fstat(fd).st_mode & 0o777
-                            if cur_mode != (target_mode & 0o777):
-                                return False
-                        except Exception as e:
-                            print(f"⚠️ [Triad Rollback Error] Failed restoring mode on {p}: {e}", file=sys.stderr)
-                            return False
-                finally:
-                    if os.name == "nt":
-                        import msvcrt
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                        except Exception:
-                            pass
-                    else:
-                        import fcntl
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        except Exception:
-                            pass
-                    os.close(fd)
-            else:
-                # Newly created paths during restoration use O_CREAT | O_EXCL
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                file_mode = target_mode or 0o666
-                try:
-                    fd = os.open(str(p), flags, file_mode)
-                except OSError:
-                    return False
-                try:
-                    data = info["bytes"]
-                    total_written = 0
-                    while total_written < len(data):
-                        n = os.write(fd, data[total_written:])
-                        if n <= 0:
-                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
-                        total_written += n
-                    if target_mode is not None and os.name != "nt":
-                        if hasattr(os, "fchmod"):
-                            os.fchmod(fd, target_mode)
-                        else:
-                            os.chmod(str(p), target_mode)
-                        if (os.fstat(fd).st_mode & 0o777) != (target_mode & 0o777):
-                            return False
-                finally:
-                    os.close(fd)
-
-            # Verify restored regular file bytes with exact byte equality
-            if p.read_bytes() != info["bytes"]:
-                return False
-
-            if target_mode is not None and os.name != "nt":
-                if (os.lstat(p).st_mode & 0o777) != (target_mode & 0o777):
-                    return False
-            return True
-        elif not info["existed"]:
-            if p.is_dir():
-                print(f"⚠️ [Triad Conflict] Path {p} is a directory; refusing destructive removal during rollback.", file=sys.stderr)
-                return False
-            if p.is_symlink():
-                try:
-                    cur_link = os.readlink(p)
-                    if info.get("expected_target_link") is not None and cur_link != info.get("expected_target_link"):
-                        print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently during rollback. Preserving symlink.", file=sys.stderr)
-                        return False
-                except OSError:
-                    return False
-                p.unlink()
-                return True
-            if p.is_file():
-                flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                try:
-                    fd = os.open(str(p), flags)
-                except OSError:
-                    return False
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        except (OSError, IOError) as e:
-                            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving file.", file=sys.stderr)
-                            return False
-                    else:
-                        import fcntl
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except (OSError, IOError) as e:
-                            print(f"⚠️ [Triad Conflict] Could not acquire lock on {p} during rollback: {e}. Preserving file.", file=sys.stderr)
-                            return False
-                    cur_bytes = b""
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        cur_bytes += chunk
-                    if info.get("expected_target_bytes") is not None and cur_bytes != info.get("expected_target_bytes"):
-                        print(f"⚠️ [Triad Conflict] Concurrent write detected on newly created file {p} before unlink. Preserving file.", file=sys.stderr)
-                        return False
-                finally:
-                    if os.name == "nt":
-                        import msvcrt
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                        except Exception:
-                            pass
-                    else:
-                        import fcntl
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        except Exception:
-                            pass
-                    os.close(fd)
-                p.unlink()
-                return True
-            return True
+            return _restore_symlink_entry(p, info)
+        if info["is_regular"]:
+            return _restore_regular_entry(p, info)
+        if not info["existed"]:
+            return _restore_absent_entry(p, info)
         return True
     except Exception as e:
         print(f"⚠️ [Triad Rollback Error] Failed restoring {p}: {e}", file=sys.stderr)
         return False
+
+
+def _resolve_rollback_target_mode(info: Dict[str, Any]) -> Optional[int]:
+    """Resolve expected target permission mode from rollback entry metadata."""
+    target_mode = info.get("target_mode")
+    if target_mode is None and isinstance(info.get("record"), dict) and "dst_mode" in info["record"]:
+        try:
+            target_mode = int(info["record"]["dst_mode"], 8)
+        except Exception:
+            pass
+    if target_mode is None and info.get("mode") is not None:
+        target_mode = info.get("mode")
+    return target_mode
+
+
+def _lstat_snapshot(p: Path) -> Tuple[bool, Any, bool, bool, Optional[str], Optional[bytes]]:
+    """Safely lstat p and read symlink target or regular file bytes."""
+    try:
+        cur_st = os.lstat(p)
+        cur_is_link = stat.S_ISLNK(cur_st.st_mode)
+        cur_is_dir = stat.S_ISDIR(cur_st.st_mode)
+        cur_link = os.readlink(p) if cur_is_link else None
+        cur_bytes = p.read_bytes() if stat.S_ISREG(cur_st.st_mode) else None
+        return True, cur_st, cur_is_link, cur_is_dir, cur_link, cur_bytes
+    except (FileNotFoundError, OSError):
+        return False, None, False, False, None, None
+
+
+def _matches_baseline_state(info: Dict[str, Any], cur_st: Any, cur_is_link: bool, cur_link: Optional[str], cur_bytes: Optional[bytes]) -> bool:
+    """Return True if current path state matches pre-mutation baseline."""
+    if info["is_symlink"]:
+        return cur_is_link and (cur_link == info["link_target"])
+    if info["is_regular"]:
+        return not cur_is_link and (cur_bytes == info["bytes"]) and (
+            info.get("mode") is None or _modes_match(cur_st.st_mode, info["mode"], is_git_comparison=False)
+        )
+    return False
+
+
+def _matches_written_state(info: Dict[str, Any], target_mode: Optional[int], cur_st: Any, cur_is_link: bool, cur_link: Optional[str], cur_bytes: Optional[bytes]) -> bool:
+    """Return True if current path state matches expected post-patch written state."""
+    if info.get("expected_target_is_link"):
+        return cur_is_link and (cur_link == info.get("expected_target_link"))
+    return not cur_is_link and (cur_bytes == info.get("expected_target_bytes")) and (
+        target_mode is None or _modes_match(cur_st.st_mode, target_mode, is_git_comparison=True)
+    )
+
+
+def _verify_phase1_existing_match(p: Path, info: Dict[str, Any], target_mode: Optional[int], snap: Tuple[bool, Any, bool, bool, Optional[str], Optional[bytes]]) -> bool:
+    """Phase 1 state verification for paths that existed or were deleted."""
+    cur_exists, cur_st, cur_is_link, _, cur_link, cur_bytes = snap
+    if not info.get("expected_target_exists", True):
+        if cur_exists and not _matches_baseline_state(info, cur_st, cur_is_link, cur_link, cur_bytes):
+            print(f"⚠️ [Triad Conflict] Concurrent modification detected on deletion candidate: {p}", file=sys.stderr)
+            return False
+        return True
+    if not cur_exists:
+        print(f"⚠️ [Triad Conflict] Path unexpectedly deleted concurrently: {p}", file=sys.stderr)
+        return False
+    if _matches_baseline_state(info, cur_st, cur_is_link, cur_link, cur_bytes):
+        return True
+    if not _matches_written_state(info, target_mode, cur_st, cur_is_link, cur_link, cur_bytes):
+        print(f"⚠️ [Triad Conflict] Concurrent user edits detected on {p}. Automatic rollback aborted to preserve concurrent edits.", file=sys.stderr)
+        return False
+    return True
+
+
+def _verify_rollback_phase1_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
+    """Phase 1 validation for a single rollback entry; returns False on conflict or escape."""
+    try:
+        rel_p = str(p.relative_to(target_dir))
+    except ValueError:
+        print(f"⚠️ [Triad Rollback Error] Path {p} escapes target directory {target_dir}", file=sys.stderr)
+        return False
+    if _validate_and_resolve_contained_path(target_dir, rel_p) is None:
+        print(f"⚠️ [Triad Rollback Error] Path {p} parent directory symlink/reparse traversal detected", file=sys.stderr)
+        return False
+
+    snap = _lstat_snapshot(p)
+    cur_exists, cur_st, cur_is_link, cur_is_dir, cur_link, cur_bytes = snap
+    if cur_exists and cur_is_dir and not info.get("is_dir", False):
+        print(f"⚠️ [Triad Conflict] Path {p} is a directory; refusing automatic rollback to prevent destructive removal.", file=sys.stderr)
+        return False
+
+    target_mode = _resolve_rollback_target_mode(info)
+    if not info["existed"]:
+        if cur_exists and not _matches_written_state(info, target_mode, cur_st, cur_is_link, cur_link, cur_bytes):
+            print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created path: {p}", file=sys.stderr)
+            return False
+        return True
+    return _verify_phase1_existing_match(p, info, target_mode, snap)
+
+
+def _unlink_created_symlink_for_rollback(p: Path, info: Dict[str, Any], cur_link: Optional[str]) -> bool:
+    """Verify and unlink a newly created symlink during rollback Phase 2."""
+    expected_link = info.get("expected_target_link")
+    if not info.get("expected_target_is_link") or expected_link is None or cur_link != expected_link:
+        print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created symlink during rollback: {p}. Preserving path.", file=sys.stderr)
+        return False
+    try:
+        post_st = os.lstat(p)
+        if not stat.S_ISLNK(post_st.st_mode) or os.readlink(p) != expected_link:
+            print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently immediately prior to unlink. Preserving path.", file=sys.stderr)
+            return False
+    except Exception:
+        return False
+    p.unlink()
+    return True
+
+
+def _lock_and_verify_created_fd(p: Path, expected_bytes: bytes, target_mode: Optional[int]) -> Optional[os.stat_result]:
+    """Open, lock, read, and verify newly created file p before unlink. Returns fd_st or None."""
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), flags)
+    except OSError:
+        return None
+    try:
+        try:
+            _lock_fd_nb(fd)
+        except (OSError, IOError):
+            return None
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size != len(expected_bytes):
+            return None
+        os.lseek(fd, 0, os.SEEK_SET)
+        if _read_all_fd(fd) != expected_bytes or (target_mode is not None and not _modes_match(fd_st.st_mode, target_mode, is_git_comparison=True)):
+            print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created file during rollback: {p}. Preserving path.", file=sys.stderr)
+            return None
+        return fd_st
+    finally:
+        _unlock_fd_quiet(fd)
+        os.close(fd)
+
+
+def _unlink_created_file_for_rollback(p: Path, info: Dict[str, Any], target_mode: Optional[int]) -> bool:
+    """Verify inode/ctime/bytes and unlink a newly created regular file during rollback Phase 2."""
+    expected_bytes = info.get("expected_target_bytes")
+    if expected_bytes is None:
+        print(f"⚠️ [Triad Conflict] Path {p} was not expected to be a regular file during rollback. Preserving path.", file=sys.stderr)
+        return False
+    fd_st = _lock_and_verify_created_fd(p, expected_bytes, target_mode)
+    if fd_st is None:
+        return False
+    try:
+        post_close_st = os.lstat(p)
+        if not stat.S_ISREG(post_close_st.st_mode) or post_close_st.st_size != len(expected_bytes):
+            print(f"⚠️ [Triad Conflict] File {p} modified concurrently immediately prior to unlink. Preserving file.", file=sys.stderr)
+            return False
+        if hasattr(fd_st, "st_ino") and hasattr(post_close_st, "st_ino") and fd_st.st_ino and post_close_st.st_ino:
+            if post_close_st.st_ino != fd_st.st_ino or getattr(post_close_st, "st_dev", 0) != getattr(fd_st, "st_dev", 0):
+                print(f"⚠️ [Triad Conflict] File {p} replaced by new inode prior to unlink. Preserving file.", file=sys.stderr)
+                return False
+        fd_ctime = getattr(fd_st, "st_ctime_ns", None)
+        post_ctime = getattr(post_close_st, "st_ctime_ns", None)
+        if fd_ctime is not None and post_ctime is not None and post_ctime != fd_ctime:
+            print(f"⚠️ [Triad Conflict] File {p} recreated prior to unlink (ctime changed). Preserving file.", file=sys.stderr)
+            return False
+        if p.read_bytes() != expected_bytes:
+            print(f"⚠️ [Triad Conflict] File {p} content mutated immediately prior to unlink. Preserving file.", file=sys.stderr)
+            return False
+    except Exception:
+        return False
+    p.unlink()
+    return True
+
+
+def _rollback_phase2_created_entry(p: Path, info: Dict[str, Any], target_mode: Optional[int]) -> bool:
+    """Phase 2 rollback for a path that did not exist before mutation."""
+    if not (p.is_symlink() or p.exists()):
+        return True
+    try:
+        cur_st = os.lstat(p)
+        cur_is_link = stat.S_ISLNK(cur_st.st_mode)
+        cur_link = os.readlink(p) if cur_is_link else None
+    except (FileNotFoundError, OSError):
+        return True
+    if cur_is_link:
+        return _unlink_created_symlink_for_rollback(p, info, cur_link)
+    if stat.S_ISREG(cur_st.st_mode):
+        return _unlink_created_file_for_rollback(p, info, target_mode)
+    print(f"⚠️ [Triad Conflict] Path {p} is a directory or special file; refusing destructive removal during rollback. Preserving path.", file=sys.stderr)
+    return False
+
+
+def _rollback_phase2_deleted_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
+    """Phase 2 rollback for a path that was deleted by the mutation."""
+    if not (p.is_symlink() or p.exists()):
+        return _restore_entry(p, info, target_dir)
+    _, cur_st, cur_is_link, _, cur_link, cur_bytes = _lstat_snapshot(p)
+    if not _matches_baseline_state(info, cur_st, cur_is_link, cur_link, cur_bytes):
+        print(f"⚠️ [Triad Conflict] Concurrent modification detected on deletion candidate during rollback: {p}. Preserving path.", file=sys.stderr)
+        return False
+    return True
+
+
+def _rollback_phase2_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
+    """Phase 2 pre-mutation re-verification and restoration for one rollback entry."""
+    try:
+        rel_p = str(p.relative_to(target_dir))
+    except ValueError:
+        return False
+    if _validate_and_resolve_contained_path(target_dir, rel_p) is None:
+        return False
+    target_mode = _resolve_rollback_target_mode(info)
+
+    if not info["existed"]:
+        return _rollback_phase2_created_entry(p, info, target_mode)
+    if not info.get("expected_target_exists", True):
+        return _rollback_phase2_deleted_entry(p, info, target_dir)
+    if not (p.is_symlink() or p.exists()):
+        print(f"⚠️ [Triad Conflict] Path unexpectedly deleted concurrently during rollback: {p}.", file=sys.stderr)
+        return False
+    cur_exists, cur_st, cur_is_link, _, cur_link, cur_bytes = _lstat_snapshot(p)
+    if not cur_exists:
+        return False
+    if _matches_baseline_state(info, cur_st, cur_is_link, cur_link, cur_bytes):
+        return True
+    if not _matches_written_state(info, target_mode, cur_st, cur_is_link, cur_link, cur_bytes):
+        print(f"⚠️ [Triad Conflict] Concurrent user edits detected on {p} during rollback. Automatic rollback aborted for this path to preserve edits.", file=sys.stderr)
+        return False
+    return _restore_entry(p, info, target_dir)
 
 
 def _rollback(entries: Dict[Path, Dict[str, Any]], target_dir: Path) -> bool:
@@ -714,322 +855,263 @@ def _rollback(entries: Dict[Path, Dict[str, Any]], target_dir: Path) -> bool:
     - Re-validates parent containment against symlink/reparse point redirection.
     - Returns True if all paths were cleanly rolled back or confirmed untouched, False on conflicts.
     """
-    # Phase 1: Concurrency and ownership validation.
-    # If ANY path has concurrent modification, uncertain ownership, or parent containment violation,
-    # abort all automatic rollback mutations.
     for p, info in entries.items():
         try:
-            try:
-                rel_p = str(p.relative_to(target_dir))
-            except ValueError:
-                print(f"⚠️ [Triad Rollback Error] Path {p} escapes target directory {target_dir}", file=sys.stderr)
+            if not _verify_rollback_phase1_entry(p, info, target_dir):
                 return False
-
-            if _validate_and_resolve_contained_path(target_dir, rel_p) is None:
-                print(f"⚠️ [Triad Rollback Error] Path {p} parent directory symlink/reparse traversal detected", file=sys.stderr)
-                return False
-
-            try:
-                cur_st = os.lstat(p)
-                cur_exists = True
-                cur_is_link = stat.S_ISLNK(cur_st.st_mode)
-                cur_is_dir = stat.S_ISDIR(cur_st.st_mode)
-                cur_link = os.readlink(p) if cur_is_link else None
-                cur_bytes = p.read_bytes() if stat.S_ISREG(cur_st.st_mode) else None
-            except (FileNotFoundError, OSError):
-                cur_exists = False
-                cur_st = None
-                cur_is_link = False
-                cur_is_dir = False
-                cur_link = None
-                cur_bytes = None
-
-            if cur_exists and cur_is_dir and not info.get("is_dir", False):
-                print(f"⚠️ [Triad Conflict] Path {p} is a directory; refusing automatic rollback to prevent destructive removal.", file=sys.stderr)
-                return False
-
-            target_mode = info.get("target_mode")
-            if target_mode is None and "record" in info and isinstance(info.get("record"), dict) and "dst_mode" in info["record"]:
-                try:
-                    target_mode = int(info["record"]["dst_mode"], 8)
-                except Exception:
-                    pass
-            if target_mode is None and info.get("mode") is not None:
-                target_mode = info.get("mode")
-
-            # Path did not exist before this operation
-            if not info["existed"]:
-                if not cur_exists:
-                    continue
-                if info.get("expected_target_is_link"):
-                    matches_written = cur_is_link and (cur_link == info.get("expected_target_link"))
-                else:
-                    matches_written = not cur_is_link and (cur_bytes == info.get("expected_target_bytes")) and (target_mode is None or _modes_match(cur_st.st_mode, target_mode, is_git_comparison=True))
-                if not matches_written:
-                    print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created path: {p}", file=sys.stderr)
-                    return False
-                continue
-
-            # Path existed before this operation
-            # Subcase: operation was deleting it
-            if not info.get("expected_target_exists", True):
-                if not cur_exists:
-                    continue
-                matches_baseline = False
-                if info["is_symlink"]:
-                    matches_baseline = cur_is_link and (cur_link == info["link_target"])
-                elif info["is_regular"]:
-                    matches_baseline = not cur_is_link and (cur_bytes == info["bytes"]) and (info.get("mode") is None or _modes_match(cur_st.st_mode, info["mode"], is_git_comparison=False))
-                if not matches_baseline:
-                    print(f"⚠️ [Triad Conflict] Concurrent modification detected on deletion candidate: {p}", file=sys.stderr)
-                    return False
-                continue
-
-            # Subcase: operation was modifying it
-            if not cur_exists:
-                print(f"⚠️ [Triad Conflict] Path unexpectedly deleted concurrently: {p}", file=sys.stderr)
-                return False
-
-            matches_baseline = False
-            if info["is_symlink"]:
-                matches_baseline = cur_is_link and (cur_link == info["link_target"])
-            elif info["is_regular"]:
-                matches_baseline = not cur_is_link and (cur_bytes == info["bytes"]) and (info.get("mode") is None or _modes_match(cur_st.st_mode, info["mode"], is_git_comparison=False))
-
-            if matches_baseline:
-                continue
-
-            matches_written = False
-            if info.get("expected_target_is_link"):
-                matches_written = cur_is_link and (cur_link == info.get("expected_target_link"))
-            else:
-                matches_written = not cur_is_link and (cur_bytes == info.get("expected_target_bytes")) and (target_mode is None or _modes_match(cur_st.st_mode, target_mode, is_git_comparison=True))
-
-            if not matches_written:
-                print(f"⚠️ [Triad Conflict] Concurrent user edits detected on {p}. Automatic rollback aborted to preserve concurrent edits.", file=sys.stderr)
-                return False
-
         except Exception as e:
             print(f"⚠️ [Triad Conflict] Error checking concurrent state for {p}: {e}", file=sys.stderr)
             return False
 
-    # Phase 2: Immediate pre-mutation re-verification per path before modifying or unlinking.
-    # Never restore or unlink a path unless its current state STILL matches the expected written state.
     all_clean = True
     for p, info in entries.items():
         try:
-            try:
-                rel_p = str(p.relative_to(target_dir))
-            except ValueError:
+            if not _rollback_phase2_entry(p, info, target_dir):
                 all_clean = False
-                continue
-
-            if _validate_and_resolve_contained_path(target_dir, rel_p) is None:
-                all_clean = False
-                continue
-
-            target_mode = info.get("target_mode")
-            if target_mode is None and "record" in info and isinstance(info.get("record"), dict) and "dst_mode" in info["record"]:
-                try:
-                    target_mode = int(info["record"]["dst_mode"], 8)
-                except Exception:
-                    pass
-            if target_mode is None and info.get("mode") is not None:
-                target_mode = info.get("mode")
-
-            # Subcase A: Path did not exist before this operation (we created it)
-            if not info["existed"]:
-                if p.is_symlink() or p.exists():
-                    try:
-                        cur_st = os.lstat(p)
-                        cur_is_link = stat.S_ISLNK(cur_st.st_mode)
-                        cur_link = os.readlink(p) if cur_is_link else None
-                    except (FileNotFoundError, OSError):
-                        continue
-
-                    if cur_is_link:
-                        expected_link = info.get("expected_target_link")
-                        if not info.get("expected_target_is_link") or expected_link is None or cur_link != expected_link:
-                            print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created symlink during rollback: {p}. Preserving path.", file=sys.stderr)
-                            all_clean = False
-                            continue
-                        try:
-                            post_st = os.lstat(p)
-                            if not stat.S_ISLNK(post_st.st_mode) or os.readlink(p) != expected_link:
-                                print(f"⚠️ [Triad Conflict] Symlink target on {p} modified concurrently immediately prior to unlink. Preserving path.", file=sys.stderr)
-                                all_clean = False
-                                continue
-                        except Exception:
-                            all_clean = False
-                            continue
-                        p.unlink()
-                    elif stat.S_ISREG(cur_st.st_mode):
-                        expected_bytes = info.get("expected_target_bytes")
-                        if expected_bytes is None:
-                            print(f"⚠️ [Triad Conflict] Path {p} was not expected to be a regular file during rollback. Preserving path.", file=sys.stderr)
-                            all_clean = False
-                            continue
-                        flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-                        try:
-                            fd = os.open(str(p), flags)
-                        except OSError:
-                            all_clean = False
-                            continue
-                        try:
-                            if os.name == "nt":
-                                import msvcrt
-                                try:
-                                    os.lseek(fd, 0, os.SEEK_SET)
-                                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                                except (OSError, IOError):
-                                    all_clean = False
-                                    continue
-                            else:
-                                import fcntl
-                                try:
-                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                except (OSError, IOError):
-                                    all_clean = False
-                                    continue
-                            fd_st = os.fstat(fd)
-                            if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size != len(expected_bytes):
-                                all_clean = False
-                                continue
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            cur_fd_bytes = b""
-                            while True:
-                                chunk = os.read(fd, 65536)
-                                if not chunk:
-                                    break
-                                cur_fd_bytes += chunk
-                            if cur_fd_bytes != expected_bytes or (target_mode is not None and not _modes_match(fd_st.st_mode, target_mode, is_git_comparison=True)):
-                                print(f"⚠️ [Triad Conflict] Concurrent modification detected on newly created file during rollback: {p}. Preserving path.", file=sys.stderr)
-                                all_clean = False
-                                continue
-                        finally:
-                            if os.name == "nt":
-                                import msvcrt
-                                try:
-                                    os.lseek(fd, 0, os.SEEK_SET)
-                                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                                except Exception:
-                                    pass
-                            else:
-                                import fcntl
-                                try:
-                                    fcntl.flock(fd, fcntl.LOCK_UN)
-                                except Exception:
-                                    pass
-                            os.close(fd)
-                        try:
-                            post_close_st = os.lstat(p)
-                            if not stat.S_ISREG(post_close_st.st_mode) or post_close_st.st_size != len(expected_bytes):
-                                print(f"⚠️ [Triad Conflict] File {p} modified concurrently immediately prior to unlink. Preserving file.", file=sys.stderr)
-                                all_clean = False
-                                continue
-                            if hasattr(fd_st, "st_ino") and hasattr(post_close_st, "st_ino") and fd_st.st_ino and post_close_st.st_ino:
-                                if post_close_st.st_ino != fd_st.st_ino or getattr(post_close_st, "st_dev", 0) != getattr(fd_st, "st_dev", 0):
-                                    print(f"⚠️ [Triad Conflict] File {p} replaced by new inode prior to unlink. Preserving file.", file=sys.stderr)
-                                    all_clean = False
-                                    continue
-                            # Best-effort guard (not atomic): a recreated file normally gets a fresh
-                            # ctime, which catches an unlink+recreate with identical content on
-                            # filesystems that reuse the freed inode number (tmpfs/overlayfs). Two
-                            # limits: a recreate inside one coarse clock tick can go undetected, and
-                            # on Windows st_ctime is creation time (NTFS tunneling can restore it),
-                            # where the inode/file-ID check above is the effective protection.
-                            fd_ctime = getattr(fd_st, "st_ctime_ns", None)
-                            post_ctime = getattr(post_close_st, "st_ctime_ns", None)
-                            if fd_ctime is not None and post_ctime is not None and post_ctime != fd_ctime:
-                                print(f"⚠️ [Triad Conflict] File {p} recreated prior to unlink (ctime changed). Preserving file.", file=sys.stderr)
-                                all_clean = False
-                                continue
-                            post_close_bytes = p.read_bytes()
-                            if post_close_bytes != expected_bytes:
-                                print(f"⚠️ [Triad Conflict] File {p} content mutated immediately prior to unlink. Preserving file.", file=sys.stderr)
-                                all_clean = False
-                                continue
-                        except Exception:
-                            all_clean = False
-                            continue
-                        p.unlink()
-                    else:
-                        print(f"⚠️ [Triad Conflict] Path {p} is a directory or special file; refusing destructive removal during rollback. Preserving path.", file=sys.stderr)
-                        all_clean = False
-                        continue
-                continue
-
-            # Subcase B: Path was being deleted by this operation
-            if not info.get("expected_target_exists", True):
-                if not (p.is_symlink() or p.exists()):
-                    if not _restore_entry(p, info, target_dir):
-                        all_clean = False
-                else:
-                    try:
-                        cur_st = os.lstat(p)
-                        cur_is_link = stat.S_ISLNK(cur_st.st_mode)
-                        cur_link = os.readlink(p) if cur_is_link else None
-                        cur_bytes = p.read_bytes() if stat.S_ISREG(cur_st.st_mode) else None
-                    except (FileNotFoundError, OSError):
-                        cur_is_link = False
-                        cur_link = None
-                        cur_bytes = None
-
-                    matches_baseline = False
-                    if info["is_symlink"]:
-                        matches_baseline = cur_is_link and (cur_link == info["link_target"])
-                    elif info["is_regular"]:
-                        matches_baseline = not cur_is_link and (cur_bytes == info["bytes"]) and (info.get("mode") is None or _modes_match(cur_st.st_mode, info["mode"], is_git_comparison=False))
-                    if not matches_baseline:
-                        print(f"⚠️ [Triad Conflict] Concurrent modification detected on deletion candidate during rollback: {p}. Preserving path.", file=sys.stderr)
-                        all_clean = False
-                        continue
-                continue
-
-            # Subcase C: Path was being modified by this operation
-            if not (p.is_symlink() or p.exists()):
-                print(f"⚠️ [Triad Conflict] Path unexpectedly deleted concurrently during rollback: {p}.", file=sys.stderr)
-                all_clean = False
-                continue
-
-            try:
-                cur_st = os.lstat(p)
-                cur_is_link = stat.S_ISLNK(cur_st.st_mode)
-                cur_link = os.readlink(p) if cur_is_link else None
-                cur_bytes = p.read_bytes() if stat.S_ISREG(cur_st.st_mode) else None
-            except (FileNotFoundError, OSError):
-                all_clean = False
-                continue
-
-            matches_baseline = False
-            if info["is_symlink"]:
-                matches_baseline = cur_is_link and (cur_link == info["link_target"])
-            elif info["is_regular"]:
-                matches_baseline = not cur_is_link and (cur_bytes == info["bytes"]) and (info.get("mode") is None or _modes_match(cur_st.st_mode, info["mode"], is_git_comparison=False))
-
-            if matches_baseline:
-                continue
-
-            # Re-verify path matches expected written state right before restoring baseline
-            matches_written = False
-            if info.get("expected_target_is_link"):
-                matches_written = cur_is_link and (cur_link == info.get("expected_target_link"))
-            else:
-                matches_written = not cur_is_link and (cur_bytes == info.get("expected_target_bytes")) and (target_mode is None or _modes_match(cur_st.st_mode, target_mode, is_git_comparison=True))
-
-            if not matches_written:
-                print(f"⚠️ [Triad Conflict] Concurrent user edits detected on {p} during rollback. Automatic rollback aborted for this path to preserve edits.", file=sys.stderr)
-                all_clean = False
-                continue
-
-            if not _restore_entry(p, info, target_dir):
-                all_clean = False
-
         except Exception as e:
             print(f"⚠️ [Triad Rollback Error] Failed restoring {p}: {e}", file=sys.stderr)
             all_clean = False
-
     return all_clean
+
+
+def _get_ancestor_dirs(path_set: Set[str]) -> Set[str]:
+    """Return all proper ancestor directory paths for a set of POSIX relative paths."""
+    ancestors: Set[str] = set()
+    for p in path_set:
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            ancestors.add("/".join(parts[:i]))
+    return ancestors
+
+
+def _preserve_recovery_patch_notice(target_dir: Path, raw_bytes: bytes, prefix: str = "") -> None:
+    """Persist verified recovery patch under .git and log a notice."""
+    rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
+    try:
+        write_atomic_patch(rec_path, raw_bytes if raw_bytes.endswith(b"\n") else raw_bytes + b"\n")
+        msg = f"{prefix}; preserved recovery patch at {rec_path}" if prefix else f"Preserved verified recovery patch at {rec_path}"
+        print(f"[Triad Notice] {msg}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _compute_expected_target_tree(target_dir: Path, baseline_tree: str, temp_patch_path: str, exec_env: Dict[str, str]) -> Optional[str]:
+    """Apply patch in an isolated temporary index seeded from baseline_tree and return resulting tree OID."""
+    temp_target_index = Path(tempfile.gettempdir()) / f"triad-target-{uuid.uuid4().hex[:8]}"
+    temp_target_env = clean_git_env({"GIT_INDEX_FILE": str(temp_target_index)}, base_env=exec_env)
+    try:
+        r1, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "read-tree", baseline_tree], cwd=target_dir, env=temp_target_env)
+        if r1 != 0:
+            return None
+        r2, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "apply", "--cached", _WHITESPACE_NOWARN, "--", temp_patch_path], cwd=target_dir, env=temp_target_env)
+        if r2 != 0:
+            return None
+        r3, out_tree, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=target_dir, env=temp_target_env)
+        if r3 != 0 or not out_tree.strip():
+            return None
+        return out_tree.strip()
+    finally:
+        if temp_target_index.exists():
+            try:
+                temp_target_index.unlink()
+            except Exception:
+                pass
+
+
+def _has_file_dir_transition(baseline_paths: Set[str], target_paths: Set[str]) -> bool:
+    """Detect unsupported file<->directory transitions between baseline and target trees."""
+    file_to_dir = baseline_paths.intersection(_get_ancestor_dirs(target_paths))
+    if file_to_dir:
+        first_col = sorted(file_to_dir)[0]
+        print(f"⚠️ [Triad Notice] Unsupported file-to-directory transition detected ({first_col} -> {first_col}/...). Preserving recovery patch for manual merge.", file=sys.stderr)
+        return True
+    dir_to_file = target_paths.intersection(_get_ancestor_dirs(baseline_paths))
+    if dir_to_file:
+        first_col = sorted(dir_to_file)[0]
+        print(f"⚠️ [Triad Notice] Unsupported directory-to-file transition detected ({first_col}/... -> {first_col}). Preserving recovery patch for manual merge.", file=sys.stderr)
+        return True
+    return False
+
+
+def _read_baseline_backup_entry(file_p: Path, rel_p: str, baseline_tree_entries: Dict[str, Tuple[str, str, str]]) -> Optional[Dict[str, Any]]:
+    """Build initial backup metadata dict for rel_p from disk and baseline tree."""
+    if rel_p not in baseline_tree_entries:
+        if file_p.is_symlink() or file_p.exists():
+            return None
+        return {
+            "existed": False, "is_symlink": False, "is_regular": False, "is_dir": False,
+            "link_target": None, "mode": None, "size": None, "mtime_ns": None,
+            "bytes": None, "baseline_sha": None, "baseline_mode": None,
+        }
+    b_mode_str, _, b_sha = baseline_tree_entries[rel_p]
+    try:
+        st = os.lstat(file_p)
+        is_link = stat.S_ISLNK(st.st_mode)
+        is_reg = stat.S_ISREG(st.st_mode)
+        return {
+            "existed": True, "is_symlink": is_link, "is_regular": is_reg, "is_dir": stat.S_ISDIR(st.st_mode),
+            "link_target": os.readlink(file_p) if is_link else None,
+            "mode": st.st_mode, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "bytes": file_p.read_bytes() if is_reg else None,
+            "baseline_sha": b_sha, "baseline_mode": int(b_mode_str, 8),
+        }
+    except Exception:
+        return None
+
+
+def _resolve_target_perm_mode(entry: Dict[str, Any], t_mode_int: int) -> int:
+    """Compute target permission mode preserving baseline non-exec bits when git flips +x/-x."""
+    if not (entry["existed"] and entry.get("mode") is not None):
+        return t_mode_int
+    b_git_mode = entry.get("baseline_mode", 0o100644)
+    if bool(t_mode_int & 0o111) == bool(b_git_mode & 0o111):
+        return entry["mode"]
+    return (entry["mode"] | 0o111) if bool(t_mode_int & 0o111) else (entry["mode"] & ~0o111)
+
+
+def _cat_expected_target_blob(rel_p: str, t_sha: str, is_target_link: bool, target_dir: Path, exec_env: Dict[str, str]) -> Optional[bytes]:
+    """Read expected target blob bytes (raw for symlinks, filtered for regular files)."""
+    runner = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)
+    if is_target_link:
+        r_cat, blob_bytes, _ = runner(["git", "cat-file", "blob", t_sha], cwd=target_dir, env=exec_env)
+        return blob_bytes if r_cat == 0 else None
+    r_cat, blob_bytes, _ = runner(["git", "cat-file", "--filters", f"--path={rel_p}", t_sha], cwd=target_dir, env=exec_env)
+    if r_cat != 0:
+        r_cat, blob_bytes, _ = runner(["git", "cat-file", "-p", t_sha], cwd=target_dir, env=exec_env)
+    return blob_bytes if r_cat == 0 else None
+
+
+def _populate_target_backup_entry(entry: Dict[str, Any], rel_p: str, target_tree_entries: Dict[str, Tuple[str, str, str]], target_dir: Path, exec_env: Dict[str, str]) -> bool:
+    """Populate expected post-patch target fields on entry from target_tree_entries."""
+    if rel_p not in target_tree_entries:
+        entry.update({
+            "expected_target_exists": False, "expected_target_bytes": None,
+            "expected_target_link": None, "expected_target_is_link": False, "target_mode": None,
+        })
+        return True
+    t_mode_str, _, t_sha = target_tree_entries[rel_p]
+    entry["expected_target_exists"] = True
+    entry["target_mode"] = _resolve_target_perm_mode(entry, int(t_mode_str, 8))
+    is_target_link = (t_mode_str == "120000")
+    entry["expected_target_is_link"] = is_target_link
+    blob_bytes = _cat_expected_target_blob(rel_p, t_sha, is_target_link, target_dir, exec_env)
+    if blob_bytes is None:
+        return False
+    entry["expected_target_link"] = os.fsdecode(blob_bytes) if is_target_link else None
+    entry["expected_target_bytes"] = None if is_target_link else blob_bytes
+    return True
+
+
+def _build_backup_entries(
+    target_dir: Path,
+    baseline_tree: str,
+    target_tree_to_verify: str,
+    affected_rel_paths: Set[str],
+    exec_env: Dict[str, str],
+) -> Optional[Dict[Path, Dict[str, Any]]]:
+    """Validate path containment, check collisions, and build backup_entries for affected paths."""
+    try:
+        baseline_tree_entries = get_tree_entries(baseline_tree, target_dir, exec_env)
+        target_tree_entries = get_tree_entries(target_tree_to_verify, target_dir, exec_env)
+    except RuntimeError as e:
+        print(f"⚠️ [Triad Worktree Error] Tree entry enumeration failed: {e}", file=sys.stderr)
+        return None
+    if _has_file_dir_transition(set(baseline_tree_entries.keys()), set(target_tree_entries.keys())):
+        return None
+    backup_entries: Dict[Path, Dict[str, Any]] = {}
+    for rel_p in sorted(affected_rel_paths):
+        file_p = _validate_and_resolve_contained_path(target_dir, rel_p)
+        if file_p is None:
+            return None
+        entry = _read_baseline_backup_entry(file_p, rel_p, baseline_tree_entries)
+        if entry is None or not _populate_target_backup_entry(entry, rel_p, target_tree_entries, target_dir, exec_env):
+            return None
+        backup_entries[file_p] = entry
+    return backup_entries
+
+
+def _has_pre_apply_modification(backup_entries: Dict[Path, Dict[str, Any]]) -> bool:
+    """Return True if any baseline-existing touched file mutated before git apply."""
+    for file_p, info in backup_entries.items():
+        if not info["existed"]:
+            continue
+        try:
+            cur_st = os.lstat(file_p)
+            if cur_st.st_mtime_ns != info["mtime_ns"] or cur_st.st_size != info["size"]:
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _resolve_verified_baseline_tree(target_dir: Path, expected_baseline_tree: Optional[str], exec_env: Dict[str, str]) -> Optional[str]:
+    """Verify expected baseline tree parity or capture current working tree snapshot."""
+    snap_fn = _eng("snapshot_worktree_tree", snapshot_worktree_tree)
+    if expected_baseline_tree:
+        if snap_fn(target_dir, head_tree=expected_baseline_tree, env=exec_env) != expected_baseline_tree:
+            return None
+        return expected_baseline_tree
+    baseline_tree = snap_fn(target_dir, env=exec_env)
+    return baseline_tree or None
+
+
+def _prepare_and_verify_patch_apply(
+    target_dir: Path,
+    temp_patch_path: str,
+    raw_bytes: bytes,
+    exec_env: Dict[str, str],
+    expected_baseline_tree: Optional[str],
+    expected_target_tree: Optional[str],
+) -> Optional[Tuple[str, str]]:
+    """Verify baseline parity, target tree, diff records, containment, and git apply --check."""
+    baseline_tree = _resolve_verified_baseline_tree(target_dir, expected_baseline_tree, exec_env)
+    if not baseline_tree:
+        return None
+    computed_target_tree = _compute_expected_target_tree(target_dir, baseline_tree, temp_patch_path, exec_env)
+    if not computed_target_tree or computed_target_tree == baseline_tree:
+        return None
+    if expected_target_tree and computed_target_tree != expected_target_tree:
+        return None
+    target_tree_to_verify = expected_target_tree or computed_target_tree
+
+    r_diff, diff_out, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
+        ["git", "diff-tree", "-r", "-z", "-M", baseline_tree, target_tree_to_verify],
+        cwd=target_dir, env=exec_env,
+    )
+    if r_diff != 0 or not diff_out:
+        return None
+    records = parse_diff_tree_records(diff_out)
+    if not records:
+        return None
+    affected_rel_paths = {rec["src_path"] for rec in records} | {rec["dst_path"] for rec in records}
+    backup_entries = _build_backup_entries(target_dir, baseline_tree, target_tree_to_verify, affected_rel_paths, exec_env)
+    if backup_entries is None:
+        return None
+    if subprocess.run(["git", "apply", "--check", _WHITESPACE_NOWARN, "--", temp_patch_path], cwd=str(target_dir), env=exec_env, capture_output=True).returncode != 0:
+        return None
+    if _has_pre_apply_modification(backup_entries):
+        _preserve_recovery_patch_notice(target_dir, raw_bytes, "Concurrent modification detected before apply")
+        return None
+    return baseline_tree, target_tree_to_verify
+
+
+def _run_verified_apply_steps(
+    target_dir: Path,
+    temp_patch_path: str,
+    raw_bytes: bytes,
+    exec_env: Dict[str, str],
+    baseline_tree: str,
+    target_tree_to_verify: str,
+) -> bool:
+    """Execute git apply and verify post-application tree parity."""
+    if subprocess.run(["git", "apply", _WHITESPACE_NOWARN, "--", temp_patch_path], cwd=str(target_dir), env=exec_env, capture_output=True).returncode != 0:
+        _preserve_recovery_patch_notice(target_dir, raw_bytes)
+        return False
+    post_wt = _eng("snapshot_worktree_tree", snapshot_worktree_tree)(target_dir, head_tree=target_tree_to_verify, env=exec_env)
+    if post_wt == baseline_tree or (target_tree_to_verify and post_wt != target_tree_to_verify):
+        _preserve_recovery_patch_notice(target_dir, raw_bytes)
+        return False
+    return True
 
 
 def apply_verified_patch_to_workspace(
@@ -1068,277 +1150,25 @@ def apply_verified_patch_to_workspace(
         return False
 
     fd, temp_patch_path = tempfile.mkstemp(suffix=".patch", prefix="triad_verified_")
-    backup_entries: Dict[Path, Dict[str, Any]] = {}
+    raw_bytes = patch_data.encode("utf-8") if isinstance(patch_data, str) else patch_data
     application_started = False
 
     try:
-        raw_bytes = patch_data.encode("utf-8") if isinstance(patch_data, str) else patch_data
         with os.fdopen(fd, "wb") as f:
             f.write(raw_bytes)
             if not raw_bytes.endswith(b"\n"):
                 f.write(b"\n")
 
-        baseline_tree = expected_baseline_tree
-        if baseline_tree:
-            current_wt = _eng("snapshot_worktree_tree", snapshot_worktree_tree)(target_dir, head_tree=baseline_tree, env=exec_env)
-            if current_wt != baseline_tree:
-                return False
-        else:
-            baseline_tree = _eng("snapshot_worktree_tree", snapshot_worktree_tree)(target_dir, env=exec_env)
-            if not baseline_tree:
-                return False
-
-        # Compute exact expected target tree using temporary index seeded from baseline_tree
-        computed_target_tree = None
-        temp_target_index = Path(tempfile.gettempdir()) / f"triad-target-{uuid.uuid4().hex[:8]}"
-        temp_target_env = clean_git_env({"GIT_INDEX_FILE": str(temp_target_index)}, base_env=exec_env)
-        try:
-            r1, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "read-tree", baseline_tree], cwd=target_dir, env=temp_target_env)
-            if r1 != 0:
-                return False
-            r2, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "apply", "--cached", _WHITESPACE_NOWARN, "--", temp_patch_path], cwd=target_dir, env=temp_target_env)
-            if r2 != 0:
-                return False
-            r3, out_tree, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=target_dir, env=temp_target_env)
-            if r3 != 0 or not out_tree.strip():
-                return False
-            computed_target_tree = out_tree.strip()
-        finally:
-            if temp_target_index.exists():
-                try:
-                    temp_target_index.unlink()
-                except Exception:
-                    pass
-
-        if computed_target_tree == baseline_tree:
-            return False
-
-        if expected_target_tree and computed_target_tree != expected_target_tree:
-            return False
-
-        target_tree_to_verify = expected_target_tree or computed_target_tree
-
-        # 1. Enumerate all changes using git diff-tree -r -z -M
-        r_diff, diff_out, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
-            ["git", "diff-tree", "-r", "-z", "-M", baseline_tree, target_tree_to_verify],
-            cwd=target_dir,
-            env=exec_env
+        prep = _prepare_and_verify_patch_apply(
+            target_dir, temp_patch_path, raw_bytes, exec_env, expected_baseline_tree, expected_target_tree,
         )
-        if r_diff != 0 or not diff_out:
-            # Abort before mutation if backup discovery fails!
+        if prep is None:
             return False
-
-        records = parse_diff_tree_records(diff_out)
-        if not records:
-            return False
-
-        # Collect union of all affected paths from diff-tree records
-        affected_rel_paths = set()
-        for rec in records:
-            affected_rel_paths.add(rec["src_path"])
-            affected_rel_paths.add(rec["dst_path"])
-
-        # Directly obtain each path's baseline and final target state from the two trees
-        try:
-            baseline_tree_entries = get_tree_entries(baseline_tree, target_dir, exec_env)
-            target_tree_entries = get_tree_entries(target_tree_to_verify, target_dir, exec_env)
-        except RuntimeError as e:
-            print(f"⚠️ [Triad Worktree Error] Tree entry enumeration failed: {e}", file=sys.stderr)
-            return False
-
-        # Explicitly detect unsupported file-to-directory or directory-to-file transitions
-        # Build ancestor directory sets to perform O(N * depth) set-intersection checks instead of O(N^2) prefix scans
-        baseline_paths = set(baseline_tree_entries.keys())
-        target_paths = set(target_tree_entries.keys())
-
-        def _get_ancestor_dirs(path_set: Set[str]) -> Set[str]:
-            ancestors = set()
-            for p in path_set:
-                parts = p.split("/")
-                for i in range(1, len(parts)):
-                    ancestors.add("/".join(parts[:i]))
-            return ancestors
-
-        target_dir_ancestors = _get_ancestor_dirs(target_paths)
-        file_to_dir_collisions = baseline_paths.intersection(target_dir_ancestors)
-        if file_to_dir_collisions:
-            first_col = sorted(file_to_dir_collisions)[0]
-            print(f"⚠️ [Triad Notice] Unsupported file-to-directory transition detected ({first_col} -> {first_col}/...). Preserving recovery patch for manual merge.", file=sys.stderr)
-            return False
-
-        baseline_dir_ancestors = _get_ancestor_dirs(baseline_paths)
-        dir_to_file_collisions = target_paths.intersection(baseline_dir_ancestors)
-        if dir_to_file_collisions:
-            first_col = sorted(dir_to_file_collisions)[0]
-            print(f"⚠️ [Triad Notice] Unsupported directory-to-file transition detected ({first_col}/... -> {first_col}). Preserving recovery patch for manual merge.", file=sys.stderr)
-            return False
-
-        for rel_p in sorted(affected_rel_paths):
-            file_p = _validate_and_resolve_contained_path(target_dir, rel_p)
-            if file_p is None:
-                # Traversal through symlinked parent directory or escape from repository: abort before mutation!
-                return False
-
-            existed_at_baseline = rel_p in baseline_tree_entries
-            if existed_at_baseline:
-                b_mode_str, _, b_sha = baseline_tree_entries[rel_p]
-                try:
-                    st = os.lstat(file_p)
-                    is_link = stat.S_ISLNK(st.st_mode)
-                    is_reg = stat.S_ISREG(st.st_mode)
-                    is_dir = stat.S_ISDIR(st.st_mode)
-                    link_target = os.readlink(file_p) if is_link else None
-                    file_bytes = file_p.read_bytes() if is_reg else None
-                    entry = {
-                        "existed": True,
-                        "is_symlink": is_link,
-                        "is_regular": is_reg,
-                        "is_dir": is_dir,
-                        "link_target": link_target,
-                        "mode": st.st_mode,
-                        "size": st.st_size,
-                        "mtime_ns": st.st_mtime_ns,
-                        "bytes": file_bytes,
-                        "baseline_sha": b_sha,
-                        "baseline_mode": int(b_mode_str, 8),
-                    }
-                except Exception:
-                    # File existed in baseline tree but cannot be statted/read from disk
-                    return False
-            else:
-                # Did not exist in baseline tree
-                if file_p.is_symlink() or file_p.exists():
-                    # Untracked file occupying target path: abort before mutation!
-                    return False
-                entry = {
-                    "existed": False,
-                    "is_symlink": False,
-                    "is_regular": False,
-                    "is_dir": False,
-                    "link_target": None,
-                    "mode": None,
-                    "size": None,
-                    "mtime_ns": None,
-                    "bytes": None,
-                    "baseline_sha": None,
-                    "baseline_mode": None,
-                }
-
-            # Final target state obtained directly from target_tree_to_verify
-            if rel_p in target_tree_entries:
-                t_mode_str, _, t_sha = target_tree_entries[rel_p]
-                entry["expected_target_exists"] = True
-                t_mode_int = int(t_mode_str, 8)
-                if existed_at_baseline and entry.get("mode") is not None:
-                    # Preserve baseline filesystem permissions (e.g. 0664 vs 0644), adjusting executable bits if git changed them
-                    b_git_mode = entry.get("baseline_mode", 0o100644)
-                    git_changed_exec = bool(t_mode_int & 0o111) != bool(b_git_mode & 0o111)
-                    if not git_changed_exec:
-                        entry["target_mode"] = entry["mode"]
-                    else:
-                        if bool(t_mode_int & 0o111):
-                            entry["target_mode"] = entry["mode"] | 0o111
-                        else:
-                            entry["target_mode"] = entry["mode"] & ~0o111
-                else:
-                    entry["target_mode"] = t_mode_int
-
-                is_target_link = (t_mode_str == "120000")
-                entry["expected_target_is_link"] = is_target_link
-                if is_target_link:
-                    # Symlinks in git store raw target path strings; never apply checkout filters
-                    r_cat, blob_bytes, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
-                        ["git", "cat-file", "blob", t_sha],
-                        cwd=target_dir,
-                        env=exec_env
-                    )
-                else:
-                    # Apply checkout filters (CRLF, smudge) for rel_p if regular file
-                    r_cat, blob_bytes, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
-                        ["git", "cat-file", "--filters", f"--path={rel_p}", t_sha],
-                        cwd=target_dir,
-                        env=exec_env
-                    )
-                    if r_cat != 0:
-                        r_cat, blob_bytes, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
-                            ["git", "cat-file", "-p", t_sha],
-                            cwd=target_dir,
-                            env=exec_env
-                        )
-                if r_cat != 0:
-                    return False
-                if is_target_link:
-                    entry["expected_target_link"] = os.fsdecode(blob_bytes)
-                    entry["expected_target_bytes"] = None
-                else:
-                    entry["expected_target_bytes"] = blob_bytes
-                    entry["expected_target_link"] = None
-            else:
-                entry["expected_target_exists"] = False
-                entry["expected_target_bytes"] = None
-                entry["expected_target_link"] = None
-                entry["expected_target_is_link"] = False
-                entry["target_mode"] = None
-
-            backup_entries[file_p] = entry
-
-        # 2. Dry run verify against working tree without modifying index (strictly byte-accurate)
-        check_cmd = ["git", "apply", "--check", _WHITESPACE_NOWARN, "--", temp_patch_path]
-        check_res = subprocess.run(check_cmd, cwd=str(target_dir), env=exec_env, capture_output=True)
-        if check_res.returncode != 0:
-            return False
-
-        # 3. Concurrency check: verify no touched file was modified between discovery and apply
-        for file_p, info in backup_entries.items():
-            if info["existed"]:
-                try:
-                    cur_st = os.lstat(file_p)
-                    if cur_st.st_mtime_ns != info["mtime_ns"] or cur_st.st_size != info["size"]:
-                        rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
-                        try:
-                            write_atomic_patch(rec_path, raw_bytes if raw_bytes.endswith(b"\n") else raw_bytes + b"\n")
-                            print(f"[Triad Notice] Concurrent modification detected before apply; preserved recovery patch at {rec_path}", file=sys.stderr)
-                        except Exception:
-                            pass
-                        return False
-                except Exception:
-                    return False
-
-        # 4. Apply strictly to working tree (NO --index, NO --3way, NO --whitespace=fix)
         application_started = True
-        apply_cmd = ["git", "apply", _WHITESPACE_NOWARN, "--", temp_patch_path]
-        apply_res = subprocess.run(apply_cmd, cwd=str(target_dir), env=exec_env, capture_output=True)
-        if apply_res.returncode != 0:
-            rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
-            try:
-                write_atomic_patch(rec_path, raw_bytes if raw_bytes.endswith(b"\n") else raw_bytes + b"\n")
-                print(f"[Triad Notice] Preserved verified recovery patch at {rec_path}", file=sys.stderr)
-            except Exception:
-                pass
-            return False
-
-        # 5. Post-application verification: working tree must match target_tree_to_verify
-        post_wt = _eng("snapshot_worktree_tree", snapshot_worktree_tree)(target_dir, head_tree=target_tree_to_verify, env=exec_env)
-        if post_wt == baseline_tree or (target_tree_to_verify and post_wt != target_tree_to_verify):
-            # To eliminate destructive races with external editors/writers, do not perform automatic in-place rollback.
-            # Preserving the recovery patch artifact leaves workspace files intact without risking editor truncation/unlinking.
-            rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
-            try:
-                write_atomic_patch(rec_path, raw_bytes if raw_bytes.endswith(b"\n") else raw_bytes + b"\n")
-                print(f"[Triad Notice] Preserved verified recovery patch at {rec_path}", file=sys.stderr)
-            except Exception:
-                pass
-            return False
-
-        return True
+        return _run_verified_apply_steps(target_dir, temp_patch_path, raw_bytes, exec_env, prep[0], prep[1])
     except Exception:
         if application_started:
-            rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
-            try:
-                write_atomic_patch(rec_path, raw_bytes if raw_bytes.endswith(b"\n") else raw_bytes + b"\n")
-                print(f"[Triad Notice] Preserved verified recovery patch at {rec_path}", file=sys.stderr)
-            except Exception:
-                pass
+            _preserve_recovery_patch_notice(target_dir, raw_bytes)
         return False
     finally:
         try:
@@ -1423,6 +1253,73 @@ def query_gate_fix(diag_output: str, args) -> str:
 
     return query_advisory_council(fix_prompt, mode="debug", engine=engine, timeout=timeout)
 
+def _collect_tracked_set_for_snapshot(repo_root: Path, head_tree: str, base_env: Dict[str, str], temp_env: Dict[str, str]) -> Set[str]:
+    """Seed temp index from head_tree (or write-tree) and return set of tracked POSIX paths."""
+    seed_tree = head_tree
+    if not seed_tree:
+        ret_w, out_w, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=repo_root, env=base_env)
+        if ret_w == 0 and out_w.strip():
+            seed_tree = out_w.strip()
+    if seed_tree:
+        ret, _, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "read-tree", seed_tree], cwd=repo_root, env=temp_env)
+        if ret != 0:
+            raise RuntimeError(f"Failed to initialize snapshot index from {seed_tree}: {err}")
+        try:
+            return set(get_tree_entries(seed_tree, repo_root, temp_env).keys())
+        except Exception:
+            return set()
+    ret_ls, out_ls, err_ls = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z"], cwd=repo_root, env=base_env)
+    if ret_ls != 0:
+        raise RuntimeError(f"Failed to query tracked files for snapshot: {err_ls}")
+    return {os.fsdecode(p).replace("\\", "/") for p in out_ls.split(b"\0") if p}
+
+
+def _unstage_single_stage_item(repo_root: Path, index_env: Dict[str, str], item: bytes, norm_entry: str, tracked_set: Set[str], strict_item_errors: bool) -> None:
+    """Unstage one untracked index item returned by `git ls-files -z --stage`."""
+    try:
+        _, path_b = item.split(b"\t", 1)
+        p_str = os.fsdecode(path_b).replace("\\", "/")
+        if p_str not in tracked_set:
+            ret_rm, _, err_rm = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-f", p_str], cwd=repo_root, env=index_env)
+            if ret_rm != 0:
+                raise RuntimeError(f"Failed to unstage untracked entry {p_str}: {err_rm}")
+    except Exception as e:
+        if strict_item_errors:
+            raise RuntimeError(f"Failed parsing temporary index entry for {norm_entry}: {e}")
+
+
+def _unstage_untracked_subentries(repo_root: Path, index_env: Dict[str, str], norm_entry: str, tracked_set: Set[str], strict_item_errors: bool) -> None:
+    """Unstage individual untracked entries under norm_entry when some subentries are tracked."""
+    ret_ls, out_ls, err_ls = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(
+        ["git", "ls-files", "-z", "--stage", norm_entry], cwd=repo_root, env=index_env,
+    )
+    if ret_ls != 0:
+        if strict_item_errors:
+            raise RuntimeError(f"Failed to enumerate temporary index entries under {norm_entry}: {err_ls}")
+        return
+    for item in out_ls.split(b"\x00"):
+        if item:
+            _unstage_single_stage_item(repo_root, index_env, item, norm_entry, tracked_set, strict_item_errors)
+
+
+def _unstage_untracked_provisioned(repo_root: Path, index_env: Dict[str, str], tracked_set: Set[str], *, strict_item_errors: bool) -> None:
+    """Remove untracked provisioned dependency entries (e.g. node_modules) from an index."""
+    prov_entries = get_provisioned_manifest_entries(repo_root)
+    nm_path = Path(repo_root) / "node_modules"
+    paths_to_check: List[str] = list(prov_entries)
+    if (nm_path.exists() or is_reparse_or_link(nm_path)) and "node_modules" not in paths_to_check:
+        paths_to_check.append("node_modules")
+
+    for entry in paths_to_check:
+        norm_entry = entry.replace("\\", "/").rstrip("/")
+        if any(t == norm_entry or t.startswith(norm_entry + "/") for t in tracked_set):
+            _unstage_untracked_subentries(repo_root, index_env, norm_entry, tracked_set, strict_item_errors)
+            continue
+        ret_rm, _, err_rm = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-r", "-f", "--ignore-unmatch", norm_entry], cwd=repo_root, env=index_env)
+        if ret_rm != 0:
+            raise RuntimeError(f"Failed to unstage untracked provisioned entry {norm_entry}: {err_rm.strip()}")
+
+
 def snapshot_worktree_tree(repo_root: Path, head_tree: str = "", env: Optional[Dict[str, str]] = None) -> str:
     """
     Captures a full git tree snapshot of the working tree (including unstaged and untracked files).
@@ -1435,70 +1332,11 @@ def snapshot_worktree_tree(repo_root: Path, head_tree: str = "", env: Optional[D
     base_env = env if env is not None else clean_git_env()
     temp_env = clean_git_env({"GIT_INDEX_FILE": str(temp_index)}, base_env=base_env)
     try:
-        # Seed temporary index from head_tree or caller's index tree
-        seed_tree = head_tree
-        if not seed_tree:
-            ret_w, out_w, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=repo_root, env=base_env)
-            if ret_w == 0 and out_w.strip():
-                seed_tree = out_w.strip()
-
-        tracked_set: Set[str] = set()
-        if seed_tree:
-            ret, _, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "read-tree", seed_tree], cwd=repo_root, env=temp_env)
-            if ret != 0:
-                raise RuntimeError(f"Failed to initialize snapshot index from {seed_tree}: {err}")
-            try:
-                tree_entries = get_tree_entries(seed_tree, repo_root, temp_env)
-                tracked_set = set(tree_entries.keys())
-            except Exception:
-                pass
-        else:
-            ret_ls, out_ls, err_ls = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z"], cwd=repo_root, env=base_env)
-            if ret_ls != 0:
-                raise RuntimeError(f"Failed to query tracked files for snapshot: {err_ls}")
-            tracked_set = {os.fsdecode(p).replace("\\", "/") for p in out_ls.split(b"\0") if p}
-
-        # Stage working tree to temporary index
+        tracked_set = _collect_tracked_set_for_snapshot(repo_root, head_tree, base_env, temp_env)
         ret, _, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "add", "-A"], cwd=repo_root, env=temp_env)
         if ret != 0:
             raise RuntimeError(f"Failed to stage working tree to temporary index: {err}")
-
-        prov_entries = get_provisioned_manifest_entries(repo_root)
-        nm_path = Path(repo_root) / "node_modules"
-        has_nm = nm_path.exists() or is_reparse_or_link(nm_path)
-
-        paths_to_check: List[str] = list(prov_entries)
-        if has_nm and "node_modules" not in paths_to_check:
-            paths_to_check.append("node_modules")
-
-        # Exclude ONLY untracked provisioned paths, without modifying any working tree files
-        for entry in paths_to_check:
-            norm_entry = entry.replace("\\", "/").rstrip("/")
-            has_tracked = any(t == norm_entry or t.startswith(norm_entry + "/") for t in tracked_set)
-            if not has_tracked:
-                # No files under this provisioned entry are tracked: remove entire entry from temp index
-                ret_rm, _, err_rm = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-r", "-f", "--ignore-unmatch", norm_entry], cwd=repo_root, env=temp_env)
-                if ret_rm != 0:
-                    raise RuntimeError(f"Failed to unstage untracked provisioned entry {norm_entry} from temporary index: {err_rm}")
-            else:
-                # Tracked files exist under this path; unstage only untracked entries
-                ret_ls, out_ls, err_ls = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z", "--stage", norm_entry], cwd=repo_root, env=temp_env)
-                if ret_ls != 0:
-                    raise RuntimeError(f"Failed to enumerate temporary index entries under {norm_entry}: {err_ls}")
-                if out_ls:
-                    for item in out_ls.split(b"\x00"):
-                        if not item:
-                            continue
-                        try:
-                            _, path_b = item.split(b"\t", 1)
-                            p_str = os.fsdecode(path_b).replace("\\", "/")
-                            if p_str not in tracked_set:
-                                ret_rm, _, err_rm = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-f", p_str], cwd=repo_root, env=temp_env)
-                                if ret_rm != 0:
-                                    raise RuntimeError(f"Failed to unstage untracked entry {p_str} from temporary index: {err_rm}")
-                        except Exception as e:
-                            raise RuntimeError(f"Failed parsing temporary index entry for {norm_entry}: {e}")
-
+        _unstage_untracked_provisioned(repo_root, temp_env, tracked_set, strict_item_errors=True)
         ret, wt_tree, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=repo_root, env=temp_env)
         if ret != 0 or not wt_tree.strip():
             raise RuntimeError(f"Failed to write working tree snapshot: {err}")
@@ -1520,45 +1358,66 @@ def _stage_candidate_worktree_changes(cwd: Path, exec_env: dict, head_tree: str 
     ret, _, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "add", "-A"], cwd=cwd, env=exec_env)
     if ret != 0:
         raise RuntimeError(f"Failed to stage healed changes: {err.strip()}")
-
     tracked_set: Set[str] = set()
     if head_tree:
         try:
-            tree_entries = get_tree_entries(head_tree, cwd, env=exec_env)
-            tracked_set = set(tree_entries.keys())
+            tracked_set = set(get_tree_entries(head_tree, cwd, env=exec_env).keys())
         except Exception:
             pass
+    _unstage_untracked_provisioned(cwd, exec_env, tracked_set, strict_item_errors=False)
 
-    prov_entries = get_provisioned_manifest_entries(cwd)
-    nm_path = Path(cwd) / "node_modules"
-    has_nm = nm_path.exists() or is_reparse_or_link(nm_path)
 
-    paths_to_check: List[str] = list(prov_entries)
-    if has_nm and "node_modules" not in paths_to_check:
-        paths_to_check.append("node_modules")
+def _query_fingerprint_stage_modes(cwd: Path, exec_env: Dict[str, str]) -> Dict[str, str]:
+    """Query git index stage modes for all tracked paths."""
+    stage_modes: Dict[str, str] = {}
+    ret_s, out_s, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z", "--stage"], cwd=cwd, env=exec_env)
+    if ret_s != 0 or not out_s:
+        return stage_modes
+    for entry in out_s.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            meta, path_b = entry.split(b"\t", 1)
+            stage_modes[os.fsdecode(path_b)] = meta.split(b" ")[0].decode("ascii", errors="replace")
+        except Exception:
+            pass
+    return stage_modes
 
-    for entry in paths_to_check:
-        norm_entry = entry.replace("\\", "/").rstrip("/")
-        has_tracked = any(t == norm_entry or t.startswith(norm_entry + "/") for t in tracked_set)
-        if not has_tracked:
-            ret_rm, _, err_rm = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-r", "-f", "--ignore-unmatch", norm_entry], cwd=cwd, env=exec_env)
-            if ret_rm != 0:
-                raise RuntimeError(f"Failed to unstage untracked provisioned entry {norm_entry}: {err_rm.strip()}")
-        else:
-            ret_ls, out_ls, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z", "--stage", norm_entry], cwd=cwd, env=exec_env)
-            if ret_ls == 0 and out_ls:
-                for item in out_ls.split(b"\x00"):
-                    if not item:
-                        continue
-                    try:
-                        _, path_b = item.split(b"\t", 1)
-                        p_str = os.fsdecode(path_b).replace("\\", "/")
-                        if p_str not in tracked_set:
-                            ret_rm, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rm", "--cached", "-f", p_str], cwd=cwd, env=exec_env)
-                            if ret_rm != 0:
-                                raise RuntimeError(f"Failed to unstage untracked file {p_str}")
-                    except Exception:
-                        pass
+
+def _fingerprint_mode_str(st: os.stat_result, abs_p: Path, rel_p: str, stage_modes: Dict[str, str]) -> str:
+    """Resolve normalized 6-digit git mode string for a working-tree path."""
+    if os.name != "nt":
+        if stat.S_ISLNK(st.st_mode):
+            return "120000"
+        return "100755" if (st.st_mode & 0o111) != 0 else "100644"
+    if stat.S_ISLNK(st.st_mode) or (hasattr(os.path, "isjunction") and os.path.isjunction(str(abs_p))):
+        return "120000"
+    return stage_modes.get(rel_p, "100644")
+
+
+def _fingerprint_entry(cwd: Path, abs_p: Path, rel_p: str, stage_modes: Dict[str, str], exec_env: Dict[str, str]) -> Tuple[int, int, str, str]:
+    """Compute fingerprint tuple (st_size, st_mtime_ns, hash_or_tag, mode_str) for one path."""
+    try:
+        st = os.lstat(abs_p)
+        if stage_modes.get(rel_p) == "160000" or (stat.S_ISDIR(st.st_mode) and (abs_p / ".git").exists()):
+            ret_sub, sub_head, err_sub = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "-C", str(abs_p), "rev-parse", "HEAD"], cwd=cwd, env=exec_env)
+            if ret_sub != 0 or not sub_head.strip():
+                raise RuntimeError(f"Submodule {rel_p} rev-parse failed: {err_sub.strip()}")
+            ret_stat, sub_stat, err_stat = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "-C", str(abs_p), "status", "--porcelain"], cwd=cwd, env=exec_env)
+            if ret_stat != 0:
+                raise RuntimeError(f"Submodule {rel_p} status inspection failed: {err_stat.strip()}")
+            return (0, st.st_mtime_ns, f"submodule:{sub_head.strip()}:{sub_stat.strip()}", "160000")
+
+        mode_str = _fingerprint_mode_str(st, abs_p, rel_p, stage_modes)
+        if stat.S_ISREG(st.st_mode):
+            return (st.st_size, st.st_mtime_ns, hashlib.sha256(abs_p.read_bytes()).hexdigest(), mode_str)
+        if stat.S_ISLNK(st.st_mode):
+            return (0, st.st_mtime_ns, f"link:{os.readlink(abs_p)}", mode_str)
+        return (st.st_size, st.st_mtime_ns, "other", mode_str)
+    except FileNotFoundError:
+        return (0, 0, "missing", "000000")
+    except Exception as e:
+        raise RuntimeError(f"Failed to inspect working-tree file {rel_p}: {e}")
 
 
 def compute_working_tree_fingerprint(cwd: Path, env: Optional[Dict[str, str]] = None) -> Dict[str, Tuple[int, int, str, str]]:
@@ -1569,23 +1428,8 @@ def compute_working_tree_fingerprint(cwd: Path, env: Optional[Dict[str, str]] = 
     Raises RuntimeError on git enumeration failure or unexpected file access/read errors (fail-closed).
     """
     exec_env = env if env is not None else clean_git_env()
-
-    # Capture staged index modes to track executable bit changes on platforms with core.fileMode=false
-    stage_modes: Dict[str, str] = {}
-    ret_s, out_s, _ = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z", "--stage"], cwd=cwd, env=exec_env)
-    if ret_s == 0 and out_s:
-        for entry in out_s.split(b"\x00"):
-            if not entry:
-                continue
-            try:
-                meta, path_b = entry.split(b"\t", 1)
-                st_mode_str = meta.split(b" ")[0].decode("ascii", errors="replace")
-                stage_modes[os.fsdecode(path_b)] = st_mode_str
-            except Exception:
-                pass
-
-    prov_entries = get_provisioned_manifest_entries(cwd)
-    prov_set = set(prov_entries)
+    stage_modes = _query_fingerprint_stage_modes(cwd, exec_env)
+    prov_set = set(get_provisioned_manifest_entries(cwd))
 
     ret, out, err = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=cwd, env=exec_env)
     if ret != 0:
@@ -1596,53 +1440,25 @@ def compute_working_tree_fingerprint(cwd: Path, env: Optional[Dict[str, str]] = 
         if not p_bytes:
             continue
         rel_p = os.fsdecode(p_bytes).replace("\\", "/")
-        is_tracked = rel_p in stage_modes
-        if not is_tracked:
-            if rel_p == "node_modules" or rel_p.startswith("node_modules/") or rel_p in prov_set:
-                continue
-        abs_p = cwd / rel_p
-        try:
-            st = os.lstat(abs_p)
-            if stage_modes.get(rel_p) == "160000" or (stat.S_ISDIR(st.st_mode) and (abs_p / ".git").exists()):
-                # Submodule certification in fingerprint
-                ret_sub, sub_head, err_sub = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "-C", str(abs_p), "rev-parse", "HEAD"], cwd=cwd, env=exec_env)
-                if ret_sub != 0 or not sub_head.strip():
-                    raise RuntimeError(f"Submodule {rel_p} rev-parse failed: {err_sub.strip()}")
-                ret_stat, sub_stat, err_stat = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "-C", str(abs_p), "status", "--porcelain"], cwd=cwd, env=exec_env)
-                if ret_stat != 0:
-                    raise RuntimeError(f"Submodule {rel_p} status inspection failed: {err_stat.strip()}")
-                fingerprint[rel_p] = (0, st.st_mtime_ns, f"submodule:{sub_head.strip()}:{sub_stat.strip()}", "160000")
-                continue
-
-            if os.name != "nt":
-                if stat.S_ISLNK(st.st_mode):
-                    mode_str = "120000"
-                elif (st.st_mode & 0o111) != 0:
-                    mode_str = "100755"
-                else:
-                    mode_str = "100644"
-            else:
-                if stat.S_ISLNK(st.st_mode) or (hasattr(os.path, "isjunction") and os.path.isjunction(str(abs_p))):
-                    mode_str = "120000"
-                elif rel_p in stage_modes:
-                    mode_str = stage_modes[rel_p]
-                else:
-                    mode_str = "100644"
-
-            if stat.S_ISREG(st.st_mode):
-                content = abs_p.read_bytes()
-                h = hashlib.sha256(content).hexdigest()
-                fingerprint[rel_p] = (st.st_size, st.st_mtime_ns, h, mode_str)
-            elif stat.S_ISLNK(st.st_mode):
-                link_target = os.readlink(abs_p)
-                fingerprint[rel_p] = (0, st.st_mtime_ns, f"link:{link_target}", mode_str)
-            else:
-                fingerprint[rel_p] = (st.st_size, st.st_mtime_ns, "other", mode_str)
-        except FileNotFoundError:
-            fingerprint[rel_p] = (0, 0, "missing", "000000")
-        except Exception as e:
-            raise RuntimeError(f"Failed to inspect working-tree file {rel_p}: {e}")
+        if rel_p not in stage_modes and (rel_p == "node_modules" or rel_p.startswith("node_modules/") or rel_p in prov_set):
+            continue
+        fingerprint[rel_p] = _fingerprint_entry(cwd, cwd / rel_p, rel_p, stage_modes, exec_env)
     return fingerprint
+
+
+def _diff_fingerprint_entry(rel_p: str, v1: Tuple[Any, ...], v2: Tuple[Any, ...]) -> Optional[str]:
+    """Compare two fingerprint tuples for rel_p; return mismatch string or None."""
+    s1, _, h1 = v1[0], v1[1], v1[2]
+    mode1 = v1[3] if len(v1) > 3 else None
+    s2, _, h2 = v2[0], v2[1], v2[2]
+    mode2 = v2[3] if len(v2) > 3 else None
+    mode_changed = mode1 is not None and mode2 is not None and mode1 != mode2
+    if s1 == s2 and h1 == h2 and not mode_changed:
+        return None
+    desc = f"M\t{rel_p}"
+    if mode_changed:
+        desc += f" (mode changed: {mode1} -> {mode2})"
+    return desc
 
 
 def fingerprints_match(f1: Dict[str, Any], f2: Dict[str, Any]) -> Tuple[bool, List[str]]:
@@ -1652,16 +1468,9 @@ def fingerprints_match(f1: Dict[str, Any], f2: Dict[str, Any]) -> Tuple[bool, Li
         if rel_p not in f2:
             mutated.append(f"D\t{rel_p}")
         else:
-            v2 = f2[rel_p]
-            s1, _m1, h1 = v1[0], v1[1], v1[2]
-            mode1 = v1[3] if len(v1) > 3 else None
-            s2, _m2, h2 = v2[0], v2[1], v2[2]
-            mode2 = v2[3] if len(v2) > 3 else None
-            if s1 != s2 or h1 != h2 or (mode1 is not None and mode2 is not None and mode1 != mode2):
-                desc = f"M\t{rel_p}"
-                if mode1 is not None and mode2 is not None and mode1 != mode2:
-                    desc += f" (mode changed: {mode1} -> {mode2})"
-                mutated.append(desc)
+            diff = _diff_fingerprint_entry(rel_p, v1, f2[rel_p])
+            if diff is not None:
+                mutated.append(diff)
     for rel_p in f2:
         if rel_p not in f1:
             mutated.append(f"A\t{rel_p}")
@@ -1754,6 +1563,20 @@ def write_atomic_patch(target_path: Path, data: bytes):
     os.replace(str(tmp_path), str(target_path))
 
 
+def _filter_pythonpath_part(part: str, clean_repo: Path, clean_wt: Optional[Path]) -> Optional[str]:
+    """Return resolved path if safe for isolated worktree PYTHONPATH, else None."""
+    try:
+        p = Path(part).resolve()
+        is_venv = any(seg.lower() in ("site-packages", "dist-packages") for seg in p.parts)
+        is_parent = (p == clean_repo or clean_repo in p.parents)
+        is_in_wt = clean_wt is not None and (p == clean_wt or clean_wt in p.parents)
+        if is_parent and not is_in_wt and not is_venv:
+            return None
+        return str(p)
+    except Exception:
+        return None
+
+
 def sanitize_worktree_env(
     env: Dict[str, str],
     repo_root: Union[str, Path],
@@ -1770,34 +1593,20 @@ def sanitize_worktree_env(
     iso_env["TRIAD_ISOLATED_WORKTREE"] = "1"
     iso_env["NODE_PRESERVE_SYMLINKS"] = "1"
 
-    # Ensure Node resolves module dependencies in symlink-preserved mode without breaking CLI main relative imports
     orig_node_opts = iso_env.get("NODE_OPTIONS", "")
     if "--preserve-symlinks" not in orig_node_opts:
         iso_env["NODE_OPTIONS"] = (orig_node_opts + " --preserve-symlinks").strip()
 
     clean_repo = Path(repo_root).resolve()
     clean_wt = Path(worktree_path).resolve() if worktree_path is not None else None
+    sanitized_parts: List[str] = [str(clean_wt)] if clean_wt is not None else []
 
-    orig_pp = iso_env.get("PYTHONPATH", "")
-    sanitized_parts: List[str] = []
-    if clean_wt is not None:
-        sanitized_parts.append(str(clean_wt))
-
-    if orig_pp:
-        for part in orig_pp.split(os.pathsep):
-            if not part:
-                continue
-            try:
-                p = Path(part).resolve()
-                is_venv = any(seg.lower() in ("site-packages", "dist-packages") for seg in p.parts)
-                is_parent = (p == clean_repo or clean_repo in p.parents)
-                is_in_wt = clean_wt is not None and (p == clean_wt or clean_wt in p.parents)
-                if is_parent and not is_in_wt and not is_venv:
-                    continue
-                if str(p) not in sanitized_parts:
-                    sanitized_parts.append(str(p))
-            except Exception:
-                pass
+    for part in iso_env.get("PYTHONPATH", "").split(os.pathsep):
+        if not part:
+            continue
+        kept = _filter_pythonpath_part(part, clean_repo, clean_wt)
+        if kept and kept not in sanitized_parts:
+            sanitized_parts.append(kept)
 
     iso_env["PYTHONPATH"] = os.pathsep.join(sanitized_parts)
     return iso_env

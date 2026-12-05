@@ -21,7 +21,7 @@ import argparse
 import json
 import time
 from pathlib import Path
-from typing import Tuple, Optional, Dict, Union
+from typing import Any, Tuple, Optional, Dict, Union
 
 _DEFAULT_TEST_PATTERN = "test_*.py"
 _HUSKY_DIRNAME = ".husky"
@@ -265,20 +265,15 @@ def _normalize_single_target(raw: str) -> str:
     """Normalize a single target test pattern or file path into a test pattern (e.g. 'test_*.py')."""
     s = (raw or "").strip().replace("\\", "/")
     base = os.path.basename(s)
-    if not base or base == _DEFAULT_TEST_PATTERN:
-        return _DEFAULT_TEST_PATTERN
-    if s.endswith("/") or base in ("tests", "test"):
+    if not base or base == _DEFAULT_TEST_PATTERN or s.endswith("/") or base in ("tests", "test"):
         return _DEFAULT_TEST_PATTERN
     if "*" in base:
-        if not base.startswith("test_"):
-            return f"test_{base}" if base.endswith(".py") else f"test_{base}.py"
-        return base if base.endswith(".py") else f"{base}.py"
-    if not base.startswith("test_"):
-        stem = base[:-3] if base.endswith(".py") else base
-        base = f"test_{stem}.py"
-    elif not base.endswith(".py"):
-        base = f"{base}.py"
-    return base
+        prefixed = base if base.startswith("test_") else f"test_{base}"
+        return prefixed if prefixed.endswith(".py") else f"{prefixed}.py"
+    stem = base[:-3] if base.endswith(".py") else base
+    if not stem.startswith("test_"):
+        stem = f"test_{stem}"
+    return f"{stem}.py"
 
 
 def _normalize_target(raw: str) -> str:
@@ -312,6 +307,203 @@ def _check_apply_verified_safety(args, env: Optional[Dict[str, str]] = None) -> 
             "A full test suite run is required before applying verified changes back to parent repository.",
             file=sys.stderr,
         )
+        sys.exit(1)
+
+
+def _resolve_worktree_review_and_anchor(
+    repo_root: Union[str, Path],
+    isolated_env: Dict[str, str],
+    parent_state: dict,
+    ref: str,
+    is_explicit_ref: bool,
+) -> Tuple[str, str]:
+    """Compute (review_base, ref_to_use) for worktree creation and diffing."""
+    empty_tree_oid = get_empty_tree_oid(Path(repo_root))
+    if parent_state["is_unborn"]:
+        ret, temp_commit, err = run_subprocess_tree_safe(
+            ["git", "commit-tree", parent_state["candidate_tree"], "-m", "triad-temp-unborn-init"],
+            cwd=repo_root, env=isolated_env,
+        )
+        if ret != 0 or not temp_commit.strip():
+            print(f"\n❌ [Triad Worktree Error] Failed to create temporary root commit for unborn repo: {err}", file=sys.stderr)
+            sys.exit(1)
+        return empty_tree_oid, temp_commit.strip()
+    if is_explicit_ref and not parent_state["has_changes"]:
+        ret_base, base_rev_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", f"{ref}~1^{{tree}}"], cwd=repo_root, env=isolated_env)
+        review_base = base_rev_tree.strip() if ret_base == 0 and base_rev_tree.strip() else empty_tree_oid
+        return review_base, ref
+    return (parent_state.get("head_tree") or ref), ref
+
+
+def _resolve_isolated_worktree_plan(
+    args: Any,
+    repo_root: Union[str, Path],
+    base_env: Any,
+    isolated_env: Dict[str, str],
+    require_index: bool,
+    enforce_clean_explicit_ref: bool,
+) -> Tuple[dict, str, str, bool, str]:
+    """Capture parent state and compute (parent_state, review_base, ref_to_use, transfer_local_changes, ref)."""
+    ref = getattr(args, "ref", "HEAD") or "HEAD"
+    if str(ref).startswith("-"):
+        print(f"\n❌ [Triad Worktree Error] Invalid --ref {ref!r}: a ref must not start with '-'.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        parent_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
+    except Exception as e:
+        print(f"\n❌ [Triad Worktree Error] Failed to capture candidate parent state: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    has_changes = parent_state["has_changes"]
+    is_explicit_ref = False
+    transfer_local_changes = True
+    if enforce_clean_explicit_ref:
+        is_explicit_ref = bool(getattr(args, "ref", None) and getattr(args, "ref") != "HEAD")
+        if is_explicit_ref and has_changes:
+            print(f"\n❌ [Triad Auto Error] Cannot run 'triad auto --ref {ref}' with uncommitted local changes in working directory or staged index.", file=sys.stderr)
+            print("To fix: Commit or stash local changes, or omit '--ref' to operate on current working tree state.", file=sys.stderr)
+            sys.exit(1)
+        transfer_local_changes = has_changes or (not is_explicit_ref and not parent_state["is_unborn"])
+
+    review_base, ref_to_use = _resolve_worktree_review_and_anchor(
+        repo_root, isolated_env, parent_state, ref, is_explicit_ref,
+    )
+    return parent_state, review_base, ref_to_use, transfer_local_changes, ref
+
+
+def _materialize_candidate_in_worktree(wt: Path, candidate_tree: str, isolated_env: Dict[str, str], transfer_local_changes: bool, is_unborn: bool) -> str:
+    """Materialize candidate_tree into wt when needed and return base_tree."""
+    if transfer_local_changes and not is_unborn:
+        print(f"[Triad Worktree] Materializing candidate tree snapshot ({candidate_tree[:10]}) into isolated worktree...")
+        ret, _, err = run_subprocess_tree_safe(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=wt, env=isolated_env)
+        if ret != 0:
+            print(f"\n❌ [Triad Worktree Error] Failed to materialize candidate tree in isolated worktree: {err}", file=sys.stderr)
+            sys.exit(1)
+        ret, wt_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
+        if ret != 0 or wt_tree.strip() != candidate_tree:
+            print(f"\n❌ [Triad Worktree Error] Worktree tree mismatch (expected {candidate_tree}, got {wt_tree.strip()}): {err}", file=sys.stderr)
+            sys.exit(1)
+    ret, base_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
+    if ret != 0 or not base_tree.strip():
+        print(f"\n❌ [Triad Worktree Error] Failed to capture worktree base tree: {err}", file=sys.stderr)
+        sys.exit(1)
+    return base_tree.strip()
+
+
+def _extract_worktree_recovery_patch(wt: Path, repo_root: Union[str, Path], isolated_env: Dict[str, str], base_tree: str, validated_tree: Optional[str]) -> Tuple[bytes, Path]:
+    """Generate and persist recovery patch from worktree delta before teardown."""
+    if not validated_tree:
+        print("\n❌ [Triad Worktree Error] Self-healing succeeded but validated tree was not captured.", file=sys.stderr)
+        sys.exit(1)
+    diff_cmd = [
+        "git", "diff", "--binary", "--full-index", "--no-color",
+        "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+        base_tree, validated_tree, "--",
+    ]
+    ret, final_diff, err = run_subprocess_tree_safe_bytes(diff_cmd, cwd=wt, env=isolated_env)
+    if ret != 0 or not final_diff.strip():
+        err_msg = err.decode("utf-8", errors="replace") if isinstance(err, bytes) else str(err)
+        print(f"\n❌ [Triad Worktree Error] Failed to extract verified patch delta from baseline: {err_msg}", file=sys.stderr)
+        sys.exit(1)
+    verified_patch = final_diff if final_diff.endswith(b"\n") else final_diff + b"\n"
+    recovery_path = get_recovery_patch_path(Path(repo_root), unique=True)
+    try:
+        write_atomic_patch(recovery_path, verified_patch)
+    except Exception as e:
+        print(f"\n❌ [Triad Worktree Error] Failed to persist verified recovery patch before teardown: {e}", file=sys.stderr)
+        sys.exit(1)
+    return verified_patch, recovery_path
+
+
+def _verify_parent_unchanged(
+    repo_root: Union[str, Path],
+    base_env: Any,
+    require_index: bool,
+    parent_state: dict,
+    recovery_path: Optional[Path],
+    error_label: str,
+    phase_label: str,
+) -> dict:
+    """Re-verify parent HEAD, index, and working tree did not mutate during isolated execution."""
+    initial_head_commit = parent_state.get("head_commit", "UNBORN")
+    initial_index_tree = parent_state["index_tree"]
+    initial_wt_tree = parent_state["wt_tree"]
+    try:
+        current_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
+        if current_state.get("head_commit") != initial_head_commit:
+            _notice_recovery_patch(recovery_path)
+            print(f"\n❌ [{error_label}] Concurrent modification detected: parent git HEAD changed during {phase_label} (expected {initial_head_commit[:10]}, current {current_state.get('head_commit', '')[:10]}).", file=sys.stderr)
+            sys.exit(1)
+        if current_state["index_tree"] != initial_index_tree:
+            _notice_recovery_patch(recovery_path)
+            print(f"\n❌ [{error_label}] Concurrent modification detected: parent git index changed during {phase_label} (expected {initial_index_tree[:10]}, current {current_state['index_tree'][:10]}).", file=sys.stderr)
+            sys.exit(1)
+        if current_state["wt_tree"] != initial_wt_tree:
+            _notice_recovery_patch(recovery_path)
+            print(f"\n❌ [{error_label}] Concurrent modification detected: parent working tree modified during {phase_label}.", file=sys.stderr)
+            sys.exit(1)
+        return current_state
+    except SystemExit:
+        raise
+    except Exception as e:
+        _notice_recovery_patch(recovery_path)
+        print(f"\n❌ [{error_label}] Failed concurrency re-verification of parent state: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _apply_verified_worktree_patch(
+    repo_root: Union[str, Path],
+    base_env: Any,
+    initial_index_tree: str,
+    current_wt_tree: str,
+    base_tree: str,
+    validated_tree: Optional[str],
+    verified_patch_to_apply: Union[bytes, str],
+    recovery_path: Optional[Path],
+    apply_verified: bool,
+    error_label: str,
+    pause_commit_after_apply: bool,
+    notify_async: bool,
+) -> None:
+    """Apply verified self-healing patch to parent workspace when --apply-verified is active."""
+    if current_wt_tree != base_tree:
+        _notice_recovery_patch(recovery_path)
+        print(f"\n❌ [{error_label}] Workspace working tree baseline differs from verified worktree baseline (expected {base_tree[:10]}, current {current_wt_tree[:10]}).", file=sys.stderr)
+        sys.exit(1)
+
+    patch_bytes = verified_patch_to_apply if isinstance(verified_patch_to_apply, bytes) else verified_patch_to_apply.encode("utf-8")
+    line_count = len(patch_bytes.splitlines())
+    if not apply_verified:
+        print("\n[Triad Closed Loop Note] A verified self-healing patch was produced in the worktree.")
+        if recovery_path and recovery_path.exists():
+            print(f"[Triad Notice] Preserved verified recovery patch at {recovery_path}")
+        print("Run with '--apply-verified' to automatically merge passing self-healing fixes into your main workspace.")
+        sys.exit(1)
+
+    print(f"\n[Triad Closed Loop] Applying verified self-healing patch to main working tree ({line_count} lines)...")
+    if not apply_verified_patch_to_workspace(patch_bytes, cwd=Path(repo_root), expected_baseline_tree=base_tree, expected_target_tree=validated_tree):
+        print("! Error: Could not cleanly merge verified patch back to main working tree.")
+        if recovery_path and recovery_path.exists():
+            print(f"[Triad Notice] Preserved verified recovery patch at {recovery_path}")
+        notify_event("Patch Merge Conflict", "Could not cleanly merge verified patch back to main working tree.", status="failed", timeout=1.5, async_dispatch=notify_async)
+        sys.exit(1)
+
+    try:
+        post_apply_state = capture_parent_state(repo_root, env=base_env, require_index=False)
+        if post_apply_state["index_tree"] != initial_index_tree:
+            print("\n❌ [Triad Closed Loop Error] Git index unexpectedly modified during patch application.", file=sys.stderr)
+            sys.exit(1)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"\n❌ [Triad Closed Loop Error] Failed to verify post-apply repository state: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    print("✓ Successfully applied verified patch to working tree!")
+    notify_event("Self-Healing Patch Applied", f"Merged {line_count} lines of verified fixes to main workspace.", status="success", timeout=1.5, async_dispatch=notify_async)
+    print("\n[Triad Closed Loop Notice] A self-healing patch was applied to your working tree.")
+    if pause_commit_after_apply:
+        print("To ensure verified code is committed, the commit is paused. Please stage the changes (e.g. 'git add .') and commit again.")
         sys.exit(1)
 
 
@@ -350,220 +542,65 @@ def _run_in_isolated_worktree(
     """
     base_env = env if env is not None else os.environ
     _check_apply_verified_safety(args, base_env)
-    ref = getattr(args, "ref", "HEAD") or "HEAD"
-    if str(ref).startswith("-"):
-        print(f"\n❌ [Triad Worktree Error] Invalid --ref {ref!r}: a ref must not start with '-'.", file=sys.stderr)
-        sys.exit(1)
     apply_verified = getattr(args, "apply_verified", False)
-
-    try:
-        parent_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
-        candidate_tree = parent_state["candidate_tree"]
-        initial_index_tree = parent_state["index_tree"]
-        initial_wt_tree = parent_state["wt_tree"]
-        initial_head_commit = parent_state.get("head_commit", "UNBORN")
-        has_changes = parent_state["has_changes"]
-        is_unborn = parent_state["is_unborn"]
-    except Exception as e:
-        print(f"\n❌ [Triad Worktree Error] Failed to capture candidate parent state: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    is_explicit_ref = False
-    transfer_local_changes = True
-    if enforce_clean_explicit_ref:
-        is_explicit_ref = bool(getattr(args, "ref", None) and getattr(args, "ref") != "HEAD")
-        if is_explicit_ref and has_changes:
-            print(f"\n❌ [Triad Auto Error] Cannot run 'triad auto --ref {ref}' with uncommitted local changes in working directory or staged index.", file=sys.stderr)
-            print("To fix: Commit or stash local changes, or omit '--ref' to operate on current working tree state.", file=sys.stderr)
-            sys.exit(1)
-        transfer_local_changes = has_changes or (not is_explicit_ref and not is_unborn)
-
-    empty_tree_oid = get_empty_tree_oid(Path(repo_root))
-    isolated_env = clean_git_env(base_env=env)
-    isolated_env = sanitize_worktree_env(isolated_env, repo_root)
-
-    if is_unborn:
-        review_base = empty_tree_oid
-    elif is_explicit_ref and not has_changes:
-        ret_base, base_rev_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", f"{ref}~1^{{tree}}"], cwd=repo_root, env=isolated_env)
-        review_base = base_rev_tree.strip() if ret_base == 0 and base_rev_tree.strip() else empty_tree_oid
-    else:
-        review_base = parent_state.get("head_tree") or ref
-
-    # In an unborn repository, HEAD does not exist, so git worktree add HEAD will fail.
-    # We materialize a temporary commit object from candidate_tree to anchor the worktree.
-    if is_unborn:
-        ret, temp_commit, err = run_subprocess_tree_safe(["git", "commit-tree", candidate_tree, "-m", "triad-temp-unborn-init"], cwd=repo_root, env=isolated_env)
-        if ret != 0 or not temp_commit.strip():
-            print(f"\n❌ [Triad Worktree Error] Failed to create temporary root commit for unborn repo: {err}", file=sys.stderr)
-            sys.exit(1)
-        ref_to_use = temp_commit.strip()
-    else:
-        ref_to_use = ref
-
+    isolated_env = sanitize_worktree_env(clean_git_env(base_env=env), repo_root)
+    parent_state, review_base, ref_to_use, transfer_local_changes, _ = _resolve_isolated_worktree_plan(
+        args, repo_root, base_env, isolated_env, require_index, enforce_clean_explicit_ref,
+    )
     print(f"[Triad Worktree] Spawning isolated ephemeral git worktree from {repo_root} (ref: {ref_to_use[:10]})...")
 
     verified_patch_to_apply: Optional[bytes] = None
     recovery_path: Optional[Path] = None
     validated_tree: Optional[str] = None
+    base_tree = ""
 
     with isolated_worktree(repo_root, branch_or_commit=ref_to_use, prefix=prefix, cd=True, env=isolated_env) as wt:
         print(f"[Triad Worktree] Active in: {wt}")
         isolated_env = sanitize_worktree_env(isolated_env, repo_root, wt)
-        if transfer_local_changes and not is_unborn:
-            print(f"[Triad Worktree] Materializing candidate tree snapshot ({candidate_tree[:10]}) into isolated worktree...")
-            ret, _, err = run_subprocess_tree_safe(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=wt, env=isolated_env)
-            if ret != 0:
-                print(f"\n❌ [Triad Worktree Error] Failed to materialize candidate tree in isolated worktree: {err}", file=sys.stderr)
-                sys.exit(1)
-
-            # Verify exact tree parity in isolated worktree (fail-closed)
-            ret, wt_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
-            if ret != 0 or wt_tree.strip() != candidate_tree:
-                print(f"\n❌ [Triad Worktree Error] Worktree tree mismatch (expected {candidate_tree}, got {wt_tree.strip()}): {err}", file=sys.stderr)
-                sys.exit(1)
-
-        # Set base_tree directly from worktree index write-tree
-        ret, base_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
-        if ret != 0 or not base_tree.strip():
-            print(f"\n❌ [Triad Worktree Error] Failed to capture worktree base tree: {err}", file=sys.stderr)
-            sys.exit(1)
-        base_tree = base_tree.strip()
-
-        # Preserve symlinks during Node.js resolution to prevent escaping to parent workspace
+        base_tree = _materialize_candidate_in_worktree(
+            wt, parent_state["candidate_tree"], isolated_env, transfer_local_changes, parent_state["is_unborn"],
+        )
         isolated_env["NODE_PRESERVE_SYMLINKS"] = "1"
-
-        # Capture parent node_modules baseline to detect unauthorized validator mutations
         parent_nm = Path(repo_root) / "node_modules"
         parent_nm_snapshot = capture_directory_snapshot(parent_nm)
-
-        # Provision non-tracked external dependencies (e.g. node_modules) from parent repository
         prov = provision_worktree_dependencies(repo_root, wt)
         if prov:
             print(f"[Triad Worktree] Provisioned dependencies: {', '.join(prov)}")
 
         isolated_args = argparse.Namespace(**vars(args))
-        setattr(isolated_args, "worktree", False)
-        setattr(isolated_args, "_in_worktree", True)
-        setattr(isolated_args, "_originating_root", str(Path(repo_root).resolve()))
-        setattr(isolated_args, "_review_base", review_base)
-        setattr(isolated_args, "_self_healed_patches", [])
-        setattr(isolated_args, "_validated_tree", None)
+        for k, v in (
+            ("worktree", False), ("_in_worktree", True),
+            ("_originating_root", str(Path(repo_root).resolve())),
+            ("_review_base", review_base), ("_self_healed_patches", []), ("_validated_tree", None),
+        ):
+            setattr(isolated_args, k, v)
 
         try:
             runner(isolated_args, isolated_env)
         finally:
             if hasattr(isolated_args, "_active_test_pattern"):
                 setattr(args, "_active_test_pattern", getattr(isolated_args, "_active_test_pattern"))
-            # Fail closed if parent node_modules was mutated or deleted by validators
-            if parent_nm_snapshot is not None:
-                post_nm_snapshot = capture_directory_snapshot(parent_nm)
-                if post_nm_snapshot != parent_nm_snapshot:
-                    print(f"\n❌ [Triad Worktree Error] Parent node_modules was mutated or deleted during {nm_phase_label} in isolated worktree.", file=sys.stderr)
-                    sys.exit(1)
+            if parent_nm_snapshot is not None and capture_directory_snapshot(parent_nm) != parent_nm_snapshot:
+                print(f"\n❌ [Triad Worktree Error] Parent node_modules was mutated or deleted during {nm_phase_label} in isolated worktree.", file=sys.stderr)
+                sys.exit(1)
 
-        # Generate single cohesive binary tree-to-tree diff from candidate tree to validated final state
-        healed = getattr(isolated_args, "_self_healed_patches", [])
-        if healed:
+        if getattr(isolated_args, "_self_healed_patches", []):
             validated_tree = getattr(isolated_args, "_validated_tree", None)
-            if not validated_tree:
-                print("\n❌ [Triad Worktree Error] Self-healing succeeded but validated tree was not captured.", file=sys.stderr)
-                sys.exit(1)
-
-            diff_cmd = [
-                "git", "diff",
-                "--binary", "--full-index",
-                "--no-color",
-                "--no-ext-diff", "--no-textconv",
-                "--src-prefix=a/", "--dst-prefix=b/",
-                base_tree, validated_tree, "--"
-            ]
-            ret, final_diff, err = run_subprocess_tree_safe_bytes(diff_cmd, cwd=wt, env=isolated_env)
-            if ret != 0 or not final_diff.strip():
-                err_msg = err.decode("utf-8", errors="replace") if isinstance(err, bytes) else str(err)
-                print(f"\n❌ [Triad Worktree Error] Failed to extract verified patch delta from baseline: {err_msg}", file=sys.stderr)
-                sys.exit(1)
-            verified_patch_to_apply = final_diff if final_diff.endswith(b"\n") else final_diff + b"\n"
-            recovery_path = get_recovery_patch_path(Path(repo_root), unique=True)
-            try:
-                write_atomic_patch(recovery_path, verified_patch_to_apply)
-            except Exception as e:
-                print(f"\n❌ [Triad Worktree Error] Failed to persist verified recovery patch before teardown: {e}", file=sys.stderr)
-                sys.exit(1)
+            verified_patch_to_apply, recovery_path = _extract_worktree_recovery_patch(
+                wt, repo_root, isolated_env, base_tree, validated_tree,
+            )
 
     print("[Triad Worktree] Ephemeral worktree cleanly removed and unlinked.")
-
-    # Concurrency check on parent repository: verify HEAD, index, AND working tree did not mutate
-    try:
-        current_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
-        if current_state.get("head_commit") != initial_head_commit:
-            _notice_recovery_patch(recovery_path)
-            print(f"\n❌ [{error_label}] Concurrent modification detected: parent git HEAD changed during {phase_label} (expected {initial_head_commit[:10]}, current {current_state.get('head_commit', '')[:10]}).", file=sys.stderr)
-            sys.exit(1)
-        if current_state["index_tree"] != initial_index_tree:
-            _notice_recovery_patch(recovery_path)
-            print(f"\n❌ [{error_label}] Concurrent modification detected: parent git index changed during {phase_label} (expected {initial_index_tree[:10]}, current {current_state['index_tree'][:10]}).", file=sys.stderr)
-            sys.exit(1)
-        if current_state["wt_tree"] != initial_wt_tree:
-            _notice_recovery_patch(recovery_path)
-            print(f"\n❌ [{error_label}] Concurrent modification detected: parent working tree modified during {phase_label}.", file=sys.stderr)
-            sys.exit(1)
-    except SystemExit:
-        raise
-    except Exception as e:
-        _notice_recovery_patch(recovery_path)
-        print(f"\n❌ [{error_label}] Failed concurrency re-verification of parent state: {e}", file=sys.stderr)
-        sys.exit(1)
-
+    current_state = _verify_parent_unchanged(
+        repo_root, base_env, require_index, parent_state, recovery_path, error_label, phase_label,
+    )
     if not verified_patch_to_apply:
         return
-
-    if current_state["wt_tree"] != base_tree:
-        _notice_recovery_patch(recovery_path)
-        print(f"\n❌ [{error_label}] Workspace working tree baseline differs from verified worktree baseline (expected {base_tree[:10]}, current {current_state['wt_tree'][:10]}).", file=sys.stderr)
-        sys.exit(1)
-
-    patch_bytes = verified_patch_to_apply if isinstance(verified_patch_to_apply, bytes) else verified_patch_to_apply.encode("utf-8")
-    line_count = len(patch_bytes.splitlines())
-
-    if not apply_verified:
-        print("\n[Triad Closed Loop Note] A verified self-healing patch was produced in the worktree.")
-        if recovery_path and recovery_path.exists():
-            print(f"[Triad Notice] Preserved verified recovery patch at {recovery_path}")
-        print("Run with '--apply-verified' to automatically merge passing self-healing fixes into your main workspace.")
-        sys.exit(1)
-
-    print(f"\n[Triad Closed Loop] Applying verified self-healing patch to main working tree ({line_count} lines)...")
-    applied = apply_verified_patch_to_workspace(
-        patch_bytes,
-        cwd=Path(repo_root),
-        expected_baseline_tree=base_tree,
-        expected_target_tree=validated_tree
+    _apply_verified_worktree_patch(
+        repo_root, base_env, parent_state["index_tree"], current_state["wt_tree"],
+        base_tree, validated_tree, verified_patch_to_apply, recovery_path,
+        apply_verified, error_label, pause_commit_after_apply, notify_async,
     )
-    if not applied:
-        print("! Error: Could not cleanly merge verified patch back to main working tree.")
-        if recovery_path and recovery_path.exists():
-            print(f"[Triad Notice] Preserved verified recovery patch at {recovery_path}")
-        notify_event("Patch Merge Conflict", "Could not cleanly merge verified patch back to main working tree.", status="failed", timeout=1.5, async_dispatch=notify_async)
-        sys.exit(1)
-
-    try:
-        post_apply_state = capture_parent_state(repo_root, env=base_env, require_index=False)
-        if post_apply_state["index_tree"] != initial_index_tree:
-            print("\n❌ [Triad Closed Loop Error] Git index unexpectedly modified during patch application.", file=sys.stderr)
-            sys.exit(1)
-    except SystemExit:
-        raise
-    except Exception as e:
-        print(f"\n❌ [Triad Closed Loop Error] Failed to verify post-apply repository state: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    print("✓ Successfully applied verified patch to working tree!")
-    notify_event("Self-Healing Patch Applied", f"Merged {line_count} lines of verified fixes to main workspace.", status="success", timeout=1.5, async_dispatch=notify_async)
-    print("\n[Triad Closed Loop Notice] A self-healing patch was applied to your working tree.")
-    if pause_commit_after_apply:
-        print("To ensure verified code is committed, the commit is paused. Please stage the changes (e.g. 'git add .') and commit again.")
-        sys.exit(1)
 
 
 try:
@@ -666,25 +703,27 @@ def cmd_bench(args):
         verbose=args.verbose
     )
 
+def _print_worktree_list() -> None:
+    """Print registered git worktrees."""
+    wts = list_worktrees()
+    print(f"Active Git Worktrees ({len(wts)}):")
+    for wt in wts:
+        det = " (detached)" if wt.get("detached") else ""
+        branch = f" [{wt.get('branch')}]" if wt.get("branch") else ""
+        print(f"  - {wt['worktree']} {wt.get('head', '')[:8]}{branch}{det}")
+
+
 def cmd_worktree(args):
     """Manage ephemeral git worktrees."""
     action = getattr(args, "wt_action", None)
     if action == "list" or not action:
-        wts = list_worktrees()
-        print(f"Active Git Worktrees ({len(wts)}):")
-        for wt in wts:
-            det = " (detached)" if wt.get("detached") else ""
-            branch = f" [{wt.get('branch')}]" if wt.get("branch") else ""
-            print(f"  - {wt['worktree']} {wt.get('head', '')[:8]}{branch}{det}")
+        _print_worktree_list()
     elif action == "create":
         wt_path = create_worktree(".", branch_or_commit=args.ref, prefix=args.prefix)
         print(f"Created isolated worktree at: {wt_path}")
     elif action == "remove":
         removed = remove_worktree(args.path, force=args.force)
-        if removed:
-            print(f"Removed worktree at: {args.path}")
-        else:
-            print(f"Failed to remove worktree at: {args.path}")
+        print(f"{'Removed' if removed else 'Failed to remove'} worktree at: {args.path}")
     elif action == "prune":
         prune_worktrees(".")
         print("Pruned stale worktree metadata.")
@@ -1310,6 +1349,17 @@ def is_posix_shell_shebang(first_line: str) -> bool:
     return interp in {"sh", "bash", "zsh", "dash", "ash", "ksh"}
 
 
+def _update_brace_depth(code_part: str, func_depth: int, in_func_header: bool) -> Tuple[int, bool]:
+    """Track shell function brace nesting depth across characters in a stripped line."""
+    for char in code_part:
+        if char == "{" and in_func_header:
+            func_depth += 1
+            in_func_header = False
+        elif char == "}" and func_depth > 0:
+            func_depth -= 1
+    return func_depth, in_func_header
+
+
 def _has_top_level_return(content: str) -> bool:
     """
     Detect if a shell script contains a top-level 'return' statement (outside function definitions).
@@ -1320,26 +1370,66 @@ def _has_top_level_return(content: str) -> bool:
 
     func_depth = 0
     in_func_header = False
-
     for line in content.splitlines():
         code_part = re.sub(r"#.*$", "", line).strip()
         if not code_part:
             continue
-
         if re.search(r"\b(?:function\s+\w+|\w+\s*\(\s*\))", code_part):
             in_func_header = True
-
-        for char in code_part:
-            if char == "{" and in_func_header:
-                func_depth += 1
-                in_func_header = False
-            elif char == "}" and func_depth > 0:
-                func_depth -= 1
-
+        func_depth, in_func_header = _update_brace_depth(code_part, func_depth, in_func_header)
         if func_depth == 0 and re.search(r"\breturn\b", code_part):
             return True
-
     return False
+
+
+_TRIAD_GATE_BLOCK_RE = re.compile(
+    r"\n?# --- # Triad Autonomous Pre-Commit Gate Hook \[START\] ---.*?# --- # Triad Autonomous Pre-Commit Gate Hook \[END\] ---\n?",
+    re.DOTALL,
+)
+
+
+def _strip_single_edge_newline(text: str, *, leading: bool = False, trailing: bool = False) -> str:
+    """Remove at most one CRLF/LF from the requested edge(s)."""
+    if leading:
+        if text.startswith("\r\n"):
+            text = text[2:]
+        elif text.startswith("\n"):
+            text = text[1:]
+    if trailing:
+        if text.endswith("\r\n"):
+            text = text[:-2]
+        elif text.endswith("\n"):
+            text = text[:-1]
+    return text
+
+
+def _unwrap_marked_user_body(content: str) -> Optional[str]:
+    """Unwrap user hook body when explicit TRIAD_USER_BODY_START/END markers are present."""
+    if not (
+        TRIAD_USER_BODY_START in content
+        and TRIAD_USER_BODY_END in content
+        and content.count(TRIAD_USER_BODY_START) == 1
+        and content.count(TRIAD_USER_BODY_END) == 1
+    ):
+        return None
+    wrap_start = content.find(TRIAD_USER_WRAPPER_START)
+    wrap_end = content.find(TRIAD_USER_WRAPPER_END)
+    body_start = content.find(TRIAD_USER_BODY_START)
+    body_end = content.find(TRIAD_USER_BODY_END)
+    if not (0 <= wrap_start < body_start < body_end and wrap_end > body_end):
+        return None
+    raw_body = _strip_single_edge_newline(
+        content[body_start + len(TRIAD_USER_BODY_START):body_end],
+        leading=True, trailing=True,
+    )
+    prefix = content[:wrap_start]
+    suffix = _strip_single_edge_newline(content[wrap_end + len(TRIAD_USER_WRAPPER_END):], leading=True)
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    if raw_body and suffix and not raw_body.endswith("\n") and not suffix.startswith("\n"):
+        raw_body += "\n"
+    res = prefix + raw_body + suffix
+    return (res + "\n") if (res and not res.endswith("\n")) else res
 
 
 def _unwrap_triad_user_body(content: str) -> str:
@@ -1351,60 +1441,14 @@ def _unwrap_triad_user_body(content: str) -> str:
     Validates that markers appear with unambiguous multiplicity (count == 1).
     Falls back gracefully to legacy wrapper regex if body boundary markers are not present.
     """
-    import re
-    # 1. Strip any existing Triad pre-commit gate block
-    content = re.sub(
-        r"\n?# --- # Triad Autonomous Pre-Commit Gate Hook \[START\] ---.*?# --- # Triad Autonomous Pre-Commit Gate Hook \[END\] ---\n?",
-        "",
-        content,
-        flags=re.DOTALL
-    )
-
+    content = _TRIAD_GATE_BLOCK_RE.sub("", content)
     if TRIAD_USER_WRAPPER_START not in content:
         return content
 
-    if (
-        TRIAD_USER_BODY_START in content
-        and TRIAD_USER_BODY_END in content
-        and content.count(TRIAD_USER_BODY_START) == 1
-        and content.count(TRIAD_USER_BODY_END) == 1
-    ):
-        wrap_start = content.find(TRIAD_USER_WRAPPER_START)
-        wrap_end = content.find(TRIAD_USER_WRAPPER_END)
-        body_start = content.find(TRIAD_USER_BODY_START)
-        body_end = content.find(TRIAD_USER_BODY_END)
+    marked = _unwrap_marked_user_body(content)
+    if marked is not None:
+        return marked
 
-        if 0 <= wrap_start < body_start < body_end and wrap_end > body_end:
-            body_inner_start = body_start + len(TRIAD_USER_BODY_START)
-            raw_body = content[body_inner_start:body_end]
-            if raw_body.startswith("\r\n"):
-                raw_body = raw_body[2:]
-            elif raw_body.startswith("\n"):
-                raw_body = raw_body[1:]
-            if raw_body.endswith("\r\n"):
-                raw_body = raw_body[:-2]
-            elif raw_body.endswith("\n"):
-                raw_body = raw_body[:-1]
-
-            prefix = content[:wrap_start]
-            wrap_full_end = wrap_end + len(TRIAD_USER_WRAPPER_END)
-            suffix = content[wrap_full_end:]
-            if suffix.startswith("\r\n"):
-                suffix = suffix[2:]
-            elif suffix.startswith("\n"):
-                suffix = suffix[1:]
-
-            if prefix and not prefix.endswith("\n"):
-                prefix += "\n"
-            if raw_body and suffix:
-                if not raw_body.endswith("\n") and not suffix.startswith("\n"):
-                    raw_body += "\n"
-            res = prefix + raw_body + suffix
-            if res and not res.endswith("\n"):
-                res += "\n"
-            return res
-
-    # Legacy wrappers have a subshell body and a status assignment after it.
     chunks = content.split(TRIAD_USER_WRAPPER_START + "\n")
     restored = [chunks[0]]
     for chunk in chunks[1:]:
@@ -1416,9 +1460,21 @@ def _unwrap_triad_user_body(content: str) -> str:
         else:
             restored.append(TRIAD_USER_WRAPPER_START + "\n" + chunk)
     res = "".join(restored)
-    if res and not res.endswith("\n"):
-        res += "\n"
-    return res
+    return (res + "\n") if (res and not res.endswith("\n")) else res
+
+
+def _split_shebang_and_body(cleaned: str) -> Tuple[str, str, bool]:
+    """Split hook script into (shebang, user_body_clean, had_blank_after_shebang)."""
+    lines = cleaned.splitlines(keepends=True)
+    shebang = ""
+    user_body = cleaned
+    had_blank = False
+    if lines[0].startswith("#!"):
+        shebang = lines[0].rstrip("\r\n")
+        remaining = "".join(lines[1:])
+        had_blank = remaining.startswith(("\r\n", "\n"))
+        user_body = _strip_single_edge_newline(remaining, leading=True)
+    return shebang, _strip_single_edge_newline(user_body, trailing=True), had_blank
 
 
 def _integrate_triad_into_hook(content: str, triad_block: str) -> str:
@@ -1433,50 +1489,15 @@ def _integrate_triad_into_hook(content: str, triad_block: str) -> str:
     - Otherwise, execution flows seamlessly into Triad.
     Preserves exact user body bytes and boundary whitespace without stripping.
     """
-    import re
-    # 1. Strip any existing Triad pre-commit block
-    cleaned = re.sub(
-        r"\n?# --- # Triad Autonomous Pre-Commit Gate Hook \[START\] ---.*?# --- # Triad Autonomous Pre-Commit Gate Hook \[END\] ---\n?",
-        "",
-        content,
-        flags=re.DOTALL
-    )
-
-    # 2. Strip any existing user wrapper if previously installed (idempotency)
-    cleaned = _unwrap_triad_user_body(cleaned)
-
+    cleaned = _unwrap_triad_user_body(_TRIAD_GATE_BLOCK_RE.sub("", content))
     lines = cleaned.splitlines(keepends=True)
     if not lines or not "".join(lines).strip():
         return triad_block.strip() + "\n"
 
-    shebang = ""
-    user_body = cleaned
-    had_blank_after_shebang = False
-    if lines[0].startswith("#!"):
-        shebang = lines[0].rstrip("\r\n")
-        remaining = "".join(lines[1:])
-        if remaining.startswith("\r\n"):
-            had_blank_after_shebang = True
-            user_body = remaining[2:]
-        elif remaining.startswith("\n"):
-            had_blank_after_shebang = True
-            user_body = remaining[1:]
-        else:
-            user_body = remaining
-
-    # Remove only the trailing line terminator from user_body for the subshell syntax, preserving boundary whitespace
-    if user_body.endswith("\r\n"):
-        user_body_clean = user_body[:-2]
-    elif user_body.endswith("\n"):
-        user_body_clean = user_body[:-1]
-    else:
-        user_body_clean = user_body
-
+    shebang, user_body_clean, had_blank_after_shebang = _split_shebang_and_body(cleaned)
+    shebang_sep = "\n\n" if had_blank_after_shebang else "\n"
     if not user_body_clean.strip():
-        if shebang:
-            shebang_sep = "\n\n" if had_blank_after_shebang else "\n"
-            return f"{shebang}{shebang_sep}{triad_block.strip()}\n"
-        return f"{triad_block.strip()}\n"
+        return f"{shebang}{shebang_sep}{triad_block.strip()}\n" if shebang else f"{triad_block.strip()}\n"
 
     wrapped_block = (
         f"{TRIAD_USER_WRAPPER_START}\n"
@@ -1506,7 +1527,6 @@ def _integrate_triad_into_hook(content: str, triad_block: str) -> str:
     )
 
     if shebang:
-        shebang_sep = "\n\n" if had_blank_after_shebang else "\n"
         return f"{shebang}{shebang_sep}{wrapped_block}\n\n{triad_block.strip()}\n"
     return f"{wrapped_block}\n\n{triad_block.strip()}\n"
 
@@ -1652,13 +1672,8 @@ except ImportError:
     from cli.sync import cmd_sync
 
 
-def cmd_rewrite(args):
-    """Expand a sparse prompt into a fully-specified agent brief (local, zero-cost by default)."""
-    try:
-        from triad.prompt_rewriter import format_output, polish_with_llm, rewrite_prompt
-    except ImportError:
-        from prompt_rewriter import format_output, polish_with_llm, rewrite_prompt  # type: ignore
-
+def _read_rewrite_inputs(args: Any) -> Tuple[str, str, str]:
+    """Read (prompt, context, diff_content) from CLI args / files / stdin."""
     prompt = getattr(args, "prompt", "") or ""
     if isinstance(prompt, list):
         prompt = " ".join(prompt).strip()
@@ -1676,40 +1691,40 @@ def cmd_rewrite(args):
 
     diff_content = ""
     diff_file = getattr(args, "diff_file", "") or ""
-    if diff_file:
-        if diff_file == "-":
-            # prompt already consumed stdin unless it came from argv
-            if getattr(args, "prompt", None):
-                diff_content = sys.stdin.read() if not sys.stdin.isatty() else ""
-        elif os.path.exists(diff_file):
-            with open(diff_file, "r", encoding="utf-8", errors="replace") as f:
-                diff_content = f.read()
+    if diff_file == "-" and getattr(args, "prompt", None) and not sys.stdin.isatty():
+        diff_content = sys.stdin.read()
+    elif diff_file and diff_file != "-" and os.path.exists(diff_file):
+        with open(diff_file, "r", encoding="utf-8", errors="replace") as f:
+            diff_content = f.read()
+    return prompt, context, diff_content
 
-    extra = getattr(args, "constraint", None) or []
-    style = getattr(args, "style", "brief") or "brief"
+
+def cmd_rewrite(args):
+    """Expand a sparse prompt into a fully-specified agent brief (local, zero-cost by default)."""
+    try:
+        from triad.prompt_rewriter import format_output, polish_with_llm, rewrite_prompt
+    except ImportError:
+        from prompt_rewriter import format_output, polish_with_llm, rewrite_prompt  # type: ignore
+
+    prompt, context, diff_content = _read_rewrite_inputs(args)
     brief = rewrite_prompt(
         prompt,
         context=context or None,
         diff=diff_content or None,
         cwd=os.getcwd(),
-        extra_constraints=extra,
-        style=style,
+        extra_constraints=getattr(args, "constraint", None) or [],
+        style=getattr(args, "style", "brief") or "brief",
     )
 
     if getattr(args, "llm", False):
         try:
-            polished = polish_with_llm(brief, engine=getattr(args, "engine", "auto") or "auto")
-            brief.rewritten = polished
+            brief.rewritten = polish_with_llm(brief, engine=getattr(args, "engine", "auto") or "auto")
             brief.metadata["llm_polished"] = True
         except Exception as exc:
             print(f"[triad rewrite] LLM polish failed ({exc}); emitting local brief.", file=sys.stderr)
 
     out_path = getattr(args, "output", "") or ""
-    text = format_output(
-        brief,
-        as_json=getattr(args, "json", False),
-        include_meta=not getattr(args, "plain", False),
-    )
+    text = format_output(brief, as_json=getattr(args, "json", False), include_meta=not getattr(args, "plain", False))
     if out_path:
         with open(out_path, "w", encoding="utf-8") as f:
             f.write(text if text.endswith("\n") else text + "\n")
@@ -1925,6 +1940,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _normalize_cli_argv(known_commands: set) -> None:
+    """Rewrite natural-language or `sync <subcommand>` invocations before argparse."""
+    if len(sys.argv) <= 1:
+        return
+    if sys.argv[1] == "sync" and len(sys.argv) > 2 and not sys.argv[2].startswith("-"):
+        sub = sys.argv[2].lower()
+        if sub in {"engine", "launchers", "skills", "hooks", "all"}:
+            sys.argv[2] = sub
+        elif sub in ("status", "preview", "check", "audit"):
+            sys.argv[2] = "--dry-run"
+        elif sub in ("apply", "force"):
+            sys.argv[2] = "--apply"
+        else:
+            sys.argv[1:] = ["auto", "triad " + " ".join(sys.argv[1:])]
+    elif sys.argv[1] not in known_commands and not sys.argv[1].startswith("-"):
+        if is_plausible_natural_language(sys.argv[1], len(sys.argv), known_commands):
+            sys.argv.insert(1, "auto")
+
+
 def main():
     # Top-level intuitive auto-dispatch: if first arg is not a known command or flag and looks like natural language, route through auto
     known_commands = {
@@ -1934,21 +1968,7 @@ def main():
         "agent", "rewrite", "prompt", "brief",
         "-h", "--help"
     }
-    known_sync_components = {"engine", "launchers", "skills", "hooks", "all"}
-    if len(sys.argv) > 1:
-        if sys.argv[1] == "sync" and len(sys.argv) > 2 and not sys.argv[2].startswith("-"):
-            sub = sys.argv[2].lower()
-            if sub in known_sync_components:
-                sys.argv[2] = sub
-            elif sub in ("status", "preview", "check", "audit"):
-                sys.argv[2] = "--dry-run"
-            elif sub in ("apply", "force"):
-                sys.argv[2] = "--apply"
-            else:
-                sys.argv[1:] = ["auto", "triad " + " ".join(sys.argv[1:])]
-        elif sys.argv[1] not in known_commands and not sys.argv[1].startswith("-"):
-            if is_plausible_natural_language(sys.argv[1], len(sys.argv), known_commands):
-                sys.argv.insert(1, "auto")
+    _normalize_cli_argv(known_commands)
 
     parser = build_parser()
     args = parser.parse_args()
