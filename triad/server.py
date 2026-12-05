@@ -384,54 +384,65 @@ def _git_sub(rest: List[str]) -> Tuple[str, List[str]]:
     return "", []
 
 
-def _git_sub_destructive(sub: str, args: List[str]) -> bool:
-    """Check if git subcommand and arguments constitute a destructive operation."""
-    flags = [x for x in args if x.startswith(("-", "+", ":"))]
-    if sub == "reset":
-        return "--hard" in flags or "--merge" in flags
-    if sub == "clean":
-        return any(f == "--force" or (f.startswith("-") and not f.startswith("--") and "f" in f) for f in flags)
-    if sub == "push":
-        return any(
-            f.startswith("--force")
-            or f.startswith("+")
-            or (f.startswith("-") and not f.startswith("--") and ("f" in f or "d" in f))
-            or f.startswith(":")
-            or f in ("--delete", "--mirror", "--prune")
-            for f in args
-        )
+def _has_short_flag(flags: List[str], chars: str) -> bool:
+    """Return True if any single-dash flag contains one of chars."""
+    return any(f.startswith("-") and not f.startswith("--") and any(c in f for c in chars) for f in flags)
+
+
+def _git_checkout_destructive(flags: List[str], args: List[str]) -> bool:
+    """Check if git checkout invocation discards working-tree changes."""
+    if "--" in args or "." in args or any(f in ("-f", "--force", "--ours", "--theirs", "-p", "--patch") for f in flags):
+        return True
+    positionals = [a for a in args if not a.startswith("-")]
+    return len(positionals) > 1 and "-b" not in flags
+
+
+def _git_push_destructive(args: List[str]) -> bool:
+    """Check if git push arguments force-update or delete remote refs."""
+    return any(
+        f.startswith(("--force", "+", ":"))
+        or (f.startswith("-") and not f.startswith("--") and ("f" in f or "d" in f))
+        or f in ("--delete", "--mirror", "--prune")
+        for f in args
+    )
+
+
+def _git_branch_or_ref_destructive(sub: str, flags: List[str], args: List[str]) -> bool:
+    """Check destructive flags for branch, tag, update-ref, switch, worktree, and gc."""
     if sub == "switch":
         return any(f in ("-f", "--force", "--discard-changes") for f in flags)
     if sub == "branch":
-        return any(
-            f in ("-d", "--delete", "-f", "--force")
-            or (f.startswith("-") and not f.startswith("--") and ("d" in f or "f" in f))
-            for f in flags
-        )
-    if sub == "tag":
+        return any(f in ("-d", "--delete", "-f", "--force") for f in flags) or _has_short_flag(flags, "df")
+    if sub in ("tag", "update-ref"):
         return any(f in ("-d", "--delete") for f in flags)
-    if sub == "stash":
-        return any(a in ("clear", "drop") for a in args)
-    if sub in ("rebase", "filter-branch"):
-        return True
-    if sub == "reflog":
-        return "expire" in args
     if sub == "worktree":
         return any(f in ("-f", "--force") for f in flags) and any(a in ("remove", "prune") for a in args)
     if sub == "gc":
         return any(a.startswith("--prune") for a in args)
-    if sub == "update-ref":
-        return any(f in ("-d", "--delete") for f in flags)
+    return False
+
+
+def _git_sub_destructive(sub: str, args: List[str]) -> bool:
+    """Check if git subcommand and arguments constitute a destructive operation."""
+    flags = [x for x in args if x.startswith(("-", "+", ":"))]
+    if sub in ("rebase", "filter-branch"):
+        return True
+    if sub == "reset":
+        return "--hard" in flags or "--merge" in flags
+    if sub == "clean":
+        return "--force" in flags or _has_short_flag(flags, "f")
+    if sub == "push":
+        return _git_push_destructive(args)
+    if sub in ("switch", "branch", "tag", "update-ref", "worktree", "gc"):
+        return _git_branch_or_ref_destructive(sub, flags, args)
+    if sub == "stash":
+        return any(a in ("clear", "drop") for a in args)
+    if sub == "reflog":
+        return "expire" in args
     if sub == "restore":
-        # Only pure staged-only restore is non-destructive to worktree (e.g. unstage)
-        # Any restore touching worktree or restoring files directly discards worktree modifications
         return set(flags) != {"--staged"}
     if sub == "checkout":
-        if "--" in args or "." in args or any(f in ("-f", "--force", "--ours", "--theirs", "-p", "--patch") for f in flags):
-            return True
-        positionals = [a for a in args if not a.startswith("-")]
-        # e.g. `git checkout HEAD <file>` discards working-tree changes
-        return len(positionals) > 1 and "-b" not in flags
+        return _git_checkout_destructive(flags, args)
     return False
 
 
@@ -446,23 +457,25 @@ def _git_destructive(tokens: List[str]) -> bool:
     return False
 
 
+def _is_shell_cmd_destructive(cmd_name: str, args: List[str]) -> bool:
+    """Check if a single rm / del / rd / rmdir / remove-item command is destructive."""
+    if cmd_name == "rm":
+        return "--recursive" in args or _has_short_flag(args, "r")
+    lowered = [a.lower() for a in args]
+    if cmd_name in ("del", "rd", "rmdir"):
+        return any(a in ("/s", "/q", "/f", "/s/q", "/q/s") for a in lowered)
+    if cmd_name == "remove-item":
+        return any(a in ("-r", "-recurse", "-force") or a.startswith("-rec") for a in lowered)
+    return False
+
+
 def _shell_destructive(tokens: List[str]) -> bool:
     """Check rm, PowerShell, and cmd destructive file deletions in linear time."""
     idxs = [i for i, t in enumerate(tokens) if _cmd(t) in _RM]
     for n, i in enumerate(idxs):
         end = idxs[n + 1] if n + 1 < len(idxs) else len(tokens)
-        cmd_name, args = _cmd(tokens[i]), tokens[i + 1:end]
-        if cmd_name == "rm":
-            if any(f == "--recursive" or (f.startswith("-") and not f.startswith("--") and "r" in f) for f in args):
-                return True
-        elif cmd_name in ("del", "rd", "rmdir"):
-            lowered = [a.lower() for a in args]
-            if any(a in ("/s", "/q", "/f", "/s/q", "/q/s") for a in lowered):
-                return True
-        elif cmd_name == "remove-item":
-            lowered = [a.lower() for a in args]
-            if any(a in ("-r", "-recurse", "-force") or a.startswith("-rec") for a in lowered):
-                return True
+        if _is_shell_cmd_destructive(_cmd(tokens[i]), tokens[i + 1:end]):
+            return True
     return False
 
 
@@ -492,6 +505,42 @@ def _normalize_text(*parts: Optional[str]) -> Tuple[str, bool]:
     return re.sub(r"[^\S\n]+", " ", cleaned).casefold(), oversized
 
 
+def _scan_payload_text(payload_text: Optional[str], reasons: List[str]) -> None:
+    """Normalize optional context/diff text and append oversized/destructive reasons."""
+    if not payload_text:
+        return
+    norm_payload, is_oversized = _normalize_text(payload_text)
+    if is_oversized and "oversized_input" not in reasons:
+        reasons.append("oversized_input")
+    if _scan_for_destructive_commands(norm_payload) and "destructive_payload" not in reasons:
+        reasons.append("destructive_payload")
+
+
+def _extract_diff_to_scan(diff: Optional[str], intent: str) -> Optional[str]:
+    """Return added lines for REVIEW/GATE diffs or full diff for other intents."""
+    if not diff:
+        return None
+    if intent in ("REVIEW", "GATE"):
+        return "\n".join(
+            line[1:] for line in diff.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        )
+    return diff
+
+
+def _classify_intent_risk(intent: str, norm_prompt: str) -> Tuple[str, bool, List[str]]:
+    """Map non-destructive intent and prompt into (risk_level, approval_required, reasons)."""
+    if intent in ("MEMORY", "DOCTOR", "MICRO", "ARCHITECT", "GENERAL", "GATE", "REVIEW"):
+        return "low", False, []
+    if intent == "DEVICE":
+        if _READONLY_DEVICE_PATTERN.search(norm_prompt) and not _DEVICE_ACTUATION.search(norm_prompt):
+            return "low", False, []
+        return "medium", True, ["device_actuation"]
+    if intent == "MESH":
+        return "medium", False, []
+    return "medium", True, ["unclassified_intent"]
+
+
 def _evaluate_action_risk(
     classification: Any,
     text: Optional[str] = "",
@@ -515,52 +564,17 @@ def _evaluate_action_risk(
         norm_prompt, prompt_oversized = _normalize_text(text)
         if prompt_oversized:
             reasons.append("oversized_input")
-
         if _scan_for_destructive_commands(norm_prompt):
             reasons.append("destructive_instruction")
 
-        if context:
-            norm_ctx, ctx_oversized = _normalize_text(context)
-            if ctx_oversized and "oversized_input" not in reasons:
-                reasons.append("oversized_input")
-            if _scan_for_destructive_commands(norm_ctx) and "destructive_instruction" not in reasons:
-                reasons.append("destructive_payload")
-
+        _scan_payload_text(context, reasons)
         intent_raw = getattr(classification, "intent", "")
         intent = str(getattr(intent_raw, "value", intent_raw) or "").upper()
-
-        if diff:
-            if intent in ("REVIEW", "GATE"):
-                diff_to_scan = "\n".join(
-                    line[1:] for line in diff.splitlines()
-                    if line.startswith("+") and not line.startswith("+++")
-                )
-            else:
-                diff_to_scan = diff
-
-            if diff_to_scan:
-                norm_diff, diff_oversized = _normalize_text(diff_to_scan)
-                if diff_oversized and "oversized_input" not in reasons:
-                    reasons.append("oversized_input")
-                if _scan_for_destructive_commands(norm_diff) and "destructive_payload" not in reasons:
-                    reasons.append("destructive_payload")
+        _scan_payload_text(_extract_diff_to_scan(diff, intent), reasons)
 
         if reasons:
             return "high", True, reasons
-
-        if intent in ("MEMORY", "DOCTOR", "MICRO", "ARCHITECT", "GENERAL", "GATE", "REVIEW"):
-            return "low", False, []
-
-        if intent == "DEVICE":
-            if _READONLY_DEVICE_PATTERN.search(norm_prompt) and not _DEVICE_ACTUATION.search(norm_prompt):
-                return "low", False, []
-            return "medium", True, ["device_actuation"]
-
-        if intent == "MESH":
-            return "medium", False, []
-
-        return "medium", True, ["unclassified_intent"]
-
+        return _classify_intent_risk(intent, norm_prompt)
     except Exception as e:
         return "high", True, [f"risk_eval_error:{type(e).__name__}"]
 
@@ -744,6 +758,30 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         return True
 
     # --- GET ------------------------------------------------------------------
+    def _handle_get_telemetry(self, query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        limit_val = 50
+        if "limit" in query_params:
+            try:
+                limit_val = max(1, min(500, int(query_params["limit"][0])))
+            except ValueError:
+                pass
+        self._send_json(200, get_telemetry_summary(limit=limit_val))
+
+    def _handle_get_doctor(self, query_params: Dict[str, List[str]]) -> None:
+        probe = query_params.get("probe", ["0"])[0] in ("1", "true", "yes")
+        if not self._require_auth(require_token_configured=True):
+            return
+        try:
+            try:
+                from triad.triad_engine import collect_doctor_report
+            except ImportError:
+                from triad_engine import collect_doctor_report
+            self._send_json(200, collect_doctor_report(probe_advisors=probe))
+        except Exception as e:
+            self._send_json(500, {"error": f"doctor failed: {e}"})
+
     def do_GET(self):
         if not self._validate_host():
             return
@@ -766,29 +804,11 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/telemetry":
-            if not self._require_auth(require_token_configured=True):
-                return
-            limit_val = 50
-            if "limit" in query_params:
-                try:
-                    limit_val = max(1, min(500, int(query_params["limit"][0])))
-                except ValueError:
-                    pass
-            self._send_json(200, get_telemetry_summary(limit=limit_val))
+            self._handle_get_telemetry(query_params)
             return
 
         if path == "/doctor":
-            probe = query_params.get("probe", ["0"])[0] in ("1", "true", "yes")
-            if not self._require_auth(require_token_configured=True):
-                return
-            try:
-                try:
-                    from triad.triad_engine import collect_doctor_report
-                except ImportError:
-                    from triad_engine import collect_doctor_report
-                self._send_json(200, collect_doctor_report(probe_advisors=probe))
-            except Exception as e:
-                self._send_json(500, {"error": f"doctor failed: {e}"})
+            self._handle_get_doctor(query_params)
             return
 
         self._send_json(404, {"error": "Not Found", "path": path})
@@ -845,6 +865,96 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         host = self.client_address[0] if self.client_address else ""
         return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+    def _send_delegate_reply(self, envelope_id: str, sender: str, ok: bool, extra: Dict[str, Any], status: int = 200) -> None:
+        """Send a standardized v1 delegate reply envelope."""
+        resp: Dict[str, Any] = {
+            "v": 1,
+            "inReplyTo": envelope_id,
+            "from": "autonomous-triad",
+            "to": sender,
+            "ok": ok,
+        }
+        resp.update(extra)
+        self._send_json(status, resp)
+
+    def _delegate_classify(self, envelope_id: str, sender: str, payload: Dict[str, Any]) -> None:
+        """Handle delegated classify action."""
+        raw_text = str(payload.get("text") or payload.get("prompt") or "").strip()
+        effective_text = raw_text or "status"
+        context = str(payload.get("context") or "")
+        diff = str(payload.get("diff") or "")
+        classification = classify_intent(effective_text, context=context, diff=diff)
+        risk_level, approval_required, risk_reasons = _evaluate_action_risk(classification, effective_text, context, diff)
+        reasons_list = risk_reasons if isinstance(risk_reasons, (list, tuple, set)) else [risk_reasons]
+        reasons_set = {str(r) for r in reasons_list}
+        requires_biometric = (risk_level == "high") or ("device_actuation" in reasons_set)
+        res_dict = {
+            "intent": classification.intent,
+            "mode": getattr(classification, "suggested_mode", None),
+            "confidence": classification.confidence,
+            "reason": classification.reason,
+            "suggested_engine": classification.suggested_engine,
+            "suggested_mode": classification.suggested_mode,
+            "high_stakes": bool(getattr(classification, "high_stakes", True)),
+            "risk_level": risk_level,
+            "approval_required": approval_required,
+            "requires_biometric": requires_biometric,
+            "risk_reasons": risk_reasons,
+        }
+        if hasattr(classification, "__dict__"):
+            for k, v in classification.__dict__.items():
+                if k not in res_dict and isinstance(v, (str, int, float, bool, type(None))):
+                    res_dict[k] = v
+        self._send_delegate_reply(envelope_id, sender, True, {"result": res_dict})
+
+    @staticmethod
+    def _parse_delegate_approve_payload(payload: Dict[str, Any]) -> Tuple[str, str, str, Any, str, bool]:
+        """Extract normalized approval fields from delegate payload."""
+        proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
+        nonce = str(payload.get("nonce") or payload.get("approval_nonce") or payload.get("approvalNonce") or "").strip()
+        reason = str(payload.get("reason") or _REASON_MOBILE_APPROVED).strip()
+        attestation = payload.get("biometric_attestation")
+        payload_hash = str(payload.get("payload_hash") or payload.get("payloadHash") or "").strip()
+        require_hash = bool(payload.get("require_payload_hash") or payload.get("requirePayloadHash"))
+        try:
+            if int(payload.get("approval_version") or payload.get("approvalVersion") or 0) >= 2:
+                require_hash = True
+        except (TypeError, ValueError):
+            pass
+        return proposal_id, nonce, reason, attestation, payload_hash, require_hash
+
+    def _delegate_approve(self, envelope_id: str, sender: str, payload: Dict[str, Any]) -> None:
+        """Handle delegated approve action."""
+        if SERVER_TOKEN and not self._is_authorized():
+            self._send_delegate_reply(envelope_id, sender, False, {"error": _ERR_UNAUTHORIZED_TOKEN}, status=401)
+            return
+        proposal_id, nonce, reason, attestation, payload_hash, require_hash = self._parse_delegate_approve_payload(payload)
+        if not proposal_id or not nonce:
+            self._send_delegate_reply(envelope_id, sender, False, {"error": "proposal approval requires proposal_id and nonce"}, status=400)
+            return
+        if require_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash):
+            self._send_delegate_reply(envelope_id, sender, False, {"error": "v2 approval requires payload_hash (64-char sha256 hex)"}, status=400)
+            return
+        status_code, resp_data = self._approve_proposal_flow(
+            proposal_id, nonce, reason, attestation,
+            payload_hash=payload_hash or None,
+            require_payload_hash=require_hash,
+        )
+        self._send_delegate_reply(envelope_id, sender, bool(resp_data.get("ok")), resp_data, status=status_code)
+
+    def _delegate_reject(self, envelope_id: str, sender: str, payload: Dict[str, Any]) -> None:
+        """Handle delegated reject action."""
+        if SERVER_TOKEN and not self._is_authorized():
+            self._send_delegate_reply(envelope_id, sender, False, {"error": _ERR_UNAUTHORIZED_TOKEN}, status=401)
+            return
+        proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
+        reason = str(payload.get("reason") or _REASON_MOBILE_REJECTED).strip()
+        if not proposal_id:
+            self._send_delegate_reply(envelope_id, sender, False, {"error": "proposal rejection requires proposal_id"}, status=400)
+            return
+        status_code, resp_data = self._reject_proposal_flow(proposal_id, reason)
+        self._send_delegate_reply(envelope_id, sender, bool(resp_data.get("ok")), resp_data, status=status_code)
+
     def _handle_delegate(self, body: Dict[str, Any]):
         if body.get("v") != 1 or body.get("to") != "autonomous-triad":
             self._send_json(400, {"error": "envelope is not addressed to autonomous-triad"})
@@ -857,233 +967,107 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         # When TRIAD_SERVER_TOKEN is configured, every delegated action needs the bearer
         # (including ping/classify/approval_contract). Exocortex always sends it.
         if SERVER_TOKEN and not self._is_authorized():
-            self._send_json(401, {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-                "ok": False,
-                "error": _ERR_UNAUTHORIZED_TOKEN,
-            })
+            self._send_delegate_reply(envelope_id, sender, False, {"error": _ERR_UNAUTHORIZED_TOKEN}, status=401)
             return
 
         if action == "ping":
-            self._send_json(200, {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-                "ok": True,
-                "result": {
-                    "status": "ok",
-                    "service": "autonomous-triad",
-                    "node": "autonomous-triad",
-                    "host": "lubuntu",
-                    "action": "ping"
-                }
-            })
+            self._send_delegate_reply(envelope_id, sender, True, {"result": {
+                "status": "ok",
+                "service": "autonomous-triad",
+                "node": "autonomous-triad",
+                "host": "lubuntu",
+                "action": "ping",
+            }})
             return
-
         if action == "classify":
-            raw_text = str(payload.get("text") or payload.get("prompt") or "").strip()
-            effective_text = raw_text or "status"
-            context = str(payload.get("context") or "")
-            diff = str(payload.get("diff") or "")
-            classification = classify_intent(effective_text, context=context, diff=diff)
-            risk_level, approval_required, risk_reasons = _evaluate_action_risk(classification, effective_text, context, diff)
-            # Advisory classification: requires_biometric guides clients to solicit local
-            # biometric authentication before submitting approval for high-risk / device-actuation actions.
-            reasons_set = {str(r) for r in (risk_reasons if isinstance(risk_reasons, (list, tuple, set)) else [risk_reasons])}
-            requires_biometric = (risk_level == "high") or ("device_actuation" in reasons_set)
-            res_dict = {
-                "intent": classification.intent,
-                "mode": getattr(classification, "suggested_mode", None),
-                "confidence": classification.confidence,
-                "reason": classification.reason,
-                "suggested_engine": classification.suggested_engine,
-                "suggested_mode": classification.suggested_mode,
-                "high_stakes": bool(getattr(classification, "high_stakes", True)),
-                "risk_level": risk_level,
-                "approval_required": approval_required,
-                "requires_biometric": requires_biometric,
-                "risk_reasons": risk_reasons,
-            }
-            if hasattr(classification, "__dict__"):
-                for k, v in classification.__dict__.items():
-                    if k not in res_dict and isinstance(v, (str, int, float, bool, type(None))):
-                        res_dict[k] = v
-
-            self._send_json(200, {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-                "ok": True,
-                "result": res_dict,
-            })
+            self._delegate_classify(envelope_id, sender, payload)
             return
-
         if action == "approval_contract":
-            # Exocortex forwardApprove probes this before sending a hashed approve.
-            self._send_json(200, {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-                "ok": True,
-                "result": {
-                    "approvalVersion": APPROVAL_VERSION,
-                    "enforcesPayloadHash": True,
-                    "service": "autonomous-triad",
-                },
-            })
+            self._send_delegate_reply(envelope_id, sender, True, {"result": {
+                "approvalVersion": APPROVAL_VERSION,
+                "enforcesPayloadHash": True,
+                "service": "autonomous-triad",
+            }})
             return
-
         if action == "approve":
-            if SERVER_TOKEN and not self._is_authorized():
-                self._send_json(401, {
-                    "v": 1,
-                    "inReplyTo": envelope_id,
-                    "from": "autonomous-triad",
-                    "to": sender,
-                    "ok": False,
-                    "error": _ERR_UNAUTHORIZED_TOKEN,
-                })
-                return
-            proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
-            nonce = str(payload.get("nonce") or payload.get("approval_nonce") or payload.get("approvalNonce") or "").strip()
-            reason = str(payload.get("reason") or _REASON_MOBILE_APPROVED).strip()
-            attestation = payload.get("biometric_attestation")
-            payload_hash = str(payload.get("payload_hash") or payload.get("payloadHash") or "").strip()
-            require_hash = bool(payload.get("require_payload_hash") or payload.get("requirePayloadHash"))
-            try:
-                approval_version = int(payload.get("approval_version") or payload.get("approvalVersion") or 0)
-            except (TypeError, ValueError):
-                approval_version = 0
-            if approval_version >= 2:
-                require_hash = True
-            if not proposal_id or not nonce:
-                self._send_json(400, {
-                    "v": 1,
-                    "inReplyTo": envelope_id,
-                    "from": "autonomous-triad",
-                    "to": sender,
-                    "ok": False,
-                    "error": "proposal approval requires proposal_id and nonce",
-                })
-                return
-            if require_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash):
-                self._send_json(400, {
-                    "v": 1,
-                    "inReplyTo": envelope_id,
-                    "from": "autonomous-triad",
-                    "to": sender,
-                    "ok": False,
-                    "error": "v2 approval requires payload_hash (64-char sha256 hex)",
-                })
-                return
-            status_code, resp_data = self._approve_proposal_flow(
-                proposal_id, nonce, reason, attestation,
-                payload_hash=payload_hash or None,
-                require_payload_hash=require_hash,
-            )
-            env_resp = {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-            }
-            env_resp.update(resp_data)
-            self._send_json(status_code, env_resp)
+            self._delegate_approve(envelope_id, sender, payload)
             return
-
         if action == "reject":
-            if SERVER_TOKEN and not self._is_authorized():
-                self._send_json(401, {
-                    "v": 1,
-                    "inReplyTo": envelope_id,
-                    "from": "autonomous-triad",
-                    "to": sender,
-                    "ok": False,
-                    "error": _ERR_UNAUTHORIZED_TOKEN,
-                })
-                return
-            proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
-            reason = str(payload.get("reason") or _REASON_MOBILE_REJECTED).strip()
-            if not proposal_id:
-                self._send_json(400, {
-                    "v": 1,
-                    "inReplyTo": envelope_id,
-                    "from": "autonomous-triad",
-                    "to": sender,
-                    "ok": False,
-                    "error": "proposal rejection requires proposal_id",
-                })
-                return
-            status_code, resp_data = self._reject_proposal_flow(proposal_id, reason)
-            env_resp = {
-                "v": 1,
-                "inReplyTo": envelope_id,
-                "from": "autonomous-triad",
-                "to": sender,
-            }
-            env_resp.update(resp_data)
-            self._send_json(status_code, env_resp)
+            self._delegate_reject(envelope_id, sender, payload)
             return
-
-        self._send_json(400, {
-            "v": 1,
-            "inReplyTo": envelope_id,
-            "from": "autonomous-triad",
-            "to": sender,
-            "ok": False,
-            "error": f"Unknown mishmash action: {action}"
-        })
+        self._send_delegate_reply(envelope_id, sender, False, {"error": f"Unknown mishmash action: {action}"}, status=400)
 
     _handle_mishmash_delegate = _handle_delegate
 
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
+    def _handle_delegate_post(self) -> None:
+        if not self._is_loopback():
+            self._send_json(403, {"error": "delegate is only accepted from this PC"})
+            return
+        body = self._read_json_body()
+        if body is None:
+            return
+        try:
+            self._handle_delegate(body)
+        except Exception as e:
+            self._send_json(500, {"error": f"Internal error: {e}"})
 
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
         if path == "/mishmash/delegate":
-            if not self._is_loopback():
-                self._send_json(403, {"error": "delegate is only accepted from this PC"})
-                return
-            body = self._read_json_body()
-            if body is None:
-                return
-            try:
-                self._handle_delegate(body)
-            except Exception as e:
-                self._send_json(500, {"error": f"Internal error: {e}"})
+            self._handle_delegate_post()
             return
 
-        if path not in ("/auto", "/review", "/action/approve", "/action/reject"):
+        handlers = {
+            "/auto": self._handle_auto,
+            "/review": self._handle_review,
+            "/action/approve": self._handle_action_approve,
+            "/action/reject": self._handle_action_reject,
+        }
+        handler = handlers.get(path)
+        if handler is None:
             self._send_json(404, {"error": "Not Found", "path": path})
             return
-        if path.startswith("/action/"):
-            if not self._require_auth(require_token_configured=True):
-                return
-        else:
-            if not self._require_auth():
-                return
+        if not self._require_auth(require_token_configured=path.startswith("/action/")):
+            return
 
         body = self._read_json_body()
         if body is None:
             return
-
         try:
-            if path == "/auto":
-                self._handle_auto(body)
-            elif path == "/review":
-                self._handle_review(body)
-            elif path == "/action/approve":
-                self._handle_action_approve(body)
-            elif path == "/action/reject":
-                self._handle_action_reject(body)
+            handler(body)
         except Exception as e:
             self._send_json(500, {"error": f"Internal error: {e}"})
+
+    @staticmethod
+    def _validate_approve_inputs(
+        proposal_id: str,
+        nonce: str,
+        biometric_attestation: Optional[str],
+        payload_hash: Optional[str],
+        require_payload_hash: bool,
+    ) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Validate proposal_id, nonce, payload_hash, and biometric_attestation."""
+        if not _ID_RE.fullmatch(proposal_id):
+            return 400, {"ok": False, "error": "Invalid proposal_id format (must be 1-128 chars alphanumeric/-/_)"}
+        if not _ID_RE.fullmatch(nonce):
+            return 400, {"ok": False, "error": "Invalid nonce format (must be 1-128 chars alphanumeric/-/_)"}
+        if require_payload_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash or ""):
+            return 400, {"ok": False, "error": "v2 approval requires payload_hash (64-char sha256 hex)"}
+        if payload_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash):
+            return 400, {"ok": False, "error": "Invalid payload_hash (must be 64-char sha256 hex)"}
+        if biometric_attestation is None:
+            return None
+        if not isinstance(biometric_attestation, str) or not biometric_attestation.strip():
+            return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
+        if len(biometric_attestation) > 4096:
+            return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
+        try:
+            att_bytes = biometric_attestation.encode("utf-8")
+        except UnicodeEncodeError:
+            return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
+        if len(att_bytes) > 4096:
+            return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
+        return None
 
     def _approve_proposal_flow(
         self,
@@ -1095,25 +1079,11 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         require_payload_hash: bool = False,
     ) -> Tuple[int, Dict[str, Any]]:
         """Validate format, execute upstream release via _registry_call, and construct standardized response."""
-        if not _ID_RE.fullmatch(proposal_id):
-            return 400, {"ok": False, "error": "Invalid proposal_id format (must be 1-128 chars alphanumeric/-/_)"}
-        if not _ID_RE.fullmatch(nonce):
-            return 400, {"ok": False, "error": "Invalid nonce format (must be 1-128 chars alphanumeric/-/_)"}
-        if require_payload_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash or ""):
-            return 400, {"ok": False, "error": "v2 approval requires payload_hash (64-char sha256 hex)"}
-        if payload_hash and not _PAYLOAD_HASH_RE.fullmatch(payload_hash):
-            return 400, {"ok": False, "error": "Invalid payload_hash (must be 64-char sha256 hex)"}
-        if biometric_attestation is not None:
-            if not isinstance(biometric_attestation, str) or not biometric_attestation.strip():
-                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
-            if len(biometric_attestation) > 4096:
-                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
-            try:
-                att_bytes = biometric_attestation.encode("utf-8")
-            except UnicodeEncodeError:
-                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
-            if len(att_bytes) > 4096:
-                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
+        validation_err = self._validate_approve_inputs(
+            proposal_id, nonce, biometric_attestation, payload_hash, require_payload_hash
+        )
+        if validation_err is not None:
+            return validation_err
 
         clean_reason = str(reason or _REASON_MOBILE_APPROVED)[:500]
 
@@ -1231,6 +1201,61 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "error": f"Upstream failed to confirm rejection ({call_status})",
         }
 
+    def _verify_and_read_patch(self, patch_file: str, patch_sha256: str) -> Tuple[Optional[bytes], Optional[Tuple[int, Dict[str, Any]]]]:
+        """Validate patch_file location and SHA256 digest; return (patch_bytes, err_response)."""
+        safe_patch = _safe_patch_path(patch_file)
+        if not safe_patch:
+            return None, (400, {"error": "Invalid patch_file: must be an existing file within allowed patch directory"})
+        if not patch_sha256:
+            return None, (400, {"error": "patch_sha256 required"})
+        try:
+            patch_bytes = safe_patch.read_bytes()
+        except Exception as e:
+            return None, (400, {"error": f"Failed reading patch file: {e}"})
+        actual_sha = hashlib.sha256(patch_bytes).hexdigest()
+        if not hmac.compare_digest(actual_sha.lower(), patch_sha256.lower()):
+            return None, (409, {
+                "status": "conflict",
+                "error": f"Patch SHA256 digest mismatch (expected {patch_sha256}, got {actual_sha})",
+            })
+        return patch_bytes, None
+
+    @staticmethod
+    def _run_git_apply(repo_dir: Path, patch_bytes: bytes, check_only: bool) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Run git apply (--check or actual) in repo_dir; return error response tuple on failure."""
+        cmd = ["git", "apply", "--whitespace=nowarn", "--", "-"]
+        if check_only:
+            cmd.insert(2, "--check")
+        action_label = "checking patch" if check_only else "applying patch"
+        conflict_err = "Patch does not apply cleanly to target repository" if check_only else "Failed applying patch to target repository"
+        try:
+            ret = subprocess.run(
+                cmd,
+                input=patch_bytes,
+                cwd=str(repo_dir),
+                env=clean_git_env(),
+                capture_output=True,
+                timeout=15,
+            )
+            if ret.returncode != 0:
+                err_detail = ret.stderr.decode("utf-8", errors="replace").strip() or ret.stdout.decode("utf-8", errors="replace").strip()
+                return 409, {"status": "conflict", "error": conflict_err, "details": err_detail}
+            return None
+        except Exception as e:
+            return 500, {"error": f"Failed {action_label}: {e}"}
+
+    def _apply_approved_patch(self, repo_dir: Path, patch_file: str, patch_sha256: str) -> Optional[Tuple[int, Dict[str, Any]]]:
+        """Verify and apply an approved patch file to repo_dir under repo lock."""
+        patch_bytes, err = self._verify_and_read_patch(patch_file, patch_sha256)
+        if err is not None:
+            return err
+        assert patch_bytes is not None
+        with _get_repo_lock(repo_dir):
+            check_err = self._run_git_apply(repo_dir, patch_bytes, check_only=True)
+            if check_err is not None:
+                return check_err
+            return self._run_git_apply(repo_dir, patch_bytes, check_only=False)
+
     def _handle_action_approve(self, body: Dict[str, Any]):
         reason = str(body.get("reason", _REASON_MOBILE_APPROVED))[:500]
         proposal_id = str(body.get("proposal_id") or body.get("proposalId") or "").strip()
@@ -1245,102 +1270,32 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             if not nonce:
                 self._send_json(400, {"error": "proposal approval requires nonce"})
                 return
-            attestation = body.get("biometric_attestation")
-            status_code, resp_data = self._approve_proposal_flow(proposal_id, nonce, reason, attestation)
+            status_code, resp_data = self._approve_proposal_flow(
+                proposal_id, nonce, reason, body.get("biometric_attestation")
+            )
             self._send_json(status_code, resp_data)
             return
 
         repo_arg = body.get("repo_path", "")
-
         try:
             repo_dir = _resolve_repo_path(repo_arg)
         except RepoNotAllowed as denied:
-            self._send_json(403, {
-                "error": "repo not in TRIAD_ALLOWED_REPOS",
-                "repo_path": denied.repo_path
-            })
+            self._send_json(403, {"error": "repo not in TRIAD_ALLOWED_REPOS", "repo_path": denied.repo_path})
             return
         if not repo_dir:
             self._send_json(400, {
                 "error": "Target repository path is not a valid git repository",
-                "repo_path": repo_arg or str(Path.cwd())
+                "repo_path": repo_arg or str(Path.cwd()),
             })
             return
 
         applied = False
         if patch_file:
-            safe_patch = _safe_patch_path(patch_file)
-            if not safe_patch:
-                self._send_json(400, {
-                    "error": "Invalid patch_file: must be an existing file within allowed patch directory"
-                })
+            patch_err = self._apply_approved_patch(repo_dir, patch_file, str(body.get("patch_sha256", "")).strip())
+            if patch_err is not None:
+                self._send_json(patch_err[0], patch_err[1])
                 return
-
-            patch_sha256 = str(body.get("patch_sha256", "")).strip()
-            if not patch_sha256:
-                self._send_json(400, {
-                    "error": "patch_sha256 required"
-                })
-                return
-
-            try:
-                patch_bytes = safe_patch.read_bytes()
-            except Exception as e:
-                self._send_json(400, {"error": f"Failed reading patch file: {e}"})
-                return
-
-            actual_sha = hashlib.sha256(patch_bytes).hexdigest()
-            if not hmac.compare_digest(actual_sha.lower(), patch_sha256.lower()):
-                self._send_json(409, {
-                    "status": "conflict",
-                    "error": f"Patch SHA256 digest mismatch (expected {patch_sha256}, got {actual_sha})"
-                })
-                return
-
-            repo_lock = _get_repo_lock(repo_dir)
-            with repo_lock:
-                try:
-                    ret_check = subprocess.run(
-                        ["git", "apply", "--check", "--whitespace=nowarn", "--", "-"],
-                        input=patch_bytes,
-                        cwd=str(repo_dir),
-                        env=clean_git_env(),
-                        capture_output=True,
-                        timeout=15
-                    )
-                    if ret_check.returncode != 0:
-                        err_detail = ret_check.stderr.decode("utf-8", errors="replace").strip() or ret_check.stdout.decode("utf-8", errors="replace").strip()
-                        self._send_json(409, {
-                            "status": "conflict",
-                            "error": "Patch does not apply cleanly to target repository",
-                            "details": err_detail
-                        })
-                        return
-                except Exception as e:
-                    self._send_json(500, {"error": f"Failed checking patch: {e}"})
-                    return
-
-                try:
-                    ret_apply = subprocess.run(
-                        ["git", "apply", "--whitespace=nowarn", "--", "-"],
-                        input=patch_bytes,
-                        cwd=str(repo_dir),
-                        env=clean_git_env(),
-                        capture_output=True,
-                        timeout=15
-                    )
-                    if ret_apply.returncode != 0:
-                        err_detail = ret_apply.stderr.decode("utf-8", errors="replace").strip() or ret_apply.stdout.decode("utf-8", errors="replace").strip()
-                        self._send_json(409, {
-                            "status": "conflict",
-                            "error": "Failed applying patch to target repository",
-                            "details": err_detail
-                        })
-                        return
-                    applied = True
-                except Exception as e:
-                    self._send_json(500, {"error": f"Failed applying patch: {e}"})
-                    return
+            applied = True
 
         self._send_json(200, {
             "status": "approved",
@@ -1405,39 +1360,21 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "result": result,
         })
 
-    def _execute_remote_intent(self, classification, prompt: str, context: str, diff: str) -> Any:
-        intent = classification.intent
-        engine = classification.suggested_engine
+    def _execute_advisor_query(self, engine: str, prompt: str, context: str, diff: str, mode: str) -> Dict[str, Any]:
+        """Run either competition council or single advisor query for remote intents."""
+        if engine == "competition":
+            session = query_competition_council(prompt, context=context, diff=diff, mode=mode)
+            return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
+        resp = query_configured_advisor("auto", prompt, context=context, diff=diff, mode=mode)
+        return {"response": resp}
 
-        if intent == "REVIEW":
-            if engine == "competition":
-                session = query_competition_council(prompt or _DEFAULT_REVIEW_PROMPT, context=context, diff=diff, mode="review_diff")
-                return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
-            resp = query_configured_advisor("auto", prompt or _DEFAULT_REVIEW_PROMPT, context=context, diff=diff, mode="review_diff")
-            return {"response": resp}
-
-        if intent in ("ARCHITECT", "GENERAL", "MICRO"):
-            if engine == "competition":
-                session = query_competition_council(prompt, context=context, mode="architect")
-                return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
-            if (intent == "MICRO" or engine in ("llama", "ollama", "local")) and is_port_open("127.0.0.1", local_llm_port(), timeout=0.3):
-                resp = query_configured_advisor("llama", prompt, context=context, mode="general")
-                return {"response": resp}
-            resp = query_configured_advisor("auto", prompt, context=context, mode="architect")
-            return {"response": resp}
-
-        if intent == "DEBUG":
-            if engine == "competition":
-                session = query_competition_council(prompt, context=context, mode="debug")
-                return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
-            resp = query_configured_advisor("auto", prompt, context=context, mode="debug")
-            return {"response": resp}
-
+    @staticmethod
+    def _execute_status_intent(intent: str, prompt: str) -> Dict[str, Any]:
+        """Handle DOCTOR, DEVICE, MEMORY, and fallback intents."""
         if intent == "DOCTOR":
             status = _subsystem_status()
             status["advisors"] = _public_advisors()
             return status
-
         if intent == "DEVICE":
             bridge_alive = is_port_open("127.0.0.1", PORT_HERMES_RELAY, timeout=0.5)
             return {
@@ -1446,15 +1383,28 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "status": "ready" if bridge_alive else "standby",
                 "message": "Android relay connected" if bridge_alive else "Dial phone app com.hermesandroid.bridge",
             }
-
         if intent == "MEMORY":
             return {
                 "pieces_os_online": is_port_open("127.0.0.1", PORT_PIECES_OS, timeout=0.5),
                 "mem0_configured": MEM0_SCRIPT.exists(),
                 "query": prompt,
             }
-
         return {"message": f"Intent {intent} received"}
+
+    def _execute_remote_intent(self, classification, prompt: str, context: str, diff: str) -> Any:
+        intent = classification.intent
+        engine = classification.suggested_engine
+
+        if intent == "REVIEW":
+            return self._execute_advisor_query(engine, prompt or _DEFAULT_REVIEW_PROMPT, context, diff, "review_diff")
+        if intent in ("ARCHITECT", "GENERAL", "MICRO"):
+            use_local = engine != "competition" and (intent == "MICRO" or engine in ("llama", "ollama", "local"))
+            if use_local and is_port_open("127.0.0.1", local_llm_port(), timeout=0.3):
+                return {"response": query_configured_advisor("llama", prompt, context=context, mode="general")}
+            return self._execute_advisor_query(engine, prompt, context, "", "architect")
+        if intent == "DEBUG":
+            return self._execute_advisor_query(engine, prompt, context, "", "debug")
+        return self._execute_status_intent(intent, prompt)
 
     def _handle_review(self, body: Dict[str, Any]):
         prompt = str(body.get("prompt", "")).strip() or _DEFAULT_REVIEW_PROMPT

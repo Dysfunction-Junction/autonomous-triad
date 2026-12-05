@@ -84,6 +84,26 @@ def get_repo_root(path: Union[str, Path] = ".", env: Optional[Dict[str, str]] = 
     return Path(res.stdout.strip()).resolve()
 
 
+def _apply_worktree_porcelain_line(current: Dict[str, Any], line: str) -> None:
+    """Apply a single non-empty git worktree list --porcelain line to current entry."""
+    if line.startswith("worktree "):
+        wt_path = line[len("worktree "):].strip()
+        current["worktree"] = Path(wt_path).resolve()
+        current["detached"] = False
+        current["bare"] = False
+        current["prunable"] = False
+    elif line.startswith("HEAD "):
+        current["head"] = line[len("HEAD "):].strip()
+    elif line.startswith("branch "):
+        current["branch"] = line[len("branch "):].strip()
+    elif line == "detached":
+        current["detached"] = True
+    elif line == "bare":
+        current["bare"] = True
+    elif line.startswith("prunable"):
+        current["prunable"] = True
+
+
 def list_worktrees(repo_path: Optional[Union[str, Path]] = None, env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """
     List all worktrees registered in the git repository using porcelain output.
@@ -100,30 +120,14 @@ def list_worktrees(repo_path: Optional[Union[str, Path]] = None, env: Optional[D
     worktrees = []
     current: Dict[str, Any] = {}
 
-    for line in res.stdout.splitlines():
-        line = line.strip()
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
         if not line:
             if current and "worktree" in current:
                 worktrees.append(current)
                 current = {}
             continue
-
-        if line.startswith("worktree "):
-            wt_path = line[len("worktree "):].strip()
-            current["worktree"] = Path(wt_path).resolve()
-            current["detached"] = False
-            current["bare"] = False
-            current["prunable"] = False
-        elif line.startswith("HEAD "):
-            current["head"] = line[len("HEAD "):].strip()
-        elif line.startswith("branch "):
-            current["branch"] = line[len("branch "):].strip()
-        elif line == "detached":
-            current["detached"] = True
-        elif line == "bare":
-            current["bare"] = True
-        elif line.startswith("prunable"):
-            current["prunable"] = True
+        _apply_worktree_porcelain_line(current, line)
 
     if current and "worktree" in current:
         worktrees.append(current)
@@ -388,6 +392,38 @@ def _resolve_dependency_symlink_target(src: Path, repo_root: Path) -> Tuple[Opti
     return None, False
 
 
+def _create_link_or_junction(target: Path, dst: Path, is_dir: bool, manifest: Optional[List[str]]) -> bool:
+    """Create a directory junction on Windows (with symlink fallback) or symlink on POSIX."""
+    if is_dir and os.name == "nt":
+        res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(target)], capture_output=True, text=True)
+        if res.returncode == 0:
+            if manifest is not None:
+                manifest.append(str(dst))
+            return True
+    try:
+        os.symlink(str(target), str(dst), target_is_directory=is_dir)
+        if manifest is not None:
+            manifest.append(str(dst))
+        return True
+    except Exception:
+        return False
+
+
+def _link_retargeted_entry(
+    dst: Path,
+    candidate_target: Path,
+    missing_label: str,
+    manifest: Optional[List[str]],
+    unresolved: Optional[List[str]],
+) -> bool:
+    """Link dst strictly to candidate_target if it exists, otherwise record unresolved."""
+    if candidate_target.exists() and _create_link_or_junction(candidate_target, dst, candidate_target.is_dir(), manifest):
+        return True
+    if unresolved is not None:
+        unresolved.append(missing_label)
+    return False
+
+
 def _link_dependency_entry(
     src: Path,
     dst: Path,
@@ -409,81 +445,61 @@ def _link_dependency_entry(
     rel_path, is_workspace_source = _resolve_dependency_symlink_target(src, repo_root)
 
     if is_workspace_source and rel_path is not None:
-        # Internal monorepo workspace package! Retarget strictly to candidate worktree
-        candidate_target = _lexical_clean_path(wt_root / rel_path)
-        if candidate_target.exists():
-            if candidate_target.is_dir() and os.name == "nt":
-                res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
-                if res.returncode == 0:
-                    if manifest is not None:
-                        manifest.append(str(dst))
-                    return True
-            try:
-                os.symlink(str(candidate_target), str(dst), target_is_directory=candidate_target.is_dir())
-                if manifest is not None:
-                    manifest.append(str(dst))
-                return True
-            except Exception:
-                pass
-        # Fail closed: internal workspace package target does not exist in candidate worktree (e.g. staged deletion),
-        # or symlink creation failed. NEVER fall through to linking parent source!
-        if unresolved is not None:
-            unresolved.append(f"{dst.name} -> missing workspace package {rel_path}")
-        return False
+        return _link_retargeted_entry(
+            dst, _lexical_clean_path(wt_root / rel_path),
+            f"{dst.name} -> missing workspace package {rel_path}", manifest, unresolved,
+        )
 
     if (not is_workspace_source) and rel_path is not None:
-        # Dependency-store target within node_modules (e.g. .pnpm/store/...)
-        candidate_target = _lexical_clean_path(wt_nm / rel_path)
-        if candidate_target.exists():
-            if candidate_target.is_dir() and os.name == "nt":
-                res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
-                if res.returncode == 0:
-                    if manifest is not None:
-                        manifest.append(str(dst))
-                    return True
-            try:
-                os.symlink(str(candidate_target), str(dst), target_is_directory=candidate_target.is_dir())
-                if manifest is not None:
-                    manifest.append(str(dst))
-                return True
-            except Exception:
-                pass
-        if unresolved is not None:
-            unresolved.append(f"{dst.name} -> missing dependency store target {rel_path}")
-        return False
+        return _link_retargeted_entry(
+            dst, _lexical_clean_path(wt_nm / rel_path),
+            f"{dst.name} -> missing dependency store target {rel_path}", manifest, unresolved,
+        )
 
-    # External dependency: create junction on Windows or symlink on POSIX
     if src.is_dir():
-        if os.name == "nt":
-            res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True)
-            if res.returncode == 0:
-                if manifest is not None:
-                    manifest.append(str(dst))
-                return True
-            try:
-                os.symlink(str(src), str(dst), target_is_directory=True)
-                if manifest is not None:
-                    manifest.append(str(dst))
-                return True
-            except Exception:
-                pass
-        else:
-            try:
-                os.symlink(str(src), str(dst), target_is_directory=True)
-                if manifest is not None:
-                    manifest.append(str(dst))
-                return True
-            except Exception:
-                pass
-    elif src.is_file():
+        return _create_link_or_junction(src, dst, True, manifest)
+    if src.is_file():
         try:
             shutil.copy2(str(src), str(dst))
             if manifest is not None:
                 manifest.append(str(dst))
             return True
         except Exception:
-            pass
+            return False
     return False
+
+
+def _provision_symlink_bin_entry(
+    src: Path,
+    dst: Path,
+    repo_root: Path,
+    wt_root: Path,
+    wt_nm: Path,
+    manifest: List[str],
+    unresolved: Optional[List[str]],
+) -> None:
+    """Provision a symlinked executable in node_modules/.bin."""
+    try:
+        rel_path, is_workspace_source = _resolve_dependency_symlink_target(src, repo_root)
+        if rel_path is not None:
+            base = wt_root if is_workspace_source else wt_nm
+            kind = "workspace package" if is_workspace_source else "store executable"
+            candidate_target = _lexical_clean_path(base / rel_path)
+            if candidate_target.exists():
+                os.symlink(str(candidate_target), str(dst))
+                manifest.append(str(dst))
+            elif unresolved is not None:
+                unresolved.append(f".bin/{dst.name} -> missing {kind} {rel_path}")
+            return
+        raw_target = os.readlink(str(src))
+        target_path = Path(raw_target)
+        if not target_path.is_absolute():
+            target_path = src.parent / target_path
+        os.symlink(str(_clean_path(target_path)), str(dst))
+        manifest.append(str(dst))
+    except Exception:
+        if unresolved is not None:
+            unresolved.append(f".bin/{dst.name}")
 
 
 def _provision_bin_entry(
@@ -500,43 +516,12 @@ def _provision_bin_entry(
         return
 
     if is_reparse_or_link(src):
-        try:
-            rel_path, is_workspace_source = _resolve_dependency_symlink_target(src, repo_root)
-            if is_workspace_source and rel_path is not None:
-                candidate_target = _lexical_clean_path(wt_root / rel_path)
-                if candidate_target.exists():
-                    os.symlink(str(candidate_target), str(dst))
-                    manifest.append(str(dst))
-                else:
-                    if unresolved is not None:
-                        unresolved.append(f".bin/{dst.name} -> missing workspace package {rel_path}")
-                return
-            elif (not is_workspace_source) and rel_path is not None:
-                candidate_target = _lexical_clean_path(wt_nm / rel_path)
-                if candidate_target.exists():
-                    os.symlink(str(candidate_target), str(dst))
-                    manifest.append(str(dst))
-                else:
-                    if unresolved is not None:
-                        unresolved.append(f".bin/{dst.name} -> missing store executable {rel_path}")
-                return
-            else:
-                raw_target = os.readlink(str(src))
-                target_path = Path(raw_target)
-                if not target_path.is_absolute():
-                    target_path = src.parent / target_path
-                abs_target = _clean_path(target_path)
-                os.symlink(str(abs_target), str(dst))
-                manifest.append(str(dst))
-        except Exception:
-            if unresolved is not None:
-                unresolved.append(f".bin/{dst.name}")
+        _provision_symlink_bin_entry(src, dst, repo_root, wt_root, wt_nm, manifest, unresolved)
         return
 
     # Regular file wrapper (.cmd, .ps1, shell script)
     try:
         content_b = src.read_bytes()
-        # If the script contains absolute references to repo_root, retarget them to wt_root
         parent_bytes = str(repo_root).encode("utf-8")
         wt_bytes = str(wt_root).encode("utf-8")
         if parent_bytes in content_b:
@@ -571,6 +556,30 @@ def _contains_workspace_symlink(d: Path, repo_root: Path) -> bool:
     return False
 
 
+def _compare_manifest_files(p_file: Path, w_file: Path, name: str) -> Tuple[bool, Optional[str]]:
+    """Compare an existing manifest/lockfile pair between parent and candidate worktree."""
+    if name == "package.json":
+        try:
+            p_data = json.loads(p_file.read_text(encoding="utf-8"))
+            w_data = json.loads(w_file.read_text(encoding="utf-8"))
+            dep_keys = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+            if {k: p_data.get(k) for k in dep_keys} != {k: w_data.get(k) for k in dep_keys}:
+                return False, "Candidate package.json dependencies differ from parent installation"
+            return True, None
+        except Exception:
+            if p_file.read_bytes().replace(b"\r\n", b"\n") != w_file.read_bytes().replace(b"\r\n", b"\n"):
+                return False, f"Candidate {name} differs from parent"
+            return True, None
+    p_raw = p_file.read_bytes()
+    w_raw = w_file.read_bytes()
+    if not name.endswith(".lockb"):
+        p_raw = p_raw.replace(b"\r\n", b"\n")
+        w_raw = w_raw.replace(b"\r\n", b"\n")
+    if p_raw != w_raw:
+        return False, f"Candidate lockfile {name} differs from parent installation"
+    return True, None
+
+
 def _check_dependency_graph_compatibility(parent_root: Path, wt_root: Path) -> Tuple[bool, Optional[str]]:
     """
     Verify that candidate worktree dependency manifests and lockfiles match the parent installation.
@@ -584,31 +593,10 @@ def _check_dependency_graph_compatibility(parent_root: Path, wt_root: Path) -> T
         p_file = parent_root / name
         w_file = wt_root / name
         if p_file.exists() and w_file.exists():
-            if name == "package.json":
-                try:
-                    p_data = json.loads(p_file.read_text(encoding="utf-8"))
-                    w_data = json.loads(w_file.read_text(encoding="utf-8"))
-                    dep_keys = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
-                    p_deps = {k: p_data.get(k) for k in dep_keys}
-                    w_deps = {k: w_data.get(k) for k in dep_keys}
-                    if p_deps != w_deps:
-                        return False, "Candidate package.json dependencies differ from parent installation"
-                except Exception:
-                    p_raw = p_file.read_bytes().replace(b"\r\n", b"\n")
-                    w_raw = w_file.read_bytes().replace(b"\r\n", b"\n")
-                    if p_raw != w_raw:
-                        return False, f"Candidate {name} differs from parent"
-            else:
-                p_raw = p_file.read_bytes()
-                w_raw = w_file.read_bytes()
-                if not name.endswith(".lockb"):
-                    p_raw = p_raw.replace(b"\r\n", b"\n")
-                    w_raw = w_raw.replace(b"\r\n", b"\n")
-                if p_raw != w_raw:
-                    return False, f"Candidate lockfile {name} differs from parent installation"
+            ok, reason = _compare_manifest_files(p_file, w_file, name)
+            if not ok:
+                return False, reason
         elif p_file.exists() != w_file.exists():
-            # A worktree created from HEAD does not contain uncommitted manifests.
-            # Only a manifest that is already in HEAD can be missing from that worktree.
             in_head = subprocess.run(
                 ["git", "-C", str(parent_root), "cat-file", "-e", f"HEAD:{name}"],
                 capture_output=True,
@@ -616,6 +604,42 @@ def _check_dependency_graph_compatibility(parent_root: Path, wt_root: Path) -> T
             if in_head or w_file.exists():
                 return False, f"Dependency manifest presence mismatch for {name}"
     return True, None
+
+
+def _provision_store_item(
+    item: Path,
+    dst_item: Path,
+    ctx_args: Tuple[Path, Path, Path, List[str], Optional[List[str]]],
+    pending_links: List[Tuple[Path, Path]],
+    depth: int,
+) -> int:
+    """Process one entry inside a dependency store directory."""
+    repo_root, wt_root, wt_nm, manifest, unresolved = ctx_args
+    if is_reparse_or_link(dst_item):
+        return 0
+    if is_reparse_or_link(item):
+        pending_links.append((item, dst_item))
+        return 0
+    if item.is_dir():
+        return _provision_store_directory(
+            item, dst_item, repo_root, wt_root, wt_nm, manifest,
+            pending_links=pending_links, unresolved=unresolved, depth=depth + 1,
+        )
+    if item.is_file() and _link_dependency_entry(item, dst_item, repo_root, wt_root, wt_nm, manifest, unresolved):
+        return 1
+    return 0
+
+
+def _ensure_dir_tracked(dst_dir: Path, manifest: List[str]) -> bool:
+    """Create dst_dir if missing and append it to manifest; return False if mkdir fails."""
+    if dst_dir.exists():
+        return True
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        manifest.append(str(dst_dir))
+        return True
+    except Exception:
+        return False
 
 
 def _provision_store_directory(
@@ -641,44 +665,169 @@ def _provision_store_directory(
     if is_top_level:
         pending_links = []
 
-    count = 0
-    dst_store_created = False
-    if not dst_store.exists():
-        try:
-            dst_store.mkdir(parents=True, exist_ok=True)
-            dst_store_created = True
-        except Exception:
-            return 0
+    if not _ensure_dir_tracked(dst_store, manifest):
+        return 0
 
+    count = 0
+    ctx_args = (repo_root, wt_root, wt_nm, manifest, unresolved)
     try:
         for item in src_store.iterdir():
-            dst_item = dst_store / item.name
-            if is_reparse_or_link(dst_item):
-                continue
-            if is_reparse_or_link(item):
-                pending_links.append((item, dst_item))
-            elif item.is_dir():
-                sub_count = _provision_store_directory(
-                    item, dst_item, repo_root, wt_root, wt_nm, manifest,
-                    pending_links=pending_links, unresolved=unresolved, depth=depth + 1
-                )
-                count += sub_count
-            elif item.is_file():
-                if _link_dependency_entry(item, dst_item, repo_root, wt_root, wt_nm, manifest, unresolved):
-                    count += 1
+            count += _provision_store_item(item, dst_store / item.name, ctx_args, pending_links, depth)
     except Exception:
         pass
 
-    if dst_store_created:
-        manifest.append(str(dst_store))
-
-    # Pass 2: At top-level, resolve all pending links once all store directories exist
     if is_top_level and pending_links:
         for src_item, dst_item in pending_links:
             if _link_dependency_entry(src_item, dst_item, repo_root, wt_root, wt_nm, manifest, unresolved):
                 count += 1
 
     return count
+
+
+def _categorize_node_modules(parent_nm: Path) -> Tuple[List[Path], List[Path], List[Path], Optional[Path]]:
+    """Partition parent node_modules entries into store_dirs, package_dirs, package_links, and bin_dir."""
+    store_dirs: List[Path] = []
+    package_dirs: List[Path] = []
+    package_links: List[Path] = []
+    bin_dir: Optional[Path] = None
+    for item in parent_nm.iterdir():
+        if item.name == ".bin":
+            bin_dir = item
+        elif item.is_dir() and not is_reparse_or_link(item):
+            if item.name.startswith("."):
+                store_dirs.append(item)
+            else:
+                package_dirs.append(item)
+        else:
+            package_links.append(item)
+    return store_dirs, package_dirs, package_links, bin_dir
+
+
+def _provision_scoped_dir(
+    item: Path,
+    root: Path,
+    wt: Path,
+    wt_nm: Path,
+    manifest: List[str],
+    unresolved: List[str],
+) -> int:
+    """Provision an @scope package directory inside worktree node_modules."""
+    wt_scope = wt_nm / item.name
+    if is_reparse_or_link(wt_scope):
+        return 0
+    wt_scope_created = False
+    if not wt_scope.exists():
+        try:
+            wt_scope.mkdir(parents=True, exist_ok=True)
+            wt_scope_created = True
+        except Exception:
+            return 0
+    count = 0
+    for sub_item in item.iterdir():
+        if _contains_workspace_symlink(sub_item, root):
+            count += _provision_store_directory(sub_item, wt_scope / sub_item.name, root, wt, wt_nm, manifest, unresolved=unresolved)
+        elif _link_dependency_entry(sub_item, wt_scope / sub_item.name, root, wt, wt_nm, manifest, unresolved):
+            count += 1
+    if wt_scope_created:
+        manifest.append(str(wt_scope))
+    return count
+
+
+def _provision_bin_directory(
+    bin_dir: Optional[Path],
+    root: Path,
+    wt: Path,
+    wt_nm: Path,
+    manifest: List[str],
+    unresolved: List[str],
+) -> None:
+    """Provision node_modules/.bin executables."""
+    if bin_dir is None or not bin_dir.is_dir():
+        return
+    wt_bin = wt_nm / ".bin"
+    if is_reparse_or_link(wt_bin):
+        return
+    wt_bin_created = False
+    if not wt_bin.exists():
+        try:
+            wt_bin.mkdir(parents=True, exist_ok=True)
+            wt_bin_created = True
+        except Exception:
+            pass
+    for bin_item in bin_dir.iterdir():
+        _provision_bin_entry(bin_item, wt_bin / bin_item.name, root, wt, wt_nm, manifest, unresolved)
+    if wt_bin_created:
+        manifest.append(str(wt_bin))
+
+
+def _provision_package_item(
+    item: Path,
+    root: Path,
+    wt: Path,
+    wt_nm: Path,
+    manifest: List[str],
+    unresolved: List[str],
+) -> int:
+    """Provision a single package or @scope directory entry in worktree node_modules."""
+    if item.name.startswith("@"):
+        return _provision_scoped_dir(item, root, wt, wt_nm, manifest, unresolved)
+    if _contains_workspace_symlink(item, root):
+        return _provision_store_directory(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved=unresolved)
+    if _link_dependency_entry(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved):
+        return 1
+    return 0
+
+
+def _provision_parent_node_modules(
+    parent_nm: Path,
+    root: Path,
+    wt: Path,
+    wt_nm: Path,
+    manifest: List[str],
+    unresolved: List[str],
+) -> List[str]:
+    """Provision dependencies from parent_nm into wt_nm and report summary strings."""
+    provisioned: List[str] = []
+    if not (parent_nm.is_dir() and not is_reparse_or_link(parent_nm)):
+        return provisioned
+    if is_reparse_or_link(wt_nm):
+        print(f"[Triad Worktree Warning] Worktree node_modules is a reparse point or link: {wt_nm}", file=sys.stderr)
+        return provisioned
+
+    if not _ensure_dir_tracked(wt_nm, manifest):
+        return provisioned
+
+    count = 0
+    try:
+        store_dirs, package_dirs, package_links, bin_dir = _categorize_node_modules(parent_nm)
+        for store in store_dirs:
+            count += _provision_store_directory(store, wt_nm / store.name, root, wt, wt_nm, manifest, unresolved=unresolved)
+        for item in package_dirs:
+            count += _provision_package_item(item, root, wt, wt_nm, manifest, unresolved)
+        for item in package_links:
+            if _link_dependency_entry(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved):
+                count += 1
+        _provision_bin_directory(bin_dir, root, wt, wt_nm, manifest, unresolved)
+        if count > 0:
+            provisioned.append(f"node_modules ({count} isolated packages)")
+        _check_unresolved_links(wt, unresolved)
+    except Exception as e:
+        if isinstance(e, RuntimeError):
+            raise
+    return provisioned
+
+
+def _check_unresolved_links(wt: Path, unresolved: List[str]) -> None:
+    """Fail closed if required dependency store links are missing; warn otherwise."""
+    if not unresolved:
+        return
+    store_unresolved = [u for u in unresolved if "missing dependency store target" in u]
+    if store_unresolved:
+        err_msg = ", ".join(store_unresolved[:5])
+        print(f"❌ [Triad Worktree Error] Unresolved required dependency links in store: {err_msg}", file=sys.stderr)
+        deprovision_worktree_dependencies(wt)
+        raise RuntimeError(f"Failed to provision dependencies: unresolved required links: {err_msg}")
+    print(f"[Triad Worktree Warning] Unresolved dependency links in candidate tree: {', '.join(unresolved[:5])}", file=sys.stderr)
 
 
 def provision_worktree_dependencies(repo_root: Union[str, Path], worktree_path: Union[str, Path]) -> List[str]:
@@ -690,127 +839,18 @@ def provision_worktree_dependencies(repo_root: Union[str, Path], worktree_path: 
     Tracks all created entries in a manifest outside the candidate tree for safe, non-traversing deprovisioning.
     Provisions dependency stores (.pnpm) first, packages second, and executables (.bin) last.
     """
-    provisioned = []
     root = Path(repo_root).resolve()
     wt = Path(worktree_path).resolve()
 
-    # Check dependency graph compatibility between parent and candidate
     compat, reason = _check_dependency_graph_compatibility(root, wt)
     if not compat:
         print(f"\n❌ [Triad Worktree Error] Cannot reuse parent dependencies: {reason}", file=sys.stderr)
         raise RuntimeError(f"Dependency graph mismatch: {reason}. Run package manager install to update dependencies.")
 
-    parent_nm = root / "node_modules"
-    wt_nm = wt / "node_modules"
     manifest: List[str] = []
     unresolved: List[str] = []
+    provisioned = _provision_parent_node_modules(root / "node_modules", root, wt, wt / "node_modules", manifest, unresolved)
 
-    if parent_nm.is_dir() and not is_reparse_or_link(parent_nm):
-        # Reject if destination node_modules is already a reparse point or symlink
-        if is_reparse_or_link(wt_nm):
-            print(f"[Triad Worktree Warning] Worktree node_modules is a reparse point or link: {wt_nm}", file=sys.stderr)
-            return provisioned
-
-        wt_nm_created = False
-        if not wt_nm.exists():
-            try:
-                wt_nm.mkdir(parents=True, exist_ok=True)
-                wt_nm_created = True
-            except Exception:
-                return provisioned
-
-        count = 0
-        try:
-            # Categorize parent node_modules entries
-            items = list(parent_nm.iterdir())
-            store_dirs: List[Path] = []
-            package_dirs: List[Path] = []
-            package_links: List[Path] = []
-            bin_dir: Optional[Path] = None
-
-            for item in items:
-                if item.name == ".bin":
-                    bin_dir = item
-                elif item.name.startswith(".") and item.is_dir() and not is_reparse_or_link(item):
-                    # Dependency stores like .pnpm, .store, etc.
-                    store_dirs.append(item)
-                elif item.name.startswith("@") and item.is_dir() and not is_reparse_or_link(item):
-                    package_dirs.append(item)
-                elif item.is_dir() and not is_reparse_or_link(item):
-                    package_dirs.append(item)
-                else:
-                    package_links.append(item)
-
-            # Phase 1: Provision dependency stores first (.pnpm, etc.)
-            for store in store_dirs:
-                dst_store = wt_nm / store.name
-                count += _provision_store_directory(store, dst_store, root, wt, wt_nm, manifest, unresolved=unresolved)
-
-            # Phase 2: Provision package directories and scope directories
-            for item in package_dirs:
-                if item.name.startswith("@"):
-                    wt_scope = wt_nm / item.name
-                    if is_reparse_or_link(wt_scope):
-                        continue
-                    wt_scope_created = False
-                    if not wt_scope.exists():
-                        try:
-                            wt_scope.mkdir(parents=True, exist_ok=True)
-                            wt_scope_created = True
-                        except Exception:
-                            continue
-                    for sub_item in item.iterdir():
-                        if _contains_workspace_symlink(sub_item, root):
-                            count += _provision_store_directory(sub_item, wt_scope / sub_item.name, root, wt, wt_nm, manifest, unresolved=unresolved)
-                        elif _link_dependency_entry(sub_item, wt_scope / sub_item.name, root, wt, wt_nm, manifest, unresolved):
-                            count += 1
-                    if wt_scope_created:
-                        manifest.append(str(wt_scope))
-                else:
-                    if _contains_workspace_symlink(item, root):
-                        count += _provision_store_directory(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved=unresolved)
-                    elif _link_dependency_entry(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved):
-                        count += 1
-
-            # Phase 3: Provision package-level symlinks / files
-            for item in package_links:
-                if _link_dependency_entry(item, wt_nm / item.name, root, wt, wt_nm, manifest, unresolved):
-                    count += 1
-
-            # Phase 4: Provision executables (.bin) last
-            if bin_dir is not None and bin_dir.is_dir():
-                wt_bin = wt_nm / ".bin"
-                if not is_reparse_or_link(wt_bin):
-                    wt_bin_created = False
-                    if not wt_bin.exists():
-                        try:
-                            wt_bin.mkdir(parents=True, exist_ok=True)
-                            wt_bin_created = True
-                        except Exception:
-                            pass
-                    for bin_item in bin_dir.iterdir():
-                        _provision_bin_entry(bin_item, wt_bin / bin_item.name, root, wt, wt_nm, manifest, unresolved)
-                    if wt_bin_created:
-                        manifest.append(str(wt_bin))
-
-            if wt_nm_created:
-                manifest.append(str(wt_nm))
-            if count > 0:
-                provisioned.append(f"node_modules ({count} isolated packages)")
-            if unresolved:
-                store_unresolved = [u for u in unresolved if "missing dependency store target" in u]
-                if store_unresolved:
-                    err_msg = ", ".join(store_unresolved[:5])
-                    print(f"❌ [Triad Worktree Error] Unresolved required dependency links in store: {err_msg}", file=sys.stderr)
-                    deprovision_worktree_dependencies(wt)
-                    raise RuntimeError(f"Failed to provision dependencies: unresolved required links: {err_msg}")
-                else:
-                    print(f"[Triad Worktree Warning] Unresolved dependency links in candidate tree: {', '.join(unresolved[:5])}", file=sys.stderr)
-        except Exception as e:
-            if isinstance(e, RuntimeError):
-                raise
-
-    # Persist tracking manifest OUTSIDE the worktree checkout
     if manifest:
         try:
             manifest_file = _get_provisioned_manifest_path(wt)
@@ -835,6 +875,61 @@ def _lexical_clean_path(p: Union[str, Path]) -> Path:
     return Path(s)
 
 
+def _read_deprovision_entries(target_manifest: Path, clean_wt: Path) -> List[str]:
+    """Parse and validate provisioned manifest schema and worktree ownership."""
+    raw_data = json.loads(target_manifest.read_text(encoding="utf-8"))
+    if isinstance(raw_data, list):
+        return raw_data
+    if isinstance(raw_data, dict) and raw_data.get("version") == 1 and isinstance(raw_data.get("entries"), list):
+        stored_wt = raw_data.get("worktree")
+        if stored_wt and _lexical_clean_path(stored_wt) != clean_wt:
+            return []
+        return raw_data["entries"]
+    return []
+
+
+def _remove_deprovision_target(safe_target: Path) -> None:
+    """Unlink a validated junction/symlink/file or empty directory inside worktree."""
+    if is_reparse_or_link(safe_target):
+        if os.name == "nt" and safe_target.is_dir():
+            safe_target.rmdir()
+        else:
+            safe_target.unlink(missing_ok=True)
+        if is_reparse_or_link(safe_target):
+            raise OSError(f"Failed to remove dependency link {safe_target}; refusing to continue teardown")
+        return
+    if safe_target.is_file():
+        safe_target.unlink(missing_ok=True)
+        return
+    if safe_target.is_dir():
+        try:
+            safe_target.rmdir()
+        except OSError:
+            if is_reparse_or_link(safe_target):
+                raise
+
+
+def _find_deprovision_manifest(wt: Path) -> Optional[Path]:
+    """Locate the provisioned dependency manifest file if one exists."""
+    manifest_file = _get_provisioned_manifest_path(wt)
+    if manifest_file.exists():
+        return manifest_file
+    old_manifest_file = wt / ".triad_provisioned_manifest.json"
+    if old_manifest_file.exists():
+        return old_manifest_file
+    return None
+
+
+def _is_lexically_contained(target: Path, clean_wt: Path, clean_nm: Path) -> bool:
+    """Return True if target is within node_modules and has no linked ancestor inside clean_wt."""
+    if target != clean_nm and clean_nm not in target.parents:
+        return False
+    parent = target.parent
+    while parent != clean_wt and not is_reparse_or_link(parent):
+        parent = parent.parent
+    return parent == clean_wt
+
+
 def deprovision_worktree_dependencies(worktree_path: Union[str, Path]) -> None:
     """
     Safely unlink provisioned dependency junctions/symlinks before worktree teardown.
@@ -846,72 +941,21 @@ def deprovision_worktree_dependencies(worktree_path: Union[str, Path]) -> None:
     clean_wt = _lexical_clean_path(wt)
     clean_nm = _lexical_clean_path(wt / "node_modules")
 
-    # Locate manifest outside checkout
-    manifest_file = _get_provisioned_manifest_path(wt)
-    old_manifest_file = wt / ".triad_provisioned_manifest.json"
+    target_manifest = _find_deprovision_manifest(wt)
+    if target_manifest is None:
+        return
 
-    if manifest_file.exists():
-        target_manifest = manifest_file
-    elif old_manifest_file.exists():
-        target_manifest = old_manifest_file
-    else:
-        target_manifest = None
+    entries = _read_deprovision_entries(target_manifest, clean_wt)
+    candidates = {_lexical_clean_path(entry) for entry in entries if isinstance(entry, str)}
+    for target in sorted(candidates, key=lambda path: len(path.parts), reverse=True):
+        if not _is_lexically_contained(target, clean_wt, clean_nm):
+            continue
+        real_parent = target.parent.resolve()
+        if not real_parent.is_relative_to(wt):
+            raise OSError(f"Dependency parent escaped the worktree during cleanup: {target.parent}")
+        _remove_deprovision_target(real_parent / target.name)
 
-    if target_manifest and target_manifest.exists():
-        # Failures here are deliberately NOT swallowed: callers (e.g. WarmWorktreePool._reset_worktree)
-        # run `git clean -ffdx` afterwards and must not do so while a dependency junction may remain.
-        raw_data = json.loads(target_manifest.read_text(encoding="utf-8"))
-        entries: List[str] = []
-        if isinstance(raw_data, dict):
-            # Validate schema
-            if raw_data.get("version") == 1 and isinstance(raw_data.get("entries"), list):
-                stored_wt = raw_data.get("worktree")
-                if stored_wt and _lexical_clean_path(stored_wt) != clean_wt:
-                    # Manifest worktree mismatch: untrusted manifest, abort processing it
-                    entries = []
-                else:
-                    entries = raw_data["entries"]
-        elif isinstance(raw_data, list):
-            entries = raw_data
-
-        candidates = {
-            _lexical_clean_path(entry)
-            for entry in entries
-            if isinstance(entry, str)
-        }
-        for target in sorted(candidates, key=lambda path: len(path.parts), reverse=True):
-            if target != clean_nm and clean_nm not in target.parents:
-                continue
-
-            parent = target.parent
-            while parent != clean_wt and not is_reparse_or_link(parent):
-                parent = parent.parent
-            if parent != clean_wt:
-                continue
-
-            real_parent = target.parent.resolve()
-            if not real_parent.is_relative_to(wt):
-                raise OSError(f"Dependency parent escaped the worktree during cleanup: {target.parent}")
-            safe_target = real_parent / target.name
-
-            if is_reparse_or_link(safe_target):
-                if os.name == "nt" and safe_target.is_dir():
-                    safe_target.rmdir()
-                else:
-                    safe_target.unlink(missing_ok=True)
-                if is_reparse_or_link(safe_target):
-                    raise OSError(f"Failed to remove dependency link {safe_target}; refusing to continue teardown")
-            elif safe_target.is_file():
-                safe_target.unlink(missing_ok=True)
-            elif safe_target.is_dir():
-                # Real directories can only be removed when empty.
-                try:
-                    safe_target.rmdir()
-                except OSError:
-                    if is_reparse_or_link(safe_target):
-                        raise
-
-        target_manifest.unlink(missing_ok=True)
+    target_manifest.unlink(missing_ok=True)
 
 
 _DEP_STORES = frozenset({"node_modules", "site-packages"})
@@ -963,6 +1007,52 @@ def _is_volatile_dir(rel_parts: Tuple[str, ...], d: str) -> bool:
     return False
 
 
+def _snapshot_dir_entries(parent_path: Path, rel_root: Path, dirs: List[str], snapshot: Dict[str, Tuple[int, int]]) -> None:
+    """Snapshot directory entries without following symlinks/junctions."""
+    for d in dirs.copy():
+        full_d = parent_path / d
+        try:
+            is_link = is_reparse_or_link(full_d)
+            if is_link and d in dirs:
+                dirs.remove(d)
+            st = full_d.stat(follow_symlinks=False)
+            if is_link:
+                sig = _link_sig(full_d)
+            elif stat.S_ISDIR(st.st_mode):
+                sig = (0, 0)
+            else:
+                sig = (st.st_size, st.st_mtime_ns)
+            snapshot[str(rel_root / d)] = sig
+        except (OSError, ValueError):
+            if d in dirs:
+                dirs.remove(d)
+
+
+def _snapshot_file_entries(parent_path: Path, rel_root: Path, files: List[str], snapshot: Dict[str, Tuple[int, int]]) -> None:
+    """Snapshot file entries without following symlinks/junctions."""
+    for f in files:
+        full_f = parent_path / f
+        try:
+            if is_reparse_or_link(full_f):
+                snapshot[str(rel_root / f)] = _link_sig(full_f)
+            else:
+                st = full_f.stat(follow_symlinks=False)
+                snapshot[str(rel_root / f)] = (st.st_size, st.st_mtime_ns)
+        except (OSError, ValueError):
+            pass
+
+
+def _record_walk_errors(p: Path, walk_errors: List[OSError], snapshot: Dict[str, Tuple[int, int]]) -> None:
+    """Record os.walk errors into the directory snapshot."""
+    for err in walk_errors:
+        err_path = str(err.filename or err)
+        try:
+            rel_err = str(Path(err_path).relative_to(p))
+        except Exception:
+            rel_err = Path(err_path).name or str(err_path)
+        snapshot[f"<walk-error>:{rel_err}"] = (-1, -1)
+
+
 def capture_directory_snapshot(dir_path: Union[str, Path]) -> Optional[Dict[str, Tuple[int, int]]]:
     """
     Recursively snapshot a directory tree's files and subdirectories (size, mtime_ns),
@@ -975,10 +1065,7 @@ def capture_directory_snapshot(dir_path: Union[str, Path]) -> Optional[Dict[str,
         return None
 
     snapshot: Dict[str, Tuple[int, int]] = {}
-    walk_errors: List[str] = []
-
-    def _on_walk_error(err: OSError) -> None:
-        walk_errors.append(str(err.filename or err))
+    walk_errors: List[OSError] = []
 
     try:
         try:
@@ -987,45 +1074,14 @@ def capture_directory_snapshot(dir_path: Union[str, Path]) -> Optional[Dict[str,
         except (OSError, ValueError):
             pass
 
-        for root, dirs, files in os.walk(p, followlinks=False, onerror=_on_walk_error):
+        for root, dirs, files in os.walk(p, followlinks=False, onerror=walk_errors.append):
             parent_path = Path(root)
             rel_root = parent_path.relative_to(p)
             rel_parts = tuple(x.lower() for x in (p.name, *rel_root.parts))
             dirs[:] = [d for d in dirs if not _is_volatile_dir(rel_parts, d)]
-            for d in dirs.copy():
-                full_d = parent_path / d
-                try:
-                    is_link = is_reparse_or_link(full_d)
-                    if is_link and d in dirs:
-                        dirs.remove(d)
-                    st = full_d.stat(follow_symlinks=False)
-                    if is_link:
-                        sig = _link_sig(full_d)
-                    elif stat.S_ISDIR(st.st_mode):
-                        sig = (0, 0)
-                    else:
-                        sig = (st.st_size, st.st_mtime_ns)
-                    snapshot[str(rel_root / d)] = sig
-                except (OSError, ValueError):
-                    if d in dirs:
-                        dirs.remove(d)
-            for f in files:
-                full_f = parent_path / f
-                try:
-                    is_link = is_reparse_or_link(full_f)
-                    if is_link:
-                        snapshot[str(rel_root / f)] = _link_sig(full_f)
-                    else:
-                        st = full_f.stat(follow_symlinks=False)
-                        snapshot[str(rel_root / f)] = (st.st_size, st.st_mtime_ns)
-                except (OSError, ValueError):
-                    pass
-        for err_path in walk_errors:
-            try:
-                rel_err = str(Path(err_path).relative_to(p))
-            except Exception:
-                rel_err = Path(err_path).name or str(err_path)
-            snapshot[f"<walk-error>:{rel_err}"] = (-1, -1)
+            _snapshot_dir_entries(parent_path, rel_root, dirs, snapshot)
+            _snapshot_file_entries(parent_path, rel_root, files, snapshot)
+        _record_walk_errors(p, walk_errors, snapshot)
     except (OSError, ValueError):
         return {"<scan-failed>": (-1, -1)}
     return snapshot
@@ -1064,6 +1120,68 @@ def _is_managed_worktree_path(
     return bool(rel.parts) and rel.parts[0].lower().startswith(TRIAD_WORKTREE_DIR_PREFIX)
 
 
+def _resolve_main_repo_for_removal(
+    wt_path: Path,
+    repo_path: Optional[Union[str, Path]],
+    env: Optional[Dict[str, str]],
+) -> Optional[Path]:
+    """Resolve the owning main repository path for safe worktree removal."""
+    main_repo = Path(repo_path).resolve() if repo_path else _discover_repo_from_worktree(wt_path)
+    if main_repo:
+        return main_repo
+    try:
+        return get_repo_root(".", env=env)
+    except Exception:
+        return None
+
+
+def _is_main_repo_or_ancestor(wt_path: Path, main_repo: Optional[Path]) -> bool:
+    """Return True if wt_path is a standalone repo, main_repo itself, or an ancestor of main_repo."""
+    if (wt_path / ".git").is_dir():
+        return True
+    if main_repo is None:
+        return False
+    main_resolved = Path(main_repo).resolve()
+    norm_wt = os.path.normcase(str(wt_path))
+    return any(os.path.normcase(str(p)) == norm_wt for p in (main_resolved, *main_resolved.parents))
+
+
+def _evict_cwd_from_worktree(wt_path: Path, main_repo: Optional[Path]) -> None:
+    """Move process CWD out of wt_path on Windows to avoid directory lock errors."""
+    try:
+        current_cwd = Path.cwd().resolve()
+        if current_cwd == wt_path or wt_path in current_cwd.parents:
+            safe_cwd = main_repo if (main_repo and main_repo.exists()) else Path(tempfile.gettempdir())
+            os.chdir(safe_cwd)
+    except Exception:
+        pass
+
+
+def _rmtree_with_retries(wt_path: Path, retries: int, retry_delay: float) -> None:
+    """Recursively delete wt_path with read-only handler and backoff retries."""
+    for attempt in range(retries):
+        try:
+            gc.collect()
+            shutil.rmtree(wt_path, onerror=_remove_readonly)
+            return
+        except Exception:
+            if attempt < retries - 1:
+                time.sleep(retry_delay * (attempt + 1))
+
+
+def _remove_worktree_graceful(wt_path: Path, main_repo: Optional[Path], env: Optional[Dict[str, str]], run_env: Dict[str, str]) -> bool:
+    """Remove a clean worktree without force; return False if git refuses removal."""
+    if not (main_repo and main_repo.exists()):
+        return False
+    cmd = ["git", "-C", str(main_repo), "worktree", "remove", str(wt_path)]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env)
+    if res.returncode != 0:
+        return False
+    deprovision_worktree_dependencies(wt_path)
+    prune_worktrees(main_repo, env=env)
+    return True
+
+
 def remove_worktree(
     worktree_path: Union[str, Path],
     force: bool = True,
@@ -1087,83 +1205,31 @@ def remove_worktree(
         bool: True if worktree was successfully removed and unlinked.
     """
     wt_path = Path(worktree_path).resolve()
+    main_repo = _resolve_main_repo_for_removal(wt_path, repo_path, env)
 
-    # Determine main repository path
-    main_repo = Path(repo_path).resolve() if repo_path else _discover_repo_from_worktree(wt_path)
-    if not main_repo:
-        try:
-            main_repo = get_repo_root(".", env=env)
-        except Exception:
-            main_repo = None
-
-    # Never destroy a main working tree / standalone repository (its .git is a directory),
-    # the registered main repo itself, or any ancestor of it. The rmtree fallback below would
-    # otherwise wipe the whole repository, including its object database.
-    if (wt_path / ".git").is_dir():
+    if _is_main_repo_or_ancestor(wt_path, main_repo):
         return False
-    if main_repo is not None:
-        main_resolved = Path(main_repo).resolve()
-        norm_wt = os.path.normcase(str(wt_path))
-        if any(os.path.normcase(str(p)) == norm_wt for p in (main_resolved, *main_resolved.parents)):
-            return False
 
-    # Protect against locked CWD on Windows
-    try:
-        current_cwd = Path.cwd().resolve()
-        if current_cwd == wt_path or wt_path in current_cwd.parents:
-            safe_cwd = main_repo if (main_repo and main_repo.exists()) else Path(tempfile.gettempdir())
-            os.chdir(safe_cwd)
-    except Exception:
-        pass
-
-    # Collect garbage to release any unclosed file handles in Python
+    _evict_cwd_from_worktree(wt_path, main_repo)
     gc.collect()
-
     run_env = clean_git_env(base_env=env) if env is not None else clean_git_env()
 
     if not force:
-        # Check if git allows worktree removal before any deprovisioning or deleting
-        if main_repo and main_repo.exists():
-            cmd = ["git", "-C", str(main_repo), "worktree", "remove", str(wt_path)]
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env)
-            if res.returncode != 0:
-                # Git refused removal (worktree contains untracked or modified files)
-                # Retain worktree and preserve dependencies intact!
-                return False
-            # Git successfully removed worktree
-            deprovision_worktree_dependencies(wt_path)
-            prune_worktrees(main_repo, env=env)
-            return True
-        else:
-            return False
+        return _remove_worktree_graceful(wt_path, main_repo, env, run_env)
 
-    # Force removal is destructive (rmtree fallback). Only act on directories git knows as a
-    # worktree of the owning repo, or that live under the triad worktree root. Anything else is
-    # refused untouched, so a mistyped/hostile path can never be wiped.
     if wt_path.exists() and not _is_managed_worktree_path(wt_path, main_repo, env):
         return False
 
-    # Force removal: Safely deprovision external dependency links before unlinking or deleting worktree
     deprovision_worktree_dependencies(wt_path)
 
-    # Execute git worktree remove --force
     if main_repo and main_repo.exists():
         cmd = ["git", "-C", str(main_repo), "worktree", "remove", "--force", str(wt_path)]
         subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env)
 
-    # If directory still persists on disk, recursively delete with read-only handler
     if wt_path.exists():
         deprovision_worktree_dependencies(wt_path)
-        for attempt in range(retries):
-            try:
-                gc.collect()
-                shutil.rmtree(wt_path, onerror=_remove_readonly)
-                break
-            except Exception:
-                if attempt < retries - 1:
-                    time.sleep(retry_delay * (attempt + 1))
+        _rmtree_with_retries(wt_path, retries, retry_delay)
 
-    # Prune git internal worktree tracking
     if main_repo and main_repo.exists():
         prune_worktrees(main_repo, env=env)
 
@@ -1315,12 +1381,8 @@ class WarmWorktreePool:
                 self._available.append(wt)
             self._cv.notify_all()
 
-    @contextmanager
-    def acquire(self, timeout: Optional[float] = None) -> Generator[Path, None, None]:
-        """
-        Acquire a warm, clean worktree from the pool.
-        Automatically resets and returns the worktree on context exit.
-        """
+    def _wait_and_claim_worktree(self, timeout: Optional[float]) -> Path:
+        """Wait for an available or creatable worktree slot under self._cv."""
         start_time = time.monotonic()
         with self._cv:
             while True:
@@ -1330,25 +1392,57 @@ class WarmWorktreePool:
                     wt = self._available.pop()
                     self._active_leases += 1
                     self._leased_worktrees.add(wt)
-                    break
+                    return wt
                 if len(self._all_worktrees) < self.max_workers:
                     wt = self._create_single_worktree()
                     self._all_worktrees.append(wt)
                     self._active_leases += 1
                     self._leased_worktrees.add(wt)
-                    break
-
+                    return wt
                 if timeout is not None:
-                    elapsed = time.monotonic() - start_time
-                    remaining = timeout - elapsed
-                    if remaining <= 0:
-                        raise TimeoutError("Timed out waiting for available worktree from pool")
-                    if not self._cv.wait(timeout=remaining):
+                    remaining = timeout - (time.monotonic() - start_time)
+                    if remaining <= 0 or not self._cv.wait(timeout=remaining):
                         raise TimeoutError("Timed out waiting for available worktree from pool")
                 else:
                     self._cv.wait()
 
-        active_wt = wt
+    def _retire_closed_lease(self, owned: set) -> None:
+        """Destroy worktrees owned by a lease when the pool is already closed."""
+        for path in owned:
+            try:
+                remove_worktree(path, force=True, repo_path=self.repo_root, env=self.env)
+            except Exception:
+                pass
+            if path in self._all_worktrees:
+                self._all_worktrees.remove(path)
+            if path in self._available:
+                self._available.remove(path)
+        if not self._leased_worktrees:
+            self._available.clear()
+            prune_worktrees(self.repo_root, env=self.env)
+
+    def _release_lease(self, active_wt: Path, return_wt: Optional[Path]) -> None:
+        """Release lease state and return or retire worktree paths under self._cv."""
+        with self._cv:
+            self._active_leases -= 1
+            owned = {active_wt}
+            if return_wt is not None:
+                owned.add(return_wt)
+            for path in owned:
+                self._leased_worktrees.discard(path)
+            if self._closed:
+                self._retire_closed_lease(owned)
+            elif return_wt is not None and return_wt in self._all_worktrees and return_wt not in self._available:
+                self._available.append(return_wt)
+            self._cv.notify_all()
+
+    @contextmanager
+    def acquire(self, timeout: Optional[float] = None) -> Generator[Path, None, None]:
+        """
+        Acquire a warm, clean worktree from the pool.
+        Automatically resets and returns the worktree on context exit.
+        """
+        active_wt = self._wait_and_claim_worktree(timeout)
         usable = False
         try:
             active_wt = self._safe_reset_or_replace(active_wt)
@@ -1357,36 +1451,10 @@ class WarmWorktreePool:
         finally:
             return_wt = None
             try:
-                # A closed pool only needs the tree removed. Resetting here can
-                # raise and hide the caller's result.
                 if usable and not self._closed:
                     return_wt = self._safe_reset_or_replace(active_wt)
             finally:
-                with self._cv:
-                    self._active_leases -= 1
-                    # A failed return-reset replaces active_wt. Drop every path this lease owned,
-                    # otherwise the replacement stays marked leased while also sitting in _available.
-                    owned = {active_wt}
-                    if return_wt is not None:
-                        owned.add(return_wt)
-                    for path in owned:
-                        self._leased_worktrees.discard(path)
-                    if self._closed:
-                        for path in owned:
-                            try:
-                                remove_worktree(path, force=True, repo_path=self.repo_root, env=self.env)
-                            except Exception:
-                                pass
-                            if path in self._all_worktrees:
-                                self._all_worktrees.remove(path)
-                            if path in self._available:
-                                self._available.remove(path)
-                        if not self._leased_worktrees:
-                            self._available.clear()
-                            prune_worktrees(self.repo_root, env=self.env)
-                    elif return_wt is not None and return_wt in self._all_worktrees and return_wt not in self._available:
-                        self._available.append(return_wt)
-                    self._cv.notify_all()
+                self._release_lease(active_wt, return_wt)
 
     def _reset_worktree(self, wt: Path) -> None:
         """

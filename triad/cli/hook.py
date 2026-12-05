@@ -10,7 +10,7 @@ import shutil
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 try:
     from triad.worktree import get_repo_root
@@ -71,6 +71,64 @@ def _verify_destination_unmodified(
             raise RuntimeError(f"Concurrent modification detected on {hook_file}: content modified by concurrent process.")
 
 
+def _compute_backup_symlink_target(candidate: Path, source_hook: Path, link_target: str) -> str:
+    """Compute symlink target relative to candidate's parent directory when moved."""
+    if candidate.parent == source_hook.parent or os.path.isabs(link_target):
+        return link_target
+    abs_target = (source_hook.parent / link_target).resolve()
+    try:
+        return os.path.relpath(str(abs_target), str(candidate.parent))
+    except Exception:
+        return str(abs_target)
+
+
+def _try_symlink_backup(candidate: Path, source_hook: Path) -> str:
+    """Attempt symlink backup allocation. Returns 'ok', 'retry', or 'fallback'."""
+    try:
+        link_target = os.readlink(str(source_hook))
+        backup_target = _compute_backup_symlink_target(candidate, source_hook, link_target)
+        os.symlink(backup_target, str(candidate))
+        sidecar = candidate.parent / f"{candidate.name}{_TRIAD_LINK_TARGET_SUFFIX}"
+        try:
+            sidecar.write_text(link_target, encoding="utf-8")
+        except Exception:
+            pass
+        return "ok"
+    except FileExistsError:
+        return "retry"
+    except OSError:
+        return "fallback"
+
+
+def _write_regular_backup(
+    candidate: Path,
+    source_hook: Path,
+    cleaned_content: Optional[str],
+    orig_mode: Optional[int],
+) -> bool:
+    """Exclusively create regular backup file; returns False on FileExistsError."""
+    try:
+        fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if cleaned_content is not None:
+                f.write(cleaned_content.encode("utf-8"))
+            else:
+                with open(str(source_hook), "rb") as sf:
+                    shutil.copyfileobj(sf, f)
+        if orig_mode is not None:
+            try:
+                candidate.chmod(orig_mode)
+            except Exception:
+                pass
+        return True
+    except Exception:
+        candidate.unlink(missing_ok=True)
+        raise
+
+
 def _allocate_exclusive_backup(
     hooks_dir: Path,
     is_symlink: bool,
@@ -88,47 +146,637 @@ def _allocate_exclusive_backup(
         candidate = hooks_dir / candidate_name
         idx += 1
         if is_symlink:
-            try:
-                link_target = os.readlink(str(source_hook))
-                if candidate.parent != source_hook.parent and not os.path.isabs(link_target):
-                    abs_target = (source_hook.parent / link_target).resolve()
-                    try:
-                        backup_target = os.path.relpath(str(abs_target), str(candidate.parent))
-                    except Exception:
-                        backup_target = str(abs_target)
-                else:
-                    backup_target = link_target
-                os.symlink(backup_target, str(candidate))
-                sidecar = candidate.parent / f"{candidate.name}{_TRIAD_LINK_TARGET_SUFFIX}"
-                try:
-                    sidecar.write_text(link_target, encoding="utf-8")
-                except Exception:
-                    pass
+            sym_status = _try_symlink_backup(candidate, source_hook)
+            if sym_status == "ok":
                 return candidate
-            except FileExistsError:
+            if sym_status == "retry":
                 continue
-            except OSError:
+        if _write_regular_backup(candidate, source_hook, cleaned_content, orig_mode):
+            return candidate
+
+
+_LEGACY_PREFIX = "pre-commit.legacy"
+_TRIAD_BLOCK_RE = re.compile(
+    r"\n?# --- # Triad Autonomous Pre-Commit Gate Hook \[START\] ---.*?# --- # Triad Autonomous Pre-Commit Gate Hook \[END\] ---\n?",
+    re.DOTALL,
+)
+
+
+def _legacy_sort_key(p: Path):
+    """Sort legacy backup files numerically (pre-commit.legacy, .1, .2, ...)."""
+    suffix = p.name[len(_LEGACY_PREFIX):].lstrip(".")
+    if suffix.isdigit():
+        return int(suffix)
+    return 0 if not suffix else 999999
+
+
+def _find_link_target_sidecar(target_b: Path) -> Optional[Path]:
+    """Find saved symlink target sidecar file for a backup hook if present."""
+    for sc in (
+        target_b.parent / f"{target_b.name}{_TRIAD_LINK_TARGET_SUFFIX}",
+        target_b.parent / f".{target_b.name}{_TRIAD_LINK_TARGET_SUFFIX}",
+    ):
+        if sc.exists():
+            return sc
+    return None
+
+
+def _validate_link_sidecar(sidecar: Optional[Path], safe_parent: Path, backup_target: Path) -> None:
+    """Validate that a backup symlink sidecar matches the actual backup symlink target."""
+    if sidecar is None:
+        return
+    if sidecar.is_symlink() or not sidecar.is_file():
+        raise ValueError("Invalid hook backup sidecar")
+    saved_link = sidecar.read_text(encoding="utf-8")
+    if not saved_link or any(ord(ch) < 32 or ord(ch) == 127 for ch in saved_link):
+        raise ValueError("Invalid saved hook target")
+    if (safe_parent / saved_link).resolve() != backup_target:
+        raise ValueError("Saved hook target does not match the backup")
+
+
+def _restore_symlink_backup(target_b: Path, dest_hook: Path, safe_parent: Path, sidecar: Optional[Path]) -> None:
+    """Atomically restore a symlink backup hook and remove its backup + sidecar."""
+    backup_link = os.readlink(target_b)
+    backup_ref = target_b.parent / backup_link
+    backup_target = backup_ref.resolve()
+    orig_link = backup_link
+    _validate_link_sidecar(sidecar, safe_parent, backup_target)
+    if not os.path.isabs(backup_link) and safe_parent != target_b.parent.resolve():
+        try:
+            orig_link = os.path.relpath(backup_ref, safe_parent)
+        except ValueError:
+            orig_link = str(backup_ref)
+    tmp_symlink = safe_parent / f".tmp_hook_restore_{uuid.uuid4().hex[:8]}"
+    try:
+        os.symlink(orig_link, str(tmp_symlink))
+        os.replace(str(tmp_symlink), str(dest_hook))
+        target_b.unlink(missing_ok=True)
+        if sidecar is not None:
+            sidecar.unlink(missing_ok=True)
+    except Exception:
+        if tmp_symlink.is_symlink() or tmp_symlink.exists():
+            tmp_symlink.unlink(missing_ok=True)
+        raise
+
+
+def _restore_backup_file(target_b: Path, dest_hook: Path, is_b_symlink: bool, b_mode: Optional[int]) -> None:
+    """Restore a backed-up pre-commit hook (symlink or regular file) into dest_hook."""
+    safe_parent = dest_hook.parent.resolve()
+    sidecar = _find_link_target_sidecar(target_b)
+    if is_b_symlink or target_b.is_symlink():
+        _restore_symlink_backup(target_b, dest_hook, safe_parent, sidecar)
+        return
+    os.replace(str(target_b), str(dest_hook))
+    if b_mode is not None:
+        try:
+            dest_hook.chmod(b_mode)
+        except Exception:
+            pass
+    if sidecar and sidecar.exists():
+        sidecar.unlink(missing_ok=True)
+
+
+def _resolve_hook_context(te: Any) -> dict:
+    """Resolve repo root, target hook file, hooks dir, admin dir, and backup dir."""
+    try:
+        repo_root = _eng("get_repo_root", get_repo_root)(".")
+    except Exception as e:
+        print(f"[Triad Hook Error] Not inside a git repository: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    hook_file = te.resolve_target_hook_file(repo_root)
+    hooks_dir = hook_file.parent
+    common_git_dir = te.get_git_common_dir(repo_root)
+    try:
+        is_hooks_dir_in_git = bool(hooks_dir.resolve().relative_to(common_git_dir.resolve()))
+    except (ValueError, RuntimeError):
+        is_hooks_dir_in_git = (hooks_dir.resolve() == common_git_dir.resolve())
+
+    admin_dir = hooks_dir if is_hooks_dir_in_git else (common_git_dir / "hooks")
+    admin_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = hooks_dir if is_hooks_dir_in_git else admin_dir
+    return {
+        "hook_file": hook_file,
+        "hooks_dir": hooks_dir,
+        "admin_dir": admin_dir,
+        "backup_dir": backup_dir,
+        "is_hooks_dir_in_git": is_hooks_dir_in_git,
+    }
+
+
+def _snapshot_hook_for_install(hook_file: Path) -> dict:
+    """Snapshot existing hook state and bytes before install modification."""
+    exists = hook_file.is_symlink() or hook_file.exists()
+    is_symlink = hook_file.is_symlink()
+    orig_mode = None
+    orig_bytes = b""
+    initial_target = None
+    content = ""
+    if exists:
+        try:
+            orig_mode = hook_file.stat().st_mode
+        except Exception:
+            pass
+        if is_symlink:
+            try:
+                initial_target = os.readlink(str(hook_file))
+            except Exception:
                 pass
         try:
-            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            continue
+            orig_bytes = hook_file.read_bytes()
+            content = orig_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            content = ""
+        except Exception as e:
+            print(f"❌ [Triad Hook Error] Failed reading existing hook {hook_file}: {e}", file=sys.stderr)
+            sys.exit(1)
+    return {
+        "exists": exists,
+        "is_symlink": is_symlink,
+        "initial_target": initial_target,
+        "orig_mode": orig_mode,
+        "orig_bytes": orig_bytes,
+        "content": content,
+    }
+
+
+def _snapshot_hook_for_uninstall(hook_file: Path) -> dict:
+    """Snapshot existing hook state and bytes before uninstall modification."""
+    exists = hook_file.is_symlink() or hook_file.exists()
+    orig_mode = None
+    orig_bytes = b""
+    initial_target = None
+    content = ""
+    try:
+        orig_mode = hook_file.stat().st_mode
+    except Exception:
+        pass
+    is_symlink = hook_file.is_symlink()
+    if is_symlink:
         try:
-            with os.fdopen(fd, "wb") as f:
-                if cleaned_content is not None:
-                    f.write(cleaned_content.encode("utf-8"))
-                else:
-                    with open(str(source_hook), "rb") as sf:
-                        shutil.copyfileobj(sf, f)
-            if orig_mode is not None:
-                try:
-                    candidate.chmod(orig_mode)
-                except Exception:
-                    pass
-            return candidate
+            initial_target = os.readlink(str(hook_file))
         except Exception:
-            candidate.unlink(missing_ok=True)
-            raise
+            pass
+    try:
+        orig_bytes = hook_file.read_bytes()
+        content = orig_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        content = orig_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return {
+        "exists": exists,
+        "is_symlink": is_symlink,
+        "initial_target": initial_target,
+        "orig_mode": orig_mode,
+        "orig_bytes": orig_bytes,
+        "content": content,
+    }
+
+
+def _chmod_temp_hook(temp_hook: Path, mode_to_set: Optional[int], strict_chmod: bool, check_exec: bool) -> None:
+    """Apply permissions and verify executability on temporary hook file."""
+    if mode_to_set is not None:
+        try:
+            temp_hook.chmod(mode_to_set)
+        except Exception as e:
+            if strict_chmod and os.name != "nt":
+                raise RuntimeError(f"Failed to set executable permissions on hook: {e}")
+    if check_exec and os.name != "nt" and not os.access(temp_hook, os.X_OK):
+        raise RuntimeError(_ERR_HOOK_EXEC_PERM)
+
+
+def _unlink_quiet(path: Path) -> None:
+    """Remove path if it exists, ignoring cleanup errors."""
+    if path.exists():
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+def _atomic_write_hook(
+    hook_file: Path,
+    hooks_dir: Path,
+    payload: bytes,
+    mode_to_set: Optional[int],
+    snap: dict,
+    strict_chmod: bool = False,
+    check_exec: bool = False,
+    err_prefix: str = "Failed to install pre-commit hook",
+) -> None:
+    """Atomically write and replace hook_file after verifying no concurrent modifications."""
+    temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
+    try:
+        temp_hook.write_bytes(payload)
+        _chmod_temp_hook(temp_hook, mode_to_set, strict_chmod, check_exec)
+        _verify_destination_unmodified(
+            hook_file, snap["exists"], snap["is_symlink"], snap["initial_target"], snap["orig_bytes"]
+        )
+        os.replace(str(temp_hook), str(hook_file))
+    except Exception as e:
+        _unlink_quiet(temp_hook)
+        print(f"❌ [Triad Hook Error] {err_prefix}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _extract_backup_markers(content: str) -> Tuple[str, bool]:
+    """Extract owned backup name and active flag from existing Triad hook content."""
+    m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
+    backup_name = m_own.group(1).strip() if m_own else "none"
+    m_act = re.search(_RE_TRIAD_BACKUP_ACTIVE, content)
+    backup_active = (m_act.group(1).strip() == "1") if m_act else True
+    return backup_name, backup_active
+
+
+def _is_pre_commit_framework_content(content: str) -> bool:
+    """Return True if hook content was generated by the pre-commit framework."""
+    lower = content.lower()
+    return (
+        _PRE_COMMIT_GENERATED_MARKER in lower
+        or "https://pre-commit.com" in lower
+        or _PRE_COMMIT_COM_MARKER in lower
+    )
+
+
+def _install_inplace_hook(
+    te: Any,
+    ctx: dict,
+    snap: dict,
+    is_triad_hook: bool,
+    is_husky: bool,
+) -> None:
+    """Integrate Triad inline inside an existing compatible shell hook."""
+    hook_file = ctx["hook_file"]
+    backup_dir = ctx["backup_dir"]
+    content = snap["content"]
+    orig_mode = snap["orig_mode"]
+    if not is_triad_hook:
+        try:
+            backup_candidate = _allocate_exclusive_backup(
+                backup_dir,
+                is_symlink=hook_file.is_symlink(),
+                source_hook=hook_file,
+                orig_mode=orig_mode,
+            )
+            backup_name = backup_candidate.name
+            print(f"[Triad Hook] Existing third-party pre-commit hook backed up to {backup_candidate} and chained.")
+        except Exception as e:
+            print(f"❌ [Triad Hook Error] Failed backing up hook before in-place modification: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        backup_name, _ = _extract_backup_markers(content)
+
+    new_content = te._integrate_triad_into_hook(content, te._render_triad_hook_block(backup_name))
+    mode_to_set = (orig_mode | 0o755) if orig_mode is not None else 0o755
+    _atomic_write_hook(hook_file, ctx["hooks_dir"], new_content.encode("utf-8"), mode_to_set, snap)
+    desc = "integrated with Husky" if is_husky else "integrated in-place"
+    print(f"✓ Triad pre-commit hook installed successfully ({desc} at {hook_file})")
+
+
+def _prepare_replacement_backup(te: Any, args: Any, hook_file: Path, backup_dir: Path, snap: dict, is_triad_hook: bool) -> str:
+    """Back up an existing third-party hook (unless --force) and return backup_name."""
+    content = snap["content"]
+    if not snap["exists"] or is_triad_hook:
+        backup_name, _ = _extract_backup_markers(content)
+        return backup_name
+    if getattr(args, "force", False):
+        print("[Triad Hook] Overwriting existing hook without backup (--force specified).")
+        return "none"
+    try:
+        cleaned_body = (
+            te._unwrap_triad_user_body(content)
+            if (content and te.TRIAD_USER_WRAPPER_START in content)
+            else None
+        )
+        backup_candidate = _allocate_exclusive_backup(
+            backup_dir,
+            is_symlink=hook_file.is_symlink(),
+            source_hook=hook_file,
+            cleaned_content=cleaned_body if (cleaned_body is not None and cleaned_body != content) else None,
+            orig_mode=snap["orig_mode"],
+        )
+        print(f"[Triad Hook] Existing third-party pre-commit hook backed up to {backup_candidate} and chained.")
+        return backup_candidate.name
+    except Exception as e:
+        print(f"❌ [Triad Hook Error] Failed backing up hook before replacement: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _can_integrate_inplace(te: Any, hook_file: Path, snap: dict, is_pre_commit_framework: bool) -> Tuple[bool, bool]:
+    """Return (can_integrate_inplace, is_husky) for an existing hook."""
+    content = snap["content"]
+    first_line = content.splitlines()[0] if content.splitlines() else ""
+    is_symlink = snap["is_symlink"]
+    is_husky = not is_symlink and ("husky" in content.lower() or _HUSKY_DIRNAME in str(hook_file))
+    inline_under_sh = (is_husky and not first_line.startswith("#!")) or te._safe_to_inline_under_sh(first_line)
+    can_execute = te._is_hook_executable(snap["orig_mode"], is_husky=is_husky) or is_husky
+    eligible = (
+        not is_symlink
+        and not is_pre_commit_framework
+        and inline_under_sh
+        and can_execute
+        and not te._has_top_level_return(content)
+    )
+    return eligible, is_husky
+
+
+def _handle_hook_install(te: Any, args: Any, ctx: dict) -> None:
+    """Execute `triad hook install`."""
+    hook_file = ctx["hook_file"]
+    hooks_dir = ctx["hooks_dir"]
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    with te._HookLock(ctx["admin_dir"]):
+        snap = _snapshot_hook_for_install(hook_file)
+        if not snap["exists"]:
+            payload = te._render_hook_template("none").encode("utf-8")
+            _atomic_write_hook(hook_file, hooks_dir, payload, 0o755, snap, check_exec=True)
+            print(f"✓ Triad pre-commit hook installed successfully at {hook_file}")
+            return
+
+        content = snap["content"]
+        is_standalone = te._is_standalone_triad_hook(content)
+        is_triad_hook = is_standalone or te._is_integrated_triad_hook(content) or (te.TRIAD_HOOK_SIGNATURE in content)
+        force = getattr(args, "force", False)
+        if is_triad_hook and not force:
+            print(f"✓ Triad pre-commit hook is already installed at {hook_file}")
+            return
+
+        orig_mode = snap["orig_mode"]
+        mode_to_set = (orig_mode | 0o755) if orig_mode is not None else 0o755
+        if is_standalone and force:
+            backup_name, backup_active = _extract_backup_markers(content)
+            payload = te._render_hook_template(backup_name, should_execute_backup=backup_active).encode("utf-8")
+            _atomic_write_hook(hook_file, hooks_dir, payload, mode_to_set, snap, strict_chmod=True, check_exec=True)
+            print(f"✓ Triad pre-commit hook installed successfully at {hook_file}")
+            return
+
+        is_pre_commit_framework = _is_pre_commit_framework_content(content)
+        eligible_inplace, is_husky = _can_integrate_inplace(te, hook_file, snap, is_pre_commit_framework)
+        if eligible_inplace:
+            _install_inplace_hook(te, ctx, snap, is_triad_hook, is_husky)
+            return
+
+        backup_name = _prepare_replacement_backup(te, args, hook_file, ctx["backup_dir"], snap, is_triad_hook)
+        _, should_execute_backup = _extract_backup_markers(content) if is_triad_hook else ("none", True)
+        payload = te._render_hook_template(backup_name, should_execute_backup=should_execute_backup).encode("utf-8")
+        _atomic_write_hook(hook_file, hooks_dir, payload, mode_to_set, snap, strict_chmod=True, check_exec=True)
+        desc = "integrated with pre-commit framework" if is_pre_commit_framework else "installed successfully"
+        print(f"✓ Triad pre-commit hook {desc} at {hook_file}")
+
+
+def _collect_legacy_backups(hooks_dir: Path, admin_dir: Path, is_hooks_dir_in_git: bool) -> list:
+    """Collect and sort valid legacy backup files from hooks_dir (and admin_dir if outside .git)."""
+    backups = [
+        p for p in hooks_dir.glob(_LEGACY_BACKUP_GLOB)
+        if (p.is_symlink() or p.exists()) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)
+    ]
+    if not is_hooks_dir_in_git:
+        backups.extend(
+            p for p in admin_dir.glob(_LEGACY_BACKUP_GLOB)
+            if (p.is_symlink() or p.exists()) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)
+        )
+    return sorted(backups, key=_legacy_sort_key)
+
+
+def _path_exists_or_symlink(path: Path) -> bool:
+    """Return True if path exists or is a symlink (including broken symlinks)."""
+    return path.is_symlink() or path.exists()
+
+
+def _resolve_owned_backup(
+    owned_backup_name: Optional[str],
+    ctx: dict,
+    triad_signed: bool,
+    valid_backups: list,
+) -> Optional[Path]:
+    """Resolve the specific backup artifact owned by this Triad hook installation."""
+    if owned_backup_name is None:
+        return valid_backups[-1] if (triad_signed and valid_backups) else None
+    if owned_backup_name == "none":
+        return None
+    if not re.fullmatch(r"pre-commit\.legacy(?:\.[1-9]\d*)?", owned_backup_name):
+        raise RuntimeError(f"Invalid Triad backup ownership marker: {owned_backup_name}")
+    hooks_dir = ctx["hooks_dir"]
+    admin_dir = ctx["admin_dir"]
+    candidate = hooks_dir / owned_backup_name
+    if not _path_exists_or_symlink(candidate) and not ctx["is_hooks_dir_in_git"]:
+        candidate_admin = admin_dir / owned_backup_name
+        if _path_exists_or_symlink(candidate_admin):
+            candidate = candidate_admin
+    try:
+        cand_parent = candidate.parent.resolve()
+        if cand_parent not in (hooks_dir.resolve(), admin_dir.resolve()):
+            raise RuntimeError("Triad backup marker escapes hooks directory")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    return candidate if _path_exists_or_symlink(candidate) else None
+
+
+def _backup_matches_integrated(te: Any, target_backup: Optional[Path], owned_backup_name: Optional[str], content: str, cleaned: str) -> bool:
+    """Check whether integrated hook's extracted user body matches its owned backup."""
+    if not target_backup:
+        return False
+    try:
+        b_content = target_backup.read_text(encoding="utf-8", errors="replace")
+        triad_block = te._render_triad_hook_block(owned_backup_name or "none")
+        expected_integrated = te._integrate_triad_into_hook(b_content, triad_block)
+        norm_content = content.replace("\r\n", "\n").strip()
+        norm_exp = expected_integrated.replace("\r\n", "\n").strip()
+        norm_cleaned = cleaned.replace("\r\n", "\n").strip()
+        norm_b = b_content.replace("\r\n", "\n").strip()
+        return norm_content == norm_exp or norm_cleaned == norm_b
+    except Exception:
+        return False
+
+
+def _restore_target_backup(target_backup: Path, hook_file: Path, snap: dict) -> None:
+    """Verify destination hook unmodified and restore target_backup into hook_file."""
+    backup_mode = None
+    try:
+        backup_mode = target_backup.stat().st_mode
+    except Exception:
+        pass
+    is_backup_symlink = target_backup.is_symlink()
+    _verify_destination_unmodified(
+        hook_file, snap["exists"], snap["is_symlink"], snap["initial_target"], snap["orig_bytes"]
+    )
+    _restore_backup_file(target_backup, hook_file, is_backup_symlink, backup_mode)
+    print(f"[Triad Hook] Restored previous hook from {target_backup}")
+
+
+def _cleanup_backup_and_sidecar(target_backup: Optional[Path]) -> None:
+    """Remove unused backup and its symlink sidecar after in-place hook cleaning."""
+    if not target_backup:
+        return
+    _unlink_quiet(target_backup)
+    sidecar = _find_link_target_sidecar(target_backup)
+    if sidecar and sidecar.exists():
+        sidecar.unlink(missing_ok=True)
+
+
+def _uninstall_integrated_hook(
+    te: Any,
+    ctx: dict,
+    snap: dict,
+    target_backup: Optional[Path],
+    owned_backup_name: Optional[str],
+    cleaned: str,
+    force_restore: bool,
+    is_husky: bool,
+) -> None:
+    """Uninstall Triad from an in-place integrated hook."""
+    hook_file = ctx["hook_file"]
+    backup_matches = _backup_matches_integrated(te, target_backup, owned_backup_name, snap["content"], cleaned)
+    if (backup_matches or force_restore) and target_backup:
+        try:
+            _restore_target_backup(target_backup, hook_file, snap)
+        except Exception as e:
+            print(f"❌ [Triad Hook Error] Failed to restore pre-commit hook: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        cleaned_bytes = cleaned.encode("utf-8")
+        if not cleaned_bytes.endswith(b"\n"):
+            cleaned_bytes += b"\n"
+        mode_to_set = snap["orig_mode"] if snap["orig_mode"] is not None else 0o755
+        _atomic_write_hook(hook_file, ctx["hooks_dir"], cleaned_bytes, mode_to_set, snap, err_prefix="Failed to clean hook")
+        _cleanup_backup_and_sidecar(target_backup)
+
+    if is_husky:
+        print(f"✓ Triad pre-commit hook uninstalled from Husky hook at {hook_file}")
+    else:
+        print(f"✓ Triad pre-commit hook uninstalled from {hook_file}")
+
+
+def _uninstall_unsigned_hook(hook_file: Path, snap: dict, force_restore: bool) -> None:
+    """Remove an unsigned third-party hook only when --force is specified."""
+    if not force_restore:
+        print("[Triad Hook Warning] Existing pre-commit hook was not created by Triad. Use --force to remove.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        _verify_destination_unmodified(
+            hook_file, snap["exists"], snap["is_symlink"], snap["initial_target"], snap["orig_bytes"]
+        )
+        hook_file.unlink(missing_ok=True)
+    except Exception as e:
+        print(f"❌ [Triad Hook Error] Failed to remove pre-commit hook: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"✓ Removed third-party pre-commit hook from {hook_file}")
+
+
+def _uninstall_standalone_hook(
+    te: Any,
+    hook_file: Path,
+    snap: dict,
+    target_backup: Optional[Path],
+    owned_backup_name: Optional[str],
+    force_restore: bool,
+) -> None:
+    """Uninstall a standalone Triad hook, guarding against post-install user edits."""
+    content = snap["content"]
+    try:
+        _, backup_active = _extract_backup_markers(content)
+        expected_template = te._render_hook_template(owned_backup_name or "none", should_execute_backup=backup_active)
+        if content.replace("\r\n", "\n").strip() != expected_template.replace("\r\n", "\n").strip() and not force_restore:
+            print(
+                "[Triad Hook Warning] Standalone pre-commit hook contains user modifications made after installation.\n"
+                "Refusing to uninstall without --force to prevent data loss.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if target_backup:
+            _restore_target_backup(target_backup, hook_file, snap)
+        else:
+            _verify_destination_unmodified(
+                hook_file, snap["exists"], snap["is_symlink"], snap["initial_target"], snap["orig_bytes"]
+            )
+            hook_file.unlink(missing_ok=True)
+    except Exception as e:
+        print(f"❌ [Triad Hook Error] Failed to restore pre-commit hook: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"✓ Triad pre-commit hook uninstalled from {hook_file}")
+
+
+def _handle_hook_uninstall(te: Any, args: Any, ctx: dict) -> None:
+    """Execute `triad hook uninstall`."""
+    hook_file = ctx["hook_file"]
+    with te._HookLock(ctx["admin_dir"]):
+        if not _path_exists_or_symlink(hook_file):
+            print(f"[Triad Hook] No pre-commit hook found at {hook_file}")
+            return
+        snap = _snapshot_hook_for_uninstall(hook_file)
+        content = snap["content"]
+        force_restore = getattr(args, "force", False)
+
+        if te.TRIAD_HOOK_SIGNATURE not in content:
+            _uninstall_unsigned_hook(hook_file, snap, force_restore)
+            return
+
+        is_husky = _HUSKY_DIRNAME in str(hook_file) or (te.TRIAD_USER_WRAPPER_START in content and "husky" in content.lower())
+        m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
+        owned_backup_name = m_own.group(1).strip() if m_own else None
+        cleaned = te._unwrap_triad_user_body(_TRIAD_BLOCK_RE.sub("", content))
+        valid_backups = _collect_legacy_backups(ctx["hooks_dir"], ctx["admin_dir"], ctx["is_hooks_dir_in_git"])
+        target_backup = _resolve_owned_backup(owned_backup_name, ctx, True, valid_backups)
+
+        is_integrated = (te.TRIAD_USER_WRAPPER_START in content) or (
+            not te._is_standalone_triad_hook(content)
+            and bool(cleaned.strip())
+            and not cleaned.replace("\r\n", "\n").startswith("#!/bin/sh\n# Triad")
+        )
+        if is_integrated:
+            _uninstall_integrated_hook(te, ctx, snap, target_backup, owned_backup_name, cleaned, force_restore, is_husky)
+            return
+        _uninstall_standalone_hook(te, hook_file, snap, target_backup, owned_backup_name, force_restore)
+
+
+def _has_pre_commit_backup(legacy_hooks: list) -> bool:
+    """Return True if any legacy backup was generated by pre-commit framework."""
+    for p in legacy_hooks:
+        if p.is_file() and _is_pre_commit_framework_content(p.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
+
+
+def _third_party_hook_type(is_husky: bool, is_pre_commit: bool) -> str:
+    """Return human-readable label for a non-Triad hook."""
+    if is_husky:
+        return "Husky"
+    if is_pre_commit:
+        return "pre-commit framework"
+    return "Custom/Third-party"
+
+
+def _handle_hook_status(te: Any, hook_file: Path) -> None:
+    """Execute `triad hook status`."""
+    if not _path_exists_or_symlink(hook_file):
+        print("Triad pre-commit hook: Not installed")
+        return
+    try:
+        content = hook_file.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        content = ""
+    is_husky = "husky" in content.lower() or _HUSKY_DIRNAME in str(hook_file)
+    is_pre_commit = _is_pre_commit_framework_content(content)
+    if te.TRIAD_HOOK_SIGNATURE not in content:
+        hook_type = _third_party_hook_type(is_husky, is_pre_commit)
+        print(f"Triad pre-commit hook: {hook_type} hook installed ({hook_file})")
+        return
+
+    legacy_hooks = [
+        p for p in hook_file.parent.glob(_LEGACY_BACKUP_GLOB)
+        if _path_exists_or_symlink(p) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)
+    ]
+    if is_husky:
+        print(f"Triad pre-commit hook: Installed (integrated with Husky at {hook_file})")
+    elif is_pre_commit or _has_pre_commit_backup(legacy_hooks):
+        print(f"Triad pre-commit hook: Installed (integrated with pre-commit framework at {hook_file})")
+    elif legacy_hooks:
+        print(f"Triad pre-commit hook: Installed (with legacy hook chained at {hook_file})")
+    else:
+        print(f"Triad pre-commit hook: Installed ({hook_file})")
 
 
 def cmd_hook(args):
@@ -143,544 +791,13 @@ def cmd_hook(args):
       unrelated historical backups.
     """
     te = _te()
-    TRIAD_HOOK_SIGNATURE = te.TRIAD_HOOK_SIGNATURE
-    TRIAD_USER_WRAPPER_START = te.TRIAD_USER_WRAPPER_START
-    _hook_lock = te._HookLock
-    _has_top_level_return = te._has_top_level_return
-    _integrate_triad_into_hook = te._integrate_triad_into_hook
-    _is_hook_executable = te._is_hook_executable
-    _is_integrated_triad_hook = te._is_integrated_triad_hook
-    _is_standalone_triad_hook = te._is_standalone_triad_hook
-    _render_hook_template = te._render_hook_template
-    _render_triad_hook_block = te._render_triad_hook_block
-    _unwrap_triad_user_body = te._unwrap_triad_user_body
-    get_git_common_dir = te.get_git_common_dir
-    resolve_target_hook_file = te.resolve_target_hook_file
     action = getattr(args, "hook_action", None) or "status"
-    try:
-        repo_root = _eng("get_repo_root", get_repo_root)(".")
-    except Exception as e:
-        print(f"[Triad Hook Error] Not inside a git repository: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    hook_file = resolve_target_hook_file(repo_root)
-    hooks_dir = hook_file.parent
-
-    common_git_dir = get_git_common_dir(repo_root)
-
-    try:
-        is_hooks_dir_in_git = bool(hooks_dir.resolve().relative_to(common_git_dir.resolve()))
-    except (ValueError, RuntimeError):
-        is_hooks_dir_in_git = (hooks_dir.resolve() == common_git_dir.resolve())
-
-    admin_dir = hooks_dir if is_hooks_dir_in_git else (common_git_dir / "hooks")
-    admin_dir.mkdir(parents=True, exist_ok=True)
-    backup_dir = hooks_dir if is_hooks_dir_in_git else admin_dir
-
+    ctx = _resolve_hook_context(te)
     if action == "install":
-        hooks_dir.mkdir(parents=True, exist_ok=True)
-        with _hook_lock(admin_dir):
-            is_hook_existing = hook_file.is_symlink() or hook_file.exists()
-            content = ""
-            orig_mode = None
-            orig_bytes = b""
-            initial_target = None
-            if is_hook_existing:
-                try:
-                    orig_mode = hook_file.stat().st_mode
-                except Exception:
-                    pass
-                if hook_file.is_symlink():
-                    try:
-                        initial_target = os.readlink(str(hook_file))
-                    except Exception:
-                        pass
-                try:
-                    orig_bytes = hook_file.read_bytes()
-                    content = orig_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    content = ""
-                except Exception as e:
-                    print(f"❌ [Triad Hook Error] Failed reading existing hook {hook_file}: {e}", file=sys.stderr)
-                    sys.exit(1)
-
-            initial_exists = is_hook_existing
-            initial_is_symlink = hook_file.is_symlink()
-
-            is_standalone = _is_standalone_triad_hook(content)
-            is_integrated = _is_integrated_triad_hook(content)
-            is_triad_hook = is_standalone or is_integrated or (TRIAD_HOOK_SIGNATURE in content)
-
-            if not is_hook_existing:
-                temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
-                try:
-                    temp_hook.write_bytes(_render_hook_template("none").encode("utf-8"))
-                    try:
-                        temp_hook.chmod(0o755)
-                    except Exception:
-                        pass
-                    if os.name != "nt" and not os.access(temp_hook, os.X_OK):
-                        raise RuntimeError(_ERR_HOOK_EXEC_PERM)
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    os.replace(str(temp_hook), str(hook_file))
-                    print(f"✓ Triad pre-commit hook installed successfully at {hook_file}")
-                    return
-                except Exception as e:
-                    if temp_hook.exists():
-                        try:
-                            temp_hook.unlink()
-                        except Exception:
-                            pass
-                    print(f"❌ [Triad Hook Error] Failed to install pre-commit hook: {e}", file=sys.stderr)
-                    sys.exit(1)
-
-            if is_triad_hook and not getattr(args, "force", False):
-                print(f"✓ Triad pre-commit hook is already installed at {hook_file}")
-                return
-
-            first_line = content.splitlines()[0] if content.splitlines() else ""
-            has_shebang = first_line.startswith("#!")
-            is_symlink = hook_file.is_symlink()
-            is_husky = not is_symlink and ("husky" in content.lower() or _HUSKY_DIRNAME in str(hook_file))
-            is_shebang_free_husky = is_husky and not has_shebang
-            # Only strict POSIX sh is inlined. bash/zsh/ksh are chained so they
-            # run as their own process under their shebang.
-            inline_under_sh = is_shebang_free_husky or te._safe_to_inline_under_sh(first_line)
-            is_pre_commit_framework = (
-                _PRE_COMMIT_GENERATED_MARKER in content.lower()
-                or "https://pre-commit.com" in content.lower()
-                or _PRE_COMMIT_COM_MARKER in content.lower()
-            )
-
-            # Standalone hook on --force: Re-install template directly without wrapping it
-            if is_standalone and getattr(args, "force", False):
-                m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
-                backup_name = m_own.group(1).strip() if m_own else "none"
-                m_act = re.search(_RE_TRIAD_BACKUP_ACTIVE, content)
-                backup_active = (m_act.group(1).strip() == "1") if m_act else True
-                temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
-                try:
-                    temp_hook.write_bytes(_render_hook_template(backup_name, should_execute_backup=backup_active).encode("utf-8"))
-                    mode_to_set = (orig_mode | 0o755) if orig_mode is not None else 0o755
-                    try:
-                        temp_hook.chmod(mode_to_set)
-                    except Exception as e:
-                        if os.name != "nt":
-                            raise RuntimeError(f"Failed to set executable permissions on hook: {e}")
-
-                    if os.name != "nt" and not os.access(temp_hook, os.X_OK):
-                        raise RuntimeError(_ERR_HOOK_EXEC_PERM)
-
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    os.replace(str(temp_hook), str(hook_file))
-                    print(f"✓ Triad pre-commit hook installed successfully at {hook_file}")
-                    return
-                except Exception as e:
-                    if temp_hook.exists():
-                        try:
-                            temp_hook.unlink()
-                        except Exception:
-                            pass
-                    print(f"❌ [Triad Hook Error] Failed to install pre-commit hook: {e}", file=sys.stderr)
-                    sys.exit(1)
-
-            is_executable = _is_hook_executable(orig_mode, is_husky=is_husky)
-
-            # In-place integration strictly for compatible shell scripts without top-level return:
-            # Sourced hooks or hooks containing top-level return statements cannot be wrapped inside
-            # subshells without altering return semantics; these are routed directly to .legacy chaining.
-            has_top_level_return = _has_top_level_return(content)
-            can_execute = is_executable or is_husky
-            if not is_symlink and not is_pre_commit_framework and inline_under_sh and can_execute and not has_top_level_return:
-                backup_name = "none"
-                if not is_triad_hook:
-                    try:
-                        backup_candidate = _allocate_exclusive_backup(
-                            backup_dir,
-                            is_symlink=hook_file.is_symlink(),
-                            source_hook=hook_file,
-                            orig_mode=orig_mode
-                        )
-                        backup_name = backup_candidate.name
-                        print(f"[Triad Hook] Existing third-party pre-commit hook backed up to {backup_candidate} and chained.")
-                    except Exception as e:
-                        print(f"❌ [Triad Hook Error] Failed backing up hook before in-place modification: {e}", file=sys.stderr)
-                        sys.exit(1)
-                else:
-                    m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
-                    backup_name = m_own.group(1).strip() if m_own else "none"
-
-                temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
-                try:
-                    new_content = _integrate_triad_into_hook(content, _render_triad_hook_block(backup_name))
-                    temp_hook.write_bytes(new_content.encode("utf-8"))
-                    try:
-                        mode_to_set = (orig_mode | 0o755) if orig_mode is not None else 0o755
-                        temp_hook.chmod(mode_to_set)
-                    except Exception:
-                        pass
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    os.replace(str(temp_hook), str(hook_file))
-                    desc = "integrated with Husky" if is_husky else "integrated in-place"
-                    print(f"✓ Triad pre-commit hook installed successfully ({desc} at {hook_file})")
-                    return
-                except Exception as e:
-                    if temp_hook.exists():
-                        try:
-                            temp_hook.unlink()
-                        except Exception:
-                            pass
-                    print(f"❌ [Triad Hook Error] Failed to install pre-commit hook: {e}", file=sys.stderr)
-                    sys.exit(1)
-
-            # Backup existing third-party hook if present and not owned by Triad
-            backup_name = "none"
-            if is_hook_existing and not is_triad_hook:
-                if getattr(args, "force", False):
-                    print("[Triad Hook] Overwriting existing hook without backup (--force specified).")
-                    backup_name = "none"
-                else:
-                    try:
-                        cleaned_body = _unwrap_triad_user_body(content) if (content and TRIAD_USER_WRAPPER_START in content) else None
-                        backup_candidate = _allocate_exclusive_backup(
-                            backup_dir,
-                            is_symlink=hook_file.is_symlink(),
-                            source_hook=hook_file,
-                            cleaned_content=cleaned_body if (cleaned_body is not None and cleaned_body != content) else None,
-                            orig_mode=orig_mode
-                        )
-                        backup_name = backup_candidate.name
-                        print(f"[Triad Hook] Existing third-party pre-commit hook backed up to {backup_candidate} and chained.")
-                    except Exception as e:
-                        print(f"❌ [Triad Hook Error] Failed backing up hook before replacement: {e}", file=sys.stderr)
-                        sys.exit(1)
-            else:
-                m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
-                backup_name = m_own.group(1).strip() if m_own else "none"
-
-            # Install TRIAD_HOOK_TEMPLATE. Always chain a third-party backup,
-            # including one that was not executable at install time. The old
-            # gate left BACKUP_ACTIVE=0 and the legacy hook was silently skipped.
-            should_execute_backup = True
-            if is_triad_hook:
-                m_act = re.search(_RE_TRIAD_BACKUP_ACTIVE, content)
-                if m_act:
-                    should_execute_backup = (m_act.group(1).strip() == "1")
-
-            temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
-            try:
-                temp_hook.write_bytes(_render_hook_template(backup_name, should_execute_backup=should_execute_backup).encode("utf-8"))
-                try:
-                    mode_to_set = (orig_mode | 0o755) if orig_mode is not None else 0o755
-                    temp_hook.chmod(mode_to_set)
-                except Exception as e:
-                    if os.name != "nt":
-                        raise RuntimeError(f"Failed to set executable permissions on hook: {e}")
-
-                if os.name != "nt" and not os.access(temp_hook, os.X_OK):
-                    raise RuntimeError(_ERR_HOOK_EXEC_PERM)
-
-                _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                os.replace(str(temp_hook), str(hook_file))
-                desc = "integrated with pre-commit framework" if is_pre_commit_framework else "installed successfully"
-                print(f"✓ Triad pre-commit hook {desc} at {hook_file}")
-            except Exception as e:
-                if temp_hook.exists():
-                    try:
-                        temp_hook.unlink()
-                    except Exception:
-                        pass
-                print(f"❌ [Triad Hook Error] Failed to install pre-commit hook: {e}", file=sys.stderr)
-                sys.exit(1)
-
+        _handle_hook_install(te, args, ctx)
     elif action == "uninstall":
-        with _hook_lock(admin_dir):
-            is_hook_existing = hook_file.is_symlink() or hook_file.exists()
-            if not is_hook_existing:
-                print(f"[Triad Hook] No pre-commit hook found at {hook_file}")
-                return
-            orig_mode = None
-            try:
-                orig_mode = hook_file.stat().st_mode
-            except Exception:
-                pass
-            content = ""
-            orig_bytes = b""
-            initial_target = None
-            if hook_file.is_symlink():
-                try:
-                    initial_target = os.readlink(str(hook_file))
-                except Exception:
-                    pass
-            try:
-                orig_bytes = hook_file.read_bytes()
-                content = orig_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                content = orig_bytes.decode("utf-8", errors="replace")
-            except Exception:
-                pass
-
-            initial_exists = is_hook_existing
-            initial_is_symlink = hook_file.is_symlink()
-
-            if TRIAD_HOOK_SIGNATURE not in content:
-                if not getattr(args, "force", False):
-                    print("[Triad Hook Warning] Existing pre-commit hook was not created by Triad. Use --force to remove.", file=sys.stderr)
-                    sys.exit(1)
-                # Force removal of an unsigned third-party hook without touching any historical backups
-                try:
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    hook_file.unlink(missing_ok=True)
-                except Exception as e:
-                    print(f"❌ [Triad Hook Error] Failed to remove pre-commit hook: {e}", file=sys.stderr)
-                    sys.exit(1)
-                print(f"✓ Removed third-party pre-commit hook from {hook_file}")
-                return
-
-            is_husky = _HUSKY_DIRNAME in str(hook_file) or (TRIAD_USER_WRAPPER_START in content and "husky" in content.lower())
-
-            m_own = re.search(_RE_TRIAD_BACKUP_OWNED, content)
-            owned_backup_name = m_own.group(1).strip() if m_own else None
-
-            pattern = re.compile(
-                r"\n?# --- # Triad Autonomous Pre-Commit Gate Hook \[START\] ---.*?# --- # Triad Autonomous Pre-Commit Gate Hook \[END\] ---\n?",
-                re.DOTALL
-            )
-            cleaned = pattern.sub("", content)
-            cleaned = _unwrap_triad_user_body(cleaned)
-
-            def _legacy_sort_key(p: Path):
-                suffix = p.name[len("pre-commit.legacy"):].lstrip(".")
-                if suffix.isdigit():
-                    return int(suffix)
-                return 0 if not suffix else 999999
-            legacy_backups = sorted([p for p in hooks_dir.glob(_LEGACY_BACKUP_GLOB) if (p.is_symlink() or p.exists()) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)], key=_legacy_sort_key)
-            if not is_hooks_dir_in_git:
-                legacy_backups = sorted(
-                    legacy_backups + [p for p in admin_dir.glob(_LEGACY_BACKUP_GLOB) if (p.is_symlink() or p.exists()) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)],
-                    key=_legacy_sort_key
-                )
-            valid_backups = list(legacy_backups)
-
-            def _find_link_target_sidecar(target_b: Path) -> Optional[Path]:
-                for sc in (target_b.parent / f"{target_b.name}{_TRIAD_LINK_TARGET_SUFFIX}",
-                           target_b.parent / f".{target_b.name}{_TRIAD_LINK_TARGET_SUFFIX}"):
-                    if sc.exists():
-                        return sc
-                return None
-
-            def _restore_backup_file(target_b: Path, dest_hook: Path, is_b_symlink: bool, b_mode: Optional[int]) -> None:
-                safe_parent = dest_hook.parent.resolve()
-                sidecar = _find_link_target_sidecar(target_b)
-                if is_b_symlink or target_b.is_symlink():
-                    backup_link = os.readlink(target_b)
-                    backup_ref = target_b.parent / backup_link
-                    backup_target = backup_ref.resolve()
-                    orig_link = backup_link
-                    if sidecar is not None:
-                        if sidecar.is_symlink() or not sidecar.is_file():
-                            raise ValueError("Invalid hook backup sidecar")
-                        saved_link = sidecar.read_text(encoding="utf-8")
-                        if not saved_link or any(ord(ch) < 32 or ord(ch) == 127 for ch in saved_link):
-                            raise ValueError("Invalid saved hook target")
-                        if (safe_parent / saved_link).resolve() != backup_target:
-                            raise ValueError("Saved hook target does not match the backup")
-                    if not os.path.isabs(backup_link) and safe_parent != target_b.parent.resolve():
-                        try:
-                            orig_link = os.path.relpath(backup_ref, safe_parent)
-                        except ValueError:
-                            # A relative link cannot address a different Windows drive.
-                            orig_link = str(backup_ref)
-                    tmp_symlink = safe_parent / f".tmp_hook_restore_{uuid.uuid4().hex[:8]}"
-                    try:
-                        os.symlink(orig_link, str(tmp_symlink))
-                        os.replace(str(tmp_symlink), str(dest_hook))
-                        target_b.unlink(missing_ok=True)
-                        if sidecar is not None:
-                            sidecar.unlink(missing_ok=True)
-                    except Exception:
-                        if tmp_symlink.is_symlink() or tmp_symlink.exists():
-                            tmp_symlink.unlink(missing_ok=True)
-                        raise
-                else:
-                    os.replace(str(target_b), str(dest_hook))
-                    if not is_b_symlink and b_mode is not None:
-                        try:
-                            dest_hook.chmod(b_mode)
-                        except Exception:
-                            pass
-                    if sidecar and sidecar.exists():
-                        sidecar.unlink(missing_ok=True)
-
-            target_backup = None
-            if owned_backup_name is not None:
-                if owned_backup_name != "none":
-                    if not re.fullmatch(r"pre-commit\.legacy(?:\.[1-9]\d*)?", owned_backup_name):
-                        raise RuntimeError(f"Invalid Triad backup ownership marker: {owned_backup_name}")
-                    candidate = hooks_dir / owned_backup_name
-                    if not (candidate.is_symlink() or candidate.exists()) and not is_hooks_dir_in_git:
-                        candidate_admin = admin_dir / owned_backup_name
-                        if candidate_admin.is_symlink() or candidate_admin.exists():
-                            candidate = candidate_admin
-                    try:
-                        expected_parent = hooks_dir.resolve() if candidate.parent.resolve() == hooks_dir.resolve() else admin_dir.resolve()
-                        if candidate.parent.resolve() != expected_parent:
-                            raise RuntimeError("Triad backup marker escapes hooks directory")
-                    except RuntimeError:
-                        raise
-                    except Exception:
-                        pass
-                    if candidate.is_symlink() or candidate.exists():
-                        target_backup = candidate
-            else:
-                # Fallback ONLY for demonstrably older Triad installations (containing TRIAD_HOOK_SIGNATURE) without an ownership marker.
-                # Third-party hooks uninstalled with --force must NEVER select or restore an untagged historical backup.
-                if TRIAD_HOOK_SIGNATURE in content and valid_backups:
-                    target_backup = valid_backups[-1]
-                else:
-                    target_backup = None
-
-            # An integrated hook contains Triad's wrapper around user hook content
-            is_integrated = (TRIAD_USER_WRAPPER_START in content) or (
-                not _is_standalone_triad_hook(content)
-                and cleaned.strip()
-                and not cleaned.replace("\r\n", "\n").startswith("#!/bin/sh\n# Triad")
-            )
-
-            force_restore = getattr(args, "force", False)
-
-            if is_integrated:
-                # Check if extracted user body or cleaned content matches target backup
-                backup_matches = False
-                if target_backup:
-                    try:
-                        b_content = target_backup.read_text(encoding="utf-8", errors="replace")
-                        triad_block = _render_triad_hook_block(owned_backup_name or "none")
-                        expected_integrated = _integrate_triad_into_hook(b_content, triad_block)
-                        norm_content = content.replace("\r\n", "\n").strip()
-                        norm_exp = expected_integrated.replace("\r\n", "\n").strip()
-                        norm_cleaned = cleaned.replace("\r\n", "\n").strip()
-                        norm_b = b_content.replace("\r\n", "\n").strip()
-                        if norm_content == norm_exp or norm_cleaned == norm_b:
-                            backup_matches = True
-                    except Exception:
-                        pass
-
-                if (backup_matches or force_restore) and target_backup:
-                    try:
-                        backup_mode = None
-                        try:
-                            backup_mode = target_backup.stat().st_mode
-                        except Exception:
-                            pass
-                        is_backup_symlink = target_backup.is_symlink()
-                        _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                        _restore_backup_file(target_backup, hook_file, is_backup_symlink, backup_mode)
-                        print(f"[Triad Hook] Restored previous hook from {target_backup}")
-                    except Exception as e:
-                        print(f"❌ [Triad Hook Error] Failed to restore pre-commit hook: {e}", file=sys.stderr)
-                        sys.exit(1)
-                else:
-                    # Write back the cleaned user hook, preserving all user edits made after installation!
-                    temp_hook = hooks_dir / f".pre-commit.tmp.{uuid.uuid4().hex[:8]}"
-                    try:
-                        cleaned_bytes = cleaned.encode("utf-8")
-                        if not cleaned_bytes.endswith(b"\n"):
-                            cleaned_bytes += b"\n"
-                        temp_hook.write_bytes(cleaned_bytes)
-                        mode_to_set = orig_mode if orig_mode is not None else 0o755
-                        try:
-                            temp_hook.chmod(mode_to_set)
-                        except Exception:
-                            pass
-                        _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                        os.replace(str(temp_hook), str(hook_file))
-                        if target_backup:
-                            try:
-                                target_backup.unlink()
-                            except Exception:
-                                pass
-                            sidecar = _find_link_target_sidecar(target_backup)
-                            if sidecar and sidecar.exists():
-                                sidecar.unlink(missing_ok=True)
-                    except Exception as e:
-                        if temp_hook.exists():
-                            try:
-                                temp_hook.unlink()
-                            except Exception:
-                                pass
-                        print(f"❌ [Triad Hook Error] Failed to clean hook: {e}", file=sys.stderr)
-                        sys.exit(1)
-
-                if is_husky:
-                    print(f"✓ Triad pre-commit hook uninstalled from Husky hook at {hook_file}")
-                else:
-                    print(f"✓ Triad pre-commit hook uninstalled from {hook_file}")
-                return
-
-            try:
-                # Standalone hook edit protection: refuse to delete if user modified hook after install
-                m_act = re.search(_RE_TRIAD_BACKUP_ACTIVE, content)
-                backup_active = (m_act.group(1).strip() == "1") if m_act else True
-                expected_template = _render_hook_template(owned_backup_name or "none", should_execute_backup=backup_active)
-                if content.replace("\r\n", "\n").strip() != expected_template.replace("\r\n", "\n").strip():
-                    if not force_restore:
-                        print(
-                            "[Triad Hook Warning] Standalone pre-commit hook contains user modifications made after installation.\n"
-                            "Refusing to uninstall without --force to prevent data loss.",
-                            file=sys.stderr
-                        )
-                        sys.exit(1)
-
-                if target_backup:
-                    backup_mode = None
-                    try:
-                        backup_mode = target_backup.stat().st_mode
-                    except Exception:
-                        pass
-                    is_backup_symlink = target_backup.is_symlink()
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    _restore_backup_file(target_backup, hook_file, is_backup_symlink, backup_mode)
-                    print(f"[Triad Hook] Restored previous hook from {target_backup}")
-                else:
-                    _verify_destination_unmodified(hook_file, initial_exists, initial_is_symlink, initial_target, orig_bytes)
-                    hook_file.unlink(missing_ok=True)
-            except Exception as e:
-                print(f"❌ [Triad Hook Error] Failed to restore pre-commit hook: {e}", file=sys.stderr)
-                sys.exit(1)
-            print(f"✓ Triad pre-commit hook uninstalled from {hook_file}")
-
+        _handle_hook_uninstall(te, args, ctx)
     elif action == "status":
-        is_hook_existing = hook_file.is_symlink() or hook_file.exists()
-        if not is_hook_existing:
-            print("Triad pre-commit hook: Not installed")
-        else:
-            content = ""
-            try:
-                content = hook_file.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
-            if TRIAD_HOOK_SIGNATURE in content:
-                legacy_hooks = [p for p in hook_file.parent.glob(_LEGACY_BACKUP_GLOB) if (p.is_symlink() or p.exists()) and not p.name.endswith(_TRIAD_LINK_TARGET_SUFFIX)]
-                has_pre_commit_framework_backup = any(
-                    (_PRE_COMMIT_COM_MARKER in p.read_text(encoding="utf-8", errors="replace").lower()
-                     or _PRE_COMMIT_GENERATED_MARKER in p.read_text(encoding="utf-8", errors="replace").lower())
-                    for p in legacy_hooks if p.is_file()
-                )
-                if "husky" in content.lower() or _HUSKY_DIRNAME in str(hook_file):
-                    print(f"Triad pre-commit hook: Installed (integrated with Husky at {hook_file})")
-                elif _PRE_COMMIT_COM_MARKER in content.lower() or _PRE_COMMIT_GENERATED_MARKER in content.lower() or has_pre_commit_framework_backup:
-                    print(f"Triad pre-commit hook: Installed (integrated with pre-commit framework at {hook_file})")
-                elif legacy_hooks:
-                    print(f"Triad pre-commit hook: Installed (with legacy hook chained at {hook_file})")
-                else:
-                    print(f"Triad pre-commit hook: Installed ({hook_file})")
-            else:
-                hook_type = "Custom/Third-party"
-                if "husky" in content.lower() or _HUSKY_DIRNAME in str(hook_file):
-                    hook_type = "Husky"
-                elif _PRE_COMMIT_COM_MARKER in content.lower() or _PRE_COMMIT_GENERATED_MARKER in content.lower():
-                    hook_type = "pre-commit framework"
-                print(f"Triad pre-commit hook: {hook_type} hook installed ({hook_file})")
+        _handle_hook_status(te, ctx["hook_file"])
 
 
