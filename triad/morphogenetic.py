@@ -268,6 +268,17 @@ class MorphogeneticEngine:
     })
     _HARNESS_CONFIG_PREFIXES = ("vitest.config.", "vitest.workspace.", "jest.config.", "tsconfig.")
 
+    @staticmethod
+    def _run_scan_tool(cmd: List[str], sandbox: Path, tool_name: str, fail_prefix: str) -> tuple[bool, str]:
+        try:
+            res = subprocess.run(cmd, cwd=str(sandbox), capture_output=True, text=True, timeout=60)
+        except Exception as e:
+            return False, f"Darwinian Rejection: static scan tool '{tool_name}' crashed: {str(e)}"
+        if res.returncode != 0:
+            output = (res.stdout + "\n" + res.stderr).strip()
+            return False, f"Darwinian Rejection: {fail_prefix}:\n{output}"
+        return True, ""
+
     def _run_scan_gate(self, sandbox: Path, changed_files: List[Path]) -> tuple[bool, str]:
         """
         Runs static and security scans (ruff check and bandit -q -lll) on changed Python files.
@@ -287,54 +298,15 @@ class MorphogeneticEngine:
 
         for py_file in py_files:
             rel = py_file.relative_to(sandbox).as_posix()
-
-            # 1. Ruff check (syntax, lint errors)
-            try:
-                ruff_res = subprocess.run(
-                    [ruff_bin, "check", "--select", "E9,F", "--no-cache", rel],
-                    cwd=str(sandbox),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-            except Exception as e:
-                return False, f"Darwinian Rejection: static scan tool 'ruff' crashed: {str(e)}"
-
-            if ruff_res.returncode != 0:
-                output = (ruff_res.stdout + "\n" + ruff_res.stderr).strip()
-                return False, f"Darwinian Rejection: ruff check failed:\n{output}"
-
-            # 2. Bandit security scan (-q -lll for high severity)
-            try:
-                bandit_res = subprocess.run(
-                    [bandit_bin, "-q", "-lll", rel],
-                    cwd=str(sandbox),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-            except Exception as e:
-                return False, f"Darwinian Rejection: static scan tool 'bandit' crashed: {str(e)}"
-
-            if bandit_res.returncode != 0:
-                output = (bandit_res.stdout + "\n" + bandit_res.stderr).strip()
-                return False, f"Darwinian Rejection: bandit security scan failed:\n{output}"
-
-            # Also verify B307 (eval) in case -lll (high-severity only) filtered it out
-            try:
-                b307_res = subprocess.run(
-                    [bandit_bin, "-q", "-t", "B307", rel],
-                    cwd=str(sandbox),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                )
-            except Exception as e:
-                return False, f"Darwinian Rejection: static scan tool 'bandit' crashed: {str(e)}"
-
-            if b307_res.returncode != 0:
-                output = (b307_res.stdout + "\n" + b307_res.stderr).strip()
-                return False, f"Darwinian Rejection: bandit security scan failed (eval detected):\n{output}"
+            checks = [
+                ([ruff_bin, "check", "--select", "E9,F", "--no-cache", rel], "ruff", "ruff check failed"),
+                ([bandit_bin, "-q", "-lll", rel], "bandit", "bandit security scan failed"),
+                ([bandit_bin, "-q", "-t", "B307", rel], "bandit", "bandit security scan failed (eval detected)"),
+            ]
+            for cmd, tool_name, fail_prefix in checks:
+                ok, err = self._run_scan_tool(cmd, sandbox, tool_name, fail_prefix)
+                if not ok:
+                    return False, err
 
         return True, ""
 
@@ -363,6 +335,15 @@ class MorphogeneticEngine:
         return self._is_sh0_protected_path(rel)
 
     @staticmethod
+    def _matches_sh0_entry(rel_posix: str, parts: tuple[str, ...], name: str, entry: str, is_dir: bool) -> bool:
+        stripped = entry.rstrip("/")
+        if "/" in stripped:
+            if is_dir:
+                return rel_posix == stripped or rel_posix.startswith(entry)
+            return rel_posix == stripped
+        return (stripped in parts) if is_dir else (name == stripped)
+
+    @staticmethod
     def _is_sh0_protected_path(rel: Path) -> bool:
         """SH-0 safety paths (D12) from protected_paths.txt, matched on the canonical rel path.
 
@@ -374,20 +355,208 @@ class MorphogeneticEngine:
         rel_posix = rel.as_posix().casefold()
         parts = tuple(part.casefold() for part in rel.parts)
         name = parts[-1] if parts else ""
-        for entry, is_dir in _load_protected_paths():
-            stripped = entry.rstrip("/")
-            if "/" in stripped:
-                if is_dir:
-                    if rel_posix == stripped or rel_posix.startswith(entry):
-                        return True
-                elif rel_posix == stripped:
-                    return True
-            elif is_dir:
-                if stripped in parts:
-                    return True
-            elif name == stripped:
-                return True
-        return False
+        return any(
+            MorphogeneticEngine._matches_sh0_entry(rel_posix, parts, name, entry, is_dir)
+            for entry, is_dir in _load_protected_paths()
+        )
+
+    @staticmethod
+    def _record_gate(candidate: MutationCandidate, gate: str, passed: bool, detail: str = "") -> None:
+        candidate.gates.append({"gate": gate, "passed": bool(passed), "detail": detail[:300]})
+
+    def _prepare_sandbox_target(self, sandbox: Path, candidate: MutationCandidate) -> Optional[Path]:
+        target_file_path, err = self._resolve_within(sandbox, candidate.target_file)
+        if err or not target_file_path:
+            candidate.verification_output = f"Darwinian Rejection: target {err}"
+            self._record_gate(candidate, "target_resolve", False, err or "unresolvable")
+            return None
+        self._record_gate(candidate, "target_resolve", True, candidate.target_file)
+
+        if self._is_protected_target(sandbox, target_file_path) or self._is_protected_target(
+            sandbox, sandbox / candidate.target_file
+        ):
+            candidate.verification_output = f"Darwinian Rejection: target file is protected from mutation: {candidate.target_file}"
+            self._record_gate(candidate, "protected", False, candidate.target_file)
+            return None
+        self._record_gate(candidate, "protected", True, candidate.target_file)
+
+        if self._has_link_component(sandbox, candidate.target_file):
+            candidate.verification_output = f"Darwinian Rejection: target path contains a symlink or junction: {candidate.target_file}"
+            self._record_gate(candidate, "symlink", False, candidate.target_file)
+            return None
+        self._record_gate(candidate, "symlink", True, "no link components")
+
+        original_content = target_file_path.read_text(encoding="utf-8")
+        candidate.original_code = original_content
+        orig_norm = original_content.replace("\r\n", "\n")
+        mut_norm = candidate.mutated_code.replace("\r\n", "\n")
+        if mut_norm == orig_norm:
+            candidate.verification_output = "Darwinian Rejection: mutation is a no-op"
+            self._record_gate(candidate, "noop", False, "mutated code equals original")
+            return None
+        self._record_gate(candidate, "noop", True, "mutation differs from original")
+
+        orig_lines = orig_norm.count("\n") + 1
+        mut_lines = mut_norm.count("\n") + 1
+        changed = (
+            abs(orig_lines - mut_lines) + 1
+            if abs(orig_lines - mut_lines) > self.max_changed_lines
+            else changed_line_count(orig_norm, mut_norm)
+        )
+        if changed > self.max_changed_lines:
+            candidate.verification_output = (
+                f"Darwinian Rejection: mutation changes {changed}+ lines (cap {self.max_changed_lines})"
+            )
+            self._record_gate(candidate, "diff_cap", False, f"{changed}+ lines over cap {self.max_changed_lines}")
+            return None
+        self._record_gate(candidate, "diff_cap", True, f"{changed} changed lines within cap {self.max_changed_lines}")
+        return target_file_path
+
+    def _run_reproduction_gate(
+        self,
+        sandbox: Path,
+        candidate: MutationCandidate,
+        reproduction_profile: Optional[str],
+        git_pointer: Path,
+        pointer_before: Optional[bytes],
+    ) -> bool:
+        if not self.require_reproduction:
+            return True
+        if not reproduction_profile:
+            candidate.verification_output = "Darwinian Rejection: a reproduction test profile is required"
+            self._record_gate(candidate, "reproduction", False, "no reproduction profile given")
+            return False
+        try:
+            repro = self.verification_runner.run(workspace=sandbox, profile=reproduction_profile, timeout=120)
+        except subprocess.TimeoutExpired:
+            candidate.verification_output = "Darwinian Rejection: reproduction run timed out"
+            self._record_gate(candidate, "reproduction", False, f"{reproduction_profile} timed out on base")
+            return False
+        except OutputLimitExceeded:
+            candidate.verification_output = "Darwinian Rejection: reproduction output exceeded the host limit"
+            self._record_gate(candidate, "reproduction", False, f"{reproduction_profile} output exceeded host limit")
+            return False
+        if repro.returncode == 0:
+            candidate.verification_output = (
+                "Darwinian Rejection: reproduction test passes before the patch (it does not reproduce the failure)"
+            )
+            self._record_gate(candidate, "reproduction", False, f"{reproduction_profile} passes on base (exit 0)")
+            return False
+        self._record_gate(candidate, "reproduction", True, f"{reproduction_profile} fails on base (exit {repro.returncode})")
+
+        repro_pointer = git_pointer.read_bytes() if git_pointer.is_file() else None
+        repro_status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(sandbox), capture_output=True, text=True,
+        )
+        if pointer_before is None or repro_pointer != pointer_before or repro_status.returncode != 0 or repro_status.stdout.strip():
+            candidate.verification_output = "Darwinian Rejection: the reproduction run changed the workspace"
+            self._record_gate(candidate, "reproduction_clean", False, "reproduction run changed the workspace")
+            return False
+        self._record_gate(candidate, "reproduction_clean", True, "base tree unchanged by reproduction")
+        return True
+
+    def _apply_and_scan_mutation(
+        self, sandbox: Path, candidate: MutationCandidate, target_file_path: Path
+    ) -> Optional[tuple[bytes, int]]:
+        pinned_bytes = candidate.mutated_code.encode("utf-8")
+        target_file_path.write_bytes(pinned_bytes)
+        pinned_mode = stat.S_IMODE(target_file_path.stat().st_mode)
+
+        raw_forbidden = os.environ.get("FORBIDDEN_MUTATION_TOKENS", "deprecated_root_api,banned_proxy")
+        forbidden_tokens = [t.strip().lower() for t in raw_forbidden.split(",") if t.strip()]
+        for token in forbidden_tokens:
+            if token in candidate.mutated_code.lower():
+                candidate.verification_output = f"Darwinian Rejection: Mutation violated architectural invariant (found forbidden token '{token}')"
+                self._record_gate(candidate, "forbidden_tokens", False, f"found '{token}'")
+                return None
+        self._record_gate(candidate, "forbidden_tokens", True, f"{len(forbidden_tokens)} tokens checked")
+
+        if self.enable_scan_gate:
+            passed, scan_err = self._run_scan_gate(sandbox, [target_file_path])
+            if not passed:
+                candidate.verification_output = scan_err
+                self._record_gate(candidate, "scan", False, scan_err.splitlines()[0][:200] if scan_err else "scan failed")
+                return None
+            self._record_gate(candidate, "scan", True, "ruff + bandit clean" if target_file_path.suffix.lower() == ".py" else "no Python files")
+
+        return pinned_bytes, pinned_mode
+
+    def _run_verification_and_verify_tree(
+        self,
+        sandbox: Path,
+        candidate: MutationCandidate,
+        target_file_path: Path,
+        verification_profile: str,
+        git_pointer: Path,
+        pointer_before: Optional[bytes],
+        pinned_bytes: bytes,
+        pinned_mode: int,
+    ) -> bool:
+        rel = target_file_path.relative_to(sandbox).as_posix()
+        try:
+            res = self.verification_runner.run(workspace=sandbox, profile=verification_profile, timeout=120)
+        except subprocess.TimeoutExpired:
+            candidate.verification_output = "Darwinian Rejection: verification timed out"
+            self._record_gate(candidate, "verification", False, f"{verification_profile} timed out")
+            return False
+        except OutputLimitExceeded:
+            candidate.verification_output = "Darwinian Rejection: verification output exceeded the host limit"
+            self._record_gate(candidate, "verification", False, f"{verification_profile} output exceeded host limit")
+            return False
+
+        candidate.verification_output = (res.stdout + "\n" + res.stderr).strip()
+        if res.returncode != 0:
+            self._record_gate(candidate, "verification", False, f"{verification_profile} exit {res.returncode} (apoptosis)")
+            return False
+        self._record_gate(candidate, "verification", True, f"{verification_profile} exit 0")
+
+        pointer_after = git_pointer.read_bytes() if git_pointer.is_file() else None
+        if pointer_before is None or pointer_after != pointer_before:
+            candidate.verification_output = "Darwinian Rejection: verified code modified the worktree git pointer"
+            self._record_gate(candidate, "git_pointer", False, "worktree git pointer moved")
+            return False
+        self._record_gate(candidate, "git_pointer", True, "pointer unchanged")
+
+        try:
+            current_bytes = target_file_path.read_bytes()
+            current_mode = stat.S_IMODE(target_file_path.stat().st_mode)
+        except OSError:
+            current_bytes, current_mode = None, None
+        if current_bytes != pinned_bytes or current_mode != pinned_mode:
+            candidate.verification_output = "Darwinian Rejection: target changed during verification"
+            self._record_gate(candidate, "target_stable", False, "target bytes or mode moved during verification")
+            return False
+        self._record_gate(candidate, "target_stable", True, "scanned bytes are the diffed bytes")
+
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=str(sandbox), capture_output=True, text=True,
+        )
+        unexpected = [
+            line for line in status.stdout.splitlines()
+            if not (line.startswith(" M") and line[3:].strip('"') == rel)
+        ]
+        if status.returncode != 0 or unexpected:
+            candidate.verification_output = (
+                "Darwinian Rejection: unexpected changes after verification: " + "; ".join(unexpected)[:300]
+            )
+            self._record_gate(candidate, "tree_clean", False, "; ".join(unexpected)[:200] or "git status failed")
+            return False
+        self._record_gate(candidate, "tree_clean", True, "only the declared target differs")
+
+        diff_res = subprocess.run(
+            ["git", "diff", "--", f":(literal){rel}"],
+            cwd=str(sandbox), capture_output=True, text=True,
+        )
+        if diff_res.returncode != 0 or not diff_res.stdout:
+            candidate.verification_output = "Darwinian Rejection: could not produce a verified diff"
+            self._record_gate(candidate, "diff", False, "git diff empty or failed")
+            return False
+        candidate.unified_diff = diff_res.stdout
+        self._record_gate(candidate, "diff", True, f"{len(diff_res.stdout.splitlines())} diff lines")
+        candidate.survival_passed = True
+        return True
 
     def evaluate_mutation_in_sandbox(
         self,
@@ -410,29 +579,24 @@ class MorphogeneticEngine:
         candidate.verification_output = ""
         candidate.gates = []
 
-        def record(gate: str, passed: bool, detail: str = "") -> None:
-            candidate.gates.append({"gate": gate, "passed": bool(passed), "detail": detail[:300]})
-
         if not self.enabled:
             candidate.verification_output = f"Darwinian Rejection: morphogenetic engine is disabled (set {ENABLE_ENV}=1)"
-            record("enabled", False, f"{ENABLE_ENV} not set")
+            self._record_gate(candidate, "enabled", False, f"{ENABLE_ENV} not set")
             return False
-        record("enabled", True, f"{ENABLE_ENV} set")
+        self._record_gate(candidate, "enabled", True, f"{ENABLE_ENV} set")
 
-        # Fail closed: without an isolated runner nothing derived from a candidate is ever executed.
         if self.verification_runner is None:
             candidate.verification_output = "Darwinian Rejection: isolated verification runner unavailable"
-            record("runner", False, "no verification runner")
+            self._record_gate(candidate, "runner", False, "no verification runner")
             return False
-        record("runner", True, type(self.verification_runner).__name__)
+        self._record_gate(candidate, "runner", True, type(self.verification_runner).__name__)
 
-        # Cheap input screening first: no worktree is created for a spelling we would never accept.
         bad_input = self._validate_rel_input(candidate.target_file)
         if bad_input:
             candidate.verification_output = f"Darwinian Rejection: invalid target ({bad_input}): {candidate.target_file!r}"
-            record("target_input", False, bad_input)
+            self._record_gate(candidate, "target_input", False, bad_input)
             return False
-        record("target_input", True, candidate.target_file)
+        self._record_gate(candidate, "target_input", True, candidate.target_file)
 
         try:
             with isolated_worktree(
@@ -441,196 +605,24 @@ class MorphogeneticEngine:
                 prefix=f"morpho_{candidate.candidate_id}",
             ) as sandbox_path:
                 sandbox = Path(sandbox_path).resolve()
-                # The host runs git in this directory afterwards. A worktree's .git is a pointer file the
-                # verified code can rewrite to make the host git read attacker-controlled config (fsmonitor,
-                # hooks, filters), so pin it before anything runs and compare after.
                 git_pointer = sandbox / ".git"
                 pointer_before = git_pointer.read_bytes() if git_pointer.is_file() else None
 
-                target_file_path, err = self._resolve_within(sandbox, candidate.target_file)
-
-                # Path containment & file existence guard
-                if err or not target_file_path:
-                    candidate.verification_output = f"Darwinian Rejection: target {err}"
-                    record("target_resolve", False, err or "unresolvable")
+                target_file_path = self._prepare_sandbox_target(sandbox, candidate)
+                if target_file_path is None:
                     return False
-                record("target_resolve", True, candidate.target_file)
 
-                # Protected files check on the canonical path: Never allow mutations to test suites,
-                # harnesses, or invariants, however the input spelled them (aliases, "..", case).
-                if self._is_protected_target(sandbox, target_file_path) or self._is_protected_target(
-                    sandbox, sandbox / candidate.target_file
-                ):
-                    candidate.verification_output = f"Darwinian Rejection: target file is protected from mutation: {candidate.target_file}"
-                    record("protected", False, candidate.target_file)
+                if not self._run_reproduction_gate(sandbox, candidate, reproduction_profile, git_pointer, pointer_before):
                     return False
-                record("protected", True, candidate.target_file)
 
-                # Links can alias a protected file or redirect the write: refuse them outright.
-                if self._has_link_component(sandbox, candidate.target_file):
-                    candidate.verification_output = f"Darwinian Rejection: target path contains a symlink or junction: {candidate.target_file}"
-                    record("symlink", False, candidate.target_file)
+                pinned = self._apply_and_scan_mutation(sandbox, candidate, target_file_path)
+                if pinned is None:
                     return False
-                record("symlink", True, "no link components")
 
-                # 1. Apply mutation in the ephemeral sandbox
-                original_content = target_file_path.read_text(encoding="utf-8")
-                candidate.original_code = original_content
-
-                # No-op guard: normalize newlines to avoid platform LF/CRLF mismatches
-                orig_norm = original_content.replace("\r\n", "\n")
-                mut_norm = candidate.mutated_code.replace("\r\n", "\n")
-                if mut_norm == orig_norm:
-                    candidate.verification_output = "Darwinian Rejection: mutation is a no-op"
-                    record("noop", False, "mutated code equals original")
-                    return False
-                record("noop", True, "mutation differs from original")
-
-                # Diff-size cap: a repair is a small, surgical change. Checked before anything runs.
-                orig_lines = orig_norm.count("\n") + 1
-                mut_lines = mut_norm.count("\n") + 1
-                changed = (
-                    abs(orig_lines - mut_lines) + 1
-                    if abs(orig_lines - mut_lines) > self.max_changed_lines
-                    else changed_line_count(orig_norm, mut_norm)
+                return self._run_verification_and_verify_tree(
+                    sandbox, candidate, target_file_path, verification_profile,
+                    git_pointer, pointer_before, pinned[0], pinned[1],
                 )
-                if changed > self.max_changed_lines:
-                    candidate.verification_output = (
-                        f"Darwinian Rejection: mutation changes {changed}+ lines (cap {self.max_changed_lines})"
-                    )
-                    record("diff_cap", False, f"{changed}+ lines over cap {self.max_changed_lines}")
-                    return False
-                record("diff_cap", True, f"{changed} changed lines within cap {self.max_changed_lines}")
-
-                # Reproduction gate: the failing test must fail on the unpatched base. A test that already
-                # passes proves nothing about the repair.
-                if self.require_reproduction:
-                    if not reproduction_profile:
-                        candidate.verification_output = "Darwinian Rejection: a reproduction test profile is required"
-                        record("reproduction", False, "no reproduction profile given")
-                        return False
-                    try:
-                        repro = self.verification_runner.run(workspace=sandbox, profile=reproduction_profile, timeout=120)
-                    except subprocess.TimeoutExpired:
-                        candidate.verification_output = "Darwinian Rejection: reproduction run timed out"
-                        record("reproduction", False, f"{reproduction_profile} timed out on base")
-                        return False
-                    except OutputLimitExceeded:
-                        candidate.verification_output = "Darwinian Rejection: reproduction output exceeded the host limit"
-                        record("reproduction", False, f"{reproduction_profile} output exceeded host limit")
-                        return False
-                    if repro.returncode == 0:
-                        candidate.verification_output = (
-                            "Darwinian Rejection: reproduction test passes before the patch (it does not reproduce the failure)"
-                        )
-                        record("reproduction", False, f"{reproduction_profile} passes on base (exit 0)")
-                        return False
-                    record("reproduction", True, f"{reproduction_profile} fails on base (exit {repro.returncode})")
-                    repro_pointer = git_pointer.read_bytes() if git_pointer.is_file() else None
-                    repro_status = subprocess.run(
-                        ["git", "status", "--porcelain", "--untracked-files=all"],
-                        cwd=str(sandbox), capture_output=True, text=True,
-                    )
-                    if pointer_before is None or repro_pointer != pointer_before or repro_status.returncode != 0 or repro_status.stdout.strip():
-                        candidate.verification_output = "Darwinian Rejection: the reproduction run changed the workspace"
-                        record("reproduction_clean", False, "reproduction run changed the workspace")
-                        return False
-                    record("reproduction_clean", True, "base tree unchanged by reproduction")
-
-                # Write bytes verbatim: write_text() translates LF to CRLF on Windows, turning
-                # every line of an LF file into a spurious change in the verified diff.
-                pinned_bytes = candidate.mutated_code.encode("utf-8")
-                target_file_path.write_bytes(pinned_bytes)
-                pinned_mode = stat.S_IMODE(target_file_path.stat().st_mode)
-
-                # 2. Strict Invariant Check: Zero forbidden tokens / regressions
-                raw_forbidden = os.environ.get("FORBIDDEN_MUTATION_TOKENS", "deprecated_root_api,banned_proxy")
-                forbidden_tokens = [t.strip().lower() for t in raw_forbidden.split(",") if t.strip()]
-                for token in forbidden_tokens:
-                    if token in candidate.mutated_code.lower():
-                        candidate.verification_output = f"Darwinian Rejection: Mutation violated architectural invariant (found forbidden token '{token}')"
-                        record("forbidden_tokens", False, f"found '{token}'")
-                        return False
-                record("forbidden_tokens", True, f"{len(forbidden_tokens)} tokens checked")
-
-                # 2.5 Static and security scan gate: ruff and bandit on changed Python files
-                if self.enable_scan_gate:
-                    passed, scan_err = self._run_scan_gate(sandbox, [target_file_path])
-                    if not passed:
-                        candidate.verification_output = scan_err
-                        record("scan", False, scan_err.splitlines()[0][:200] if scan_err else "scan failed")
-                        return False
-                    record("scan", True, "ruff + bandit clean" if target_file_path.suffix.lower() == ".py" else "no Python files")
-
-                # 3. Darwinian Survival Gate: run the trusted profile through the isolated runner
-                rel = target_file_path.relative_to(sandbox).as_posix()
-                try:
-                    res = self.verification_runner.run(workspace=sandbox, profile=verification_profile, timeout=120)
-                except subprocess.TimeoutExpired:
-                    candidate.verification_output = "Darwinian Rejection: verification timed out"
-                    record("verification", False, f"{verification_profile} timed out")
-                    return False
-                except OutputLimitExceeded:
-                    candidate.verification_output = "Darwinian Rejection: verification output exceeded the host limit"
-                    record("verification", False, f"{verification_profile} output exceeded host limit")
-                    return False
-
-                candidate.verification_output = (res.stdout + "\n" + res.stderr).strip()
-                if res.returncode != 0:
-                    record("verification", False, f"{verification_profile} exit {res.returncode} (apoptosis)")
-                    return False  # Apoptosis
-                record("verification", True, f"{verification_profile} exit 0")
-
-                pointer_after = git_pointer.read_bytes() if git_pointer.is_file() else None
-                if pointer_before is None or pointer_after != pointer_before:
-                    candidate.verification_output = "Darwinian Rejection: verified code modified the worktree git pointer"
-                    record("git_pointer", False, "worktree git pointer moved")
-                    return False
-                record("git_pointer", True, "pointer unchanged")
-
-                # The accepted diff must come from the bytes that were scanned and tested. A runner that can
-                # write the workspace could leave different content (or a different mode) in the target.
-                try:
-                    current_bytes = target_file_path.read_bytes()
-                    current_mode = stat.S_IMODE(target_file_path.stat().st_mode)
-                except OSError:
-                    current_bytes, current_mode = None, None
-                if current_bytes != pinned_bytes or current_mode != pinned_mode:
-                    candidate.verification_output = "Darwinian Rejection: target changed during verification"
-                    record("target_stable", False, "target bytes or mode moved during verification")
-                    return False
-                record("target_stable", True, "scanned bytes are the diffed bytes")
-
-                # A zero exit is not enough: only the declared target may differ, and it must be an
-                # unstaged modification (no extra, staged, deleted or untracked files).
-                status = subprocess.run(
-                    ["git", "status", "--porcelain", "--untracked-files=all"],
-                    cwd=str(sandbox), capture_output=True, text=True,
-                )
-                unexpected = [
-                    line for line in status.stdout.splitlines()
-                    if not (line.startswith(" M") and line[3:].strip('"') == rel)
-                ]
-                if status.returncode != 0 or unexpected:
-                    candidate.verification_output = (
-                        "Darwinian Rejection: unexpected changes after verification: " + "; ".join(unexpected)[:300]
-                    )
-                    record("tree_clean", False, "; ".join(unexpected)[:200] or "git status failed")
-                    return False
-                record("tree_clean", True, "only the declared target differs")
-
-                diff_res = subprocess.run(
-                    ["git", "diff", "--", f":(literal){rel}"],
-                    cwd=str(sandbox), capture_output=True, text=True,
-                )
-                if diff_res.returncode != 0 or not diff_res.stdout:
-                    candidate.verification_output = "Darwinian Rejection: could not produce a verified diff"
-                    record("diff", False, "git diff empty or failed")
-                    return False
-                candidate.unified_diff = diff_res.stdout
-                record("diff", True, f"{len(diff_res.stdout.splitlines())} diff lines")
-                candidate.survival_passed = True
-                return True
 
         except Exception as e:
             candidate.verification_output = f"Sandbox Darwinian execution error: {str(e)}"

@@ -20,7 +20,7 @@ import fnmatch
 import urllib.request
 import urllib.error
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 DENIED_SECRET_PATTERNS = {
     ".env", ".env.local", "id_rsa", "id_ed25519", "auth.json",
@@ -175,6 +175,20 @@ class ToolRegistry:
         except Exception as exc:
             return {"error": f"Failed to write edited file: {exc}"}
 
+    _WALK_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist"})
+    _CODE_EXTS = (".py", ".ts", ".js", ".json", ".md", ".yaml", ".yml", ".html", ".css", ".go", ".rs")
+
+    def _collect_recursive_list(self, target_dir: Path, pattern: str) -> List[str]:
+        results: List[str] = []
+        for root, dirs, files in os.walk(target_dir):
+            dirs[:] = [d for d in dirs if d not in self._WALK_SKIP_DIRS]
+            for f in files:
+                if fnmatch.fnmatch(f, pattern):
+                    results.append(str((Path(root) / f).relative_to(self.workspace_root)))
+                    if len(results) >= 40:
+                        return results
+        return results
+
     def list_dir(self, path: str = ".", pattern: str = "*", recursive: bool = False) -> Dict[str, Any]:
         """List files and directories within a path."""
         try:
@@ -186,19 +200,10 @@ class ToolRegistry:
             return {"error": f"Directory not found: {target_dir}"}
 
         try:
-            results = []
             if recursive:
-                for root, dirs, files in os.walk(target_dir):
-                    dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "__pycache__", "dist")]
-                    for f in files:
-                        if fnmatch.fnmatch(f, pattern):
-                            full = Path(root) / f
-                            results.append(str(full.relative_to(self.workspace_root)))
-                            if len(results) >= 40:
-                                break
-                    if len(results) >= 40:
-                        break
+                results = self._collect_recursive_list(target_dir, pattern)
             else:
+                results = []
                 for item in target_dir.iterdir():
                     if fnmatch.fnmatch(item.name, pattern):
                         kind = "dir" if item.is_dir() else "file"
@@ -214,6 +219,19 @@ class ToolRegistry:
         except Exception as exc:
             return {"error": f"Failed to list directory: {exc}"}
 
+    def _search_file_matches(self, full: Path, pattern_lower: str, matches: List[str]) -> bool:
+        try:
+            lines = full.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            return False
+        for idx, line in enumerate(lines, 1):
+            if pattern_lower in line.lower():
+                rel = full.relative_to(self.workspace_root)
+                matches.append(f"{rel}:{idx}: {line.strip()[:150]}")
+                if len(matches) >= 30:
+                    return True
+        return False
+
     def search_code(self, pattern: str, path: str = ".") -> Dict[str, Any]:
         """Search for text across files in the workspace."""
         try:
@@ -221,29 +239,19 @@ class ToolRegistry:
         except PermissionError as pe:
             return {"error": str(pe)}
 
-        matches = []
+        matches: List[str] = []
+        pattern_lower = pattern.lower()
         try:
             for root, dirs, files in os.walk(target_dir):
-                dirs[:] = [d for d in dirs if d not in (".git", "node_modules", ".venv", "__pycache__", "dist")]
+                dirs[:] = [d for d in dirs if d not in self._WALK_SKIP_DIRS]
                 for f in files:
-                    if f.endswith((".py", ".ts", ".js", ".json", ".md", ".yaml", ".yml", ".html", ".css", ".go", ".rs")):
-                        full = Path(root) / f
-                        if self._is_secret_file(full):
-                            continue
-                        try:
-                            lines = full.read_text(encoding="utf-8", errors="ignore").splitlines()
-                            for idx, line in enumerate(lines, 1):
-                                if pattern.lower() in line.lower():
-                                    rel = full.relative_to(self.workspace_root)
-                                    matches.append(f"{rel}:{idx}: {line.strip()[:150]}")
-                                    if len(matches) >= 30:
-                                        break
-                        except Exception:
-                            pass
-                    if len(matches) >= 30:
-                        break
-                if len(matches) >= 30:
-                    break
+                    if not f.endswith(self._CODE_EXTS):
+                        continue
+                    full = Path(root) / f
+                    if self._is_secret_file(full):
+                        continue
+                    if self._search_file_matches(full, pattern_lower, matches):
+                        return {"pattern": pattern, "count": len(matches), "matches": matches}
 
             return {"pattern": pattern, "count": len(matches), "matches": matches}
         except Exception as exc:

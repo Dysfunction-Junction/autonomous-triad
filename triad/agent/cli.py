@@ -16,6 +16,7 @@ import sys
 import time
 import argparse
 import urllib.request
+from typing import Optional
 
 try:
     from triad.agent.runtime import AgentRuntime
@@ -159,55 +160,87 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv=None):
-    parser = build_arg_parser()
-    args = parser.parse_args(argv)
+def _run_noninteractive(runtime: AgentRuntime, combined_prompt: str, force_tier: Optional[str]) -> int:
+    def on_status(msg):
+        sys.stderr.write(f"{msg}\n")
+        sys.stderr.flush()
 
-    runtime = AgentRuntime(auto_approve=args.auto_approve, model_override=args.model, concise=args.concise)
+    try:
+        res = runtime.run_turn(user_input=combined_prompt, force_tier=force_tier, on_status=on_status)
+        print(res)
+        return 0
+    except KeyboardInterrupt:
+        sys.stderr.write("\n[Interrupted / Canceled]\n")
+        runtime.abort_current_turn()
+        return 130
 
-    if args.resume:
-        resumed = runtime.load_latest_session()
-        if resumed:
-            sys.stderr.write(f"\033[1;32m[Resumed]\033[0m Session {runtime.session_id} ({len(runtime.history)} prior messages loaded)\n")
+
+def _handle_model_cmd(runtime: AgentRuntime, user_input: str) -> None:
+    parts = user_input.split(maxsplit=1)
+    if len(parts) == 1:
+        print(f"Active Nous model: {runtime.model_override or DEFAULT_NOUS_MODEL}")
+    elif parts[1].strip().lower() in ("reset", "default"):
+        runtime.model_override = None
+        print(f"\033[1;33m[Model Reset]\033[0m Active Nous model: {DEFAULT_NOUS_MODEL}")
+    else:
+        runtime.model_override = parts[1].strip()
+        print(f"\033[1;32m[Model Override]\033[0m Active Nous model: {runtime.model_override}")
+
+
+def _print_repl_help() -> None:
+    print("\nCommands:")
+    print("  \033[1m/architect <query>\033[0m  Delegate a big decision directly to Claude Code / Codex")
+    print("  \033[1m/cancel\033[0m             Cancel or clear active turn state")
+    print("  \033[1m/status\033[0m             Show 5-hour quota, Nous model, and local engine health")
+    print("  \033[1m/model [id|reset]\033[0m   Show or override the Nous cloud model")
+    print("  \033[1m/compact\033[0m            Compress older turns to save context tokens")
+    print("  \033[1m/concise\033[0m            Toggle answer-first concise mode")
+    print("  \033[1m/clear\033[0m              Reset session conversation history")
+    print("  \033[1m/exit\033[0m               Exit Triad CLI (or Ctrl+C twice)\n")
+
+
+def _dispatch_repl_command(runtime: AgentRuntime, user_input: str, force_tier: Optional[str]) -> tuple[bool, Optional[str], str]:
+    """Handle slash commands. Returns (should_continue_loop, turn_force_tier, prompt_text)."""
+    lowered = user_input.lower()
+    if lowered in ("/cancel", "/abort"):
+        if runtime.abort_current_turn():
+            print("\033[1;33m[Canceled]\033[0m Active turn state cleared.")
         else:
-            sys.stderr.write("\033[1;33m[Notice]\033[0m No prior session found to resume. Starting fresh session.\n")
+            print("No active turn to cancel. (Press Ctrl+C during a running turn to cancel it)")
+        return True, force_tier, user_input
+    if lowered == "/status":
+        print_status(runtime)
+        return True, force_tier, user_input
+    if lowered == "/model" or lowered.startswith("/model "):
+        _handle_model_cmd(runtime, user_input)
+        return True, force_tier, user_input
+    if lowered == "/clear":
+        runtime.history = []
+        print("\033[1;33m[Cleared]\033[0m Conversation history reset.")
+        return True, force_tier, user_input
+    if lowered == "/compact":
+        res = runtime.compact_history()
+        print(f"\033[1;33m[Compacted]\033[0m Removed {res['removed']} older messages ({res['chars_before']} -> {res['chars_after']} chars).")
+        return True, force_tier, user_input
+    if lowered == "/concise":
+        runtime.concise = not runtime.concise
+        if runtime.history and runtime.history[0].get("role") == "system":
+            runtime.history[0]["content"] = runtime._get_system_prompt()
+        print(f"\033[1;33m[Concise Mode]\033[0m {'ON' if runtime.concise else 'OFF'}")
+        return True, force_tier, user_input
+    if lowered == "/help":
+        _print_repl_help()
+        return True, force_tier, user_input
+    if lowered.startswith(("/architect", "/council", "/ask-claude")):
+        parts = user_input.split(maxsplit=1)
+        if len(parts) == 1:
+            print("Usage: /architect <question or architectural decision>")
+            return True, force_tier, user_input
+        return False, "architect", parts[1]
+    return False, force_tier, user_input
 
-    force_tier = None
-    if args.force_heavy:
-        force_tier = "architect"
-    elif args.force_free:
-        force_tier = "free"
-    elif args.force_local:
-        force_tier = "local"
 
-    # Check for piped input from stdin without blocking
-    piped_stdin = read_piped_stdin()
-
-    # 1. Non-interactive / Print mode
-    if args.prompt or piped_stdin:
-        combined_prompt = args.prompt or ""
-        if piped_stdin:
-            combined_prompt = f"{combined_prompt}\n\n[Piped Input]:\n{piped_stdin}" if combined_prompt else piped_stdin
-
-        def on_status(msg):
-            # Print status to stderr in print mode so stdout remains clean for piping
-            sys.stderr.write(f"{msg}\n")
-            sys.stderr.flush()
-
-        try:
-            res = runtime.run_turn(
-                user_input=combined_prompt,
-                force_tier=force_tier,
-                on_status=on_status
-            )
-            print(res)
-            return 0
-        except KeyboardInterrupt:
-            sys.stderr.write("\n[Interrupted / Canceled]\n")
-            runtime.abort_current_turn()
-            return 130
-
-    # 2. Interactive REPL Mode
+def _run_repl(runtime: AgentRuntime, force_tier: Optional[str]) -> int:
     print_banner()
     last_sigint = 0.0
     while True:
@@ -217,86 +250,27 @@ def main(argv=None):
             now = time.monotonic()
             if now - last_sigint < 2.0:
                 print("\nExiting Triad Agent. Goodbye!")
-                break
+                return 0
             last_sigint = now
             print("\n\033[1;30m(Press Ctrl+C again or type /exit to quit)\033[0m")
             continue
         except EOFError:
             print("\nExiting Triad Agent. Goodbye!")
-            break
+            return 0
 
         if not user_input:
             continue
-
-        turn_force_tier = force_tier
-        lowered = user_input.lower()
-        if lowered in ("/exit", "/quit", "exit", "quit"):
+        if user_input.lower() in ("/exit", "/quit", "exit", "quit"):
             print("Exiting Triad Agent. Goodbye!")
-            break
-        elif lowered in ("/cancel", "/abort"):
-            canceled = runtime.abort_current_turn()
-            if canceled:
-                print("\033[1;33m[Canceled]\033[0m Active turn state cleared.")
-            else:
-                print("No active turn to cancel. (Press Ctrl+C during a running turn to cancel it)")
-            continue
-        elif lowered == "/status":
-            print_status(runtime)
-            continue
-        elif lowered == "/model" or lowered.startswith("/model "):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) == 1:
-                print(f"Active Nous model: {runtime.model_override or DEFAULT_NOUS_MODEL}")
-            elif parts[1].strip().lower() in ("reset", "default"):
-                runtime.model_override = None
-                print(f"\033[1;33m[Model Reset]\033[0m Active Nous model: {DEFAULT_NOUS_MODEL}")
-            else:
-                runtime.model_override = parts[1].strip()
-                print(f"\033[1;32m[Model Override]\033[0m Active Nous model: {runtime.model_override}")
-            continue
-        elif lowered == "/clear":
-            runtime.history = []
-            print("\033[1;33m[Cleared]\033[0m Conversation history reset.")
-            continue
-        elif lowered == "/compact":
-            res = runtime.compact_history()
-            print(f"\033[1;33m[Compacted]\033[0m Removed {res['removed']} older messages ({res['chars_before']} -> {res['chars_after']} chars).")
-            continue
-        elif lowered == "/concise":
-            runtime.concise = not runtime.concise
-            if runtime.history and runtime.history[0].get("role") == "system":
-                runtime.history[0]["content"] = runtime._get_system_prompt()
-            print(f"\033[1;33m[Concise Mode]\033[0m {'ON' if runtime.concise else 'OFF'}")
-            continue
-        elif lowered == "/help":
-            print("\nCommands:")
-            print("  \033[1m/architect <query>\033[0m  Delegate a big decision directly to Claude Code / Codex")
-            print("  \033[1m/cancel\033[0m             Cancel or clear active turn state")
-            print("  \033[1m/status\033[0m             Show 5-hour quota, Nous model, and local engine health")
-            print("  \033[1m/model [id|reset]\033[0m   Show or override the Nous cloud model")
-            print("  \033[1m/compact\033[0m            Compress older turns to save context tokens")
-            print("  \033[1m/concise\033[0m            Toggle answer-first concise mode")
-            print("  \033[1m/clear\033[0m              Reset session conversation history")
-            print("  \033[1m/exit\033[0m               Exit Triad CLI (or Ctrl+C twice)\n")
-            continue
-        elif lowered.startswith(("/architect", "/council", "/ask-claude")):
-            parts = user_input.split(maxsplit=1)
-            if len(parts) == 1:
-                print("Usage: /architect <question or architectural decision>")
-                continue
-            turn_force_tier = "architect"
-            user_input = parts[1]
+            return 0
 
-        def on_status(msg):
-            print(msg)
+        handled, turn_force_tier, prompt_text = _dispatch_repl_command(runtime, user_input, force_tier)
+        if handled:
+            continue
 
         try:
             print()
-            reply = runtime.run_turn(
-                user_input=user_input,
-                force_tier=turn_force_tier,
-                on_status=on_status
-            )
+            reply = runtime.run_turn(user_input=prompt_text, force_tier=turn_force_tier, on_status=print)
             if reply:
                 print(reply)
             print()
@@ -306,7 +280,28 @@ def main(argv=None):
         except Exception as exc:
             print(f"\n\033[1;31m[Error]\033[0m {exc}\n")
 
-    return 0
+
+def main(argv=None):
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    runtime = AgentRuntime(auto_approve=args.auto_approve, model_override=args.model, concise=args.concise)
+    if args.resume:
+        if runtime.load_latest_session():
+            sys.stderr.write(f"\033[1;32m[Resumed]\033[0m Session {runtime.session_id} ({len(runtime.history)} prior messages loaded)\n")
+        else:
+            sys.stderr.write("\033[1;33m[Notice]\033[0m No prior session found to resume. Starting fresh session.\n")
+
+    force_tier = "architect" if args.force_heavy else ("free" if args.force_free else ("local" if args.force_local else None))
+    piped_stdin = read_piped_stdin()
+
+    if args.prompt or piped_stdin:
+        combined_prompt = args.prompt or ""
+        if piped_stdin:
+            combined_prompt = f"{combined_prompt}\n\n[Piped Input]:\n{piped_stdin}" if combined_prompt else piped_stdin
+        return _run_noninteractive(runtime, combined_prompt, force_tier)
+
+    return _run_repl(runtime, force_tier)
 
 
 if __name__ == "__main__":

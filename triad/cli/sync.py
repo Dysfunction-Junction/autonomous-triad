@@ -11,58 +11,7 @@ _SECTION_RULE = "=" * 80
 _SECTION_RULE_NL = f"{_SECTION_RULE}\n"
 
 
-def cmd_sync(args):
-    """
-    Synchronize Triad runtime engine, CLI launchers, skills, and multi-repo pre-commit hooks.
-    Ensures zero drift between repository development and the live user execution environment.
-    """
-    try:
-        from triad.sync_manager import run_full_sync
-    except ImportError:
-        from sync_manager import run_full_sync
-
-    apply_flag = getattr(args, "apply", False)
-    dry_run = getattr(args, "dry_run", False) or not apply_flag
-    sync_all = getattr(args, "all", False)
-    is_json = getattr(args, "json", False)
-
-    include_engine = getattr(args, "engine", False)
-    include_launchers = getattr(args, "launchers", False)
-    include_skills = getattr(args, "skills", False)
-    include_hooks = getattr(args, "hooks", False)
-
-    comp = getattr(args, "component", None)
-    if comp == "all":
-        sync_all = True
-    elif comp == "engine":
-        include_engine = True
-    elif comp == "launchers":
-        include_launchers = True
-    elif comp == "skills":
-        include_skills = True
-    elif comp == "hooks":
-        include_hooks = True
-
-    if not (sync_all or include_engine or include_launchers or include_skills or include_hooks):
-        include_engine = True
-        include_launchers = True
-        include_skills = True
-
-    report = run_full_sync(
-        dry_run=dry_run,
-        sync_all=sync_all,
-        include_engine=include_engine,
-        include_launchers=include_launchers,
-        include_skills=include_skills,
-        include_hooks=include_hooks,
-    )
-
-    if is_json:
-        print(json.dumps(report, indent=2))
-        if report.get("has_error"):
-            sys.exit(1)
-        return
-
+def _print_sync_report(report: dict, dry_run: bool) -> None:
     print(_SECTION_RULE)
     print("               AUTONOMOUS MULTI-AGENT TRIAD: ECOSYSTEM SYNCHRONIZATION           ")
     print(_SECTION_RULE)
@@ -98,6 +47,9 @@ def cmd_sync(args):
         print()
 
     print(_SECTION_RULE)
+
+
+def _print_sync_outcome(report: dict, dry_run: bool, check_mode: bool) -> None:
     statuses = [report[k]["status"] for k in ("engine", "launchers", "skills") if report.get(k)]
     hook_actions = [h.get("action_taken") for h in report.get("hooks", [])]
     has_drift = (
@@ -105,22 +57,70 @@ def cmd_sync(args):
         or any(a in ("would_install", "installed") for a in hook_actions)
         or any(h.get("hook_status") != "installed" for h in report.get("hooks", []))
     )
-
     has_warning = any(st in ("warning", "degraded") for st in statuses)
-    check_mode = getattr(args, "check", False)
 
     if report.get("has_error"):
         print("[ERROR] TRIAD SYNC FAILED: Errors encountered during synchronization.")
         print(_SECTION_RULE_NL)
         sys.exit(1)
-    elif has_drift and dry_run:
+    if has_drift and dry_run:
         print("TRIAD SYNC: DRIFT DETECTED (Run with --apply to synchronize ecosystem)")
         print(_SECTION_RULE_NL)
         if check_mode:
             sys.exit(2)
-    elif has_warning:
+        return
+    if has_warning:
         print("TRIAD SYNC WARNING: Synchronization completed with warnings (e.g. junction failed, copied fallback).")
         print(_SECTION_RULE_NL)
-    else:
-        print("TRIAD SYNC COMPLETE: Zero drift maintained across development and runtime.")
-        print(_SECTION_RULE_NL)
+        return
+    print("TRIAD SYNC COMPLETE: Zero drift maintained across development and runtime.")
+    print(_SECTION_RULE_NL)
+
+
+def cmd_sync(args):
+    """
+    Synchronize Triad runtime engine, CLI launchers, skills, and multi-repo pre-commit hooks.
+    Ensures zero drift between repository development and the live user execution environment.
+    """
+    try:
+        from triad.sync_manager import run_full_sync
+    except ImportError:
+        from sync_manager import run_full_sync
+
+    apply_flag = getattr(args, "apply", False)
+    dry_run = getattr(args, "dry_run", False) or not apply_flag
+    is_json = getattr(args, "json", False)
+
+    flags = {
+        "all": getattr(args, "all", False),
+        "engine": getattr(args, "engine", False),
+        "launchers": getattr(args, "launchers", False),
+        "skills": getattr(args, "skills", False),
+        "hooks": getattr(args, "hooks", False),
+    }
+    comp = getattr(args, "component", None)
+    if comp in flags:
+        flags[comp] = True
+
+    if not any(flags.values()):
+        flags["engine"] = True
+        flags["launchers"] = True
+        flags["skills"] = True
+
+    report = run_full_sync(
+        dry_run=dry_run,
+        sync_all=flags["all"],
+        include_engine=flags["engine"],
+        include_launchers=flags["launchers"],
+        include_skills=flags["skills"],
+        include_hooks=flags["hooks"],
+    )
+
+    if is_json:
+        print(json.dumps(report, indent=2))
+        if report.get("has_error"):
+            sys.exit(1)
+        return
+
+    _print_sync_report(report, dry_run)
+    _print_sync_outcome(report, dry_run, getattr(args, "check", False))

@@ -80,28 +80,30 @@ def _norm_path_str(p: Any) -> str:
     return s.lower() if os.name == "nt" else s
 
 
+def _win_reparse_target(path: Path) -> Tuple[bool, Optional[str]]:
+    if hasattr(os.path, "isjunction") and os.path.isjunction(str(path)):
+        try:
+            return True, _norm_path_str(os.readlink(str(path)))
+        except OSError:
+            return True, None
+    if path.is_symlink():
+        return True, _norm_path_str(path.resolve())
+    import ctypes
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+    if attrs != -1 and (attrs & 0x0400):
+        try:
+            return True, _norm_path_str(os.readlink(str(path)))
+        except OSError:
+            return False, None
+    return False, None
+
+
 def _is_junction_or_link(path: Path) -> Tuple[bool, Optional[str]]:
     """Determine if directory is an NTFS junction or symlink and resolve target."""
     try:
         if os.name == "nt":
-            if hasattr(os.path, "isjunction") and os.path.isjunction(str(path)):
-                try:
-                    target = os.readlink(str(path))
-                    return True, _norm_path_str(target)
-                except OSError:
-                    return True, None
-            if path.is_symlink():
-                return True, _norm_path_str(path.resolve())
-            import ctypes
-            FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-            if attrs != -1 and (attrs & FILE_ATTRIBUTE_REPARSE_POINT):
-                try:
-                    target = os.readlink(str(path))
-                    return True, _norm_path_str(target)
-                except OSError:
-                    return False, None
-        elif path.is_symlink():
+            return _win_reparse_target(path)
+        if path.is_symlink():
             return True, _norm_path_str(path.resolve())
     except Exception:
         pass
@@ -226,6 +228,142 @@ def _save_custom_advisors_overlay(backup_advisors_path: Path, overlay_path: Path
         return f"Failed saving custom advisors overlay: {e}"
 
 
+def _check_engine_containment(r: Path, target_triad: Path, is_link: bool, result: Dict[str, Any]) -> bool:
+    anchor = target_triad.parent.resolve() / target_triad.name
+    if anchor == r and not is_link:
+        result["status"] = "error"
+        result["detail"] = "Source and target resolve to the exact same physical directory; aborting to prevent self-deletion."
+        return False
+    if anchor in r.parents or (r in anchor.parents and not is_link):
+        result["status"] = "error"
+        result["detail"] = "Source and target cannot be parents/ancestors of each other; aborting to prevent circular containment."
+        return False
+    return True
+
+
+def _is_live_junction_to(repo_triad: Path, target_triad: Path, is_link: bool) -> bool:
+    if not (os.path.lexists(str(target_triad)) and is_link and os.path.exists(str(target_triad))):
+        return False
+    try:
+        return os.path.samefile(str(target_triad), str(repo_triad))
+    except OSError:
+        return False
+
+
+def _acquire_sync_lock(lock_file: Path, lock_timeout: float) -> Optional[int]:
+    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR)
+    deadline = time.monotonic() + lock_timeout
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(lock_fd, 0, 0)
+                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock_fd
+        except OSError:
+            if time.monotonic() > deadline:
+                os.close(lock_fd)
+                return None
+            time.sleep(0.05)
+
+
+def _release_sync_lock(lock_fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(lock_fd, 0, 0)
+            msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(lock_fd)
+    except Exception:
+        pass
+
+
+def _rollback_engine_target(target_triad: Path, backup: Path, backed_up: bool, raw_old_link_target: Optional[str]) -> None:
+    _clear_target(target_triad)
+    if backed_up and backup.exists():
+        try:
+            os.rename(str(backup), str(target_triad))
+            return
+        except Exception:
+            pass
+    if raw_old_link_target:
+        clean_old = _clean_link_target(raw_old_link_target)
+        if clean_old:
+            _create_link_or_junction(target_triad, Path(clean_old))
+
+
+def _prepare_target_for_link(
+    repo_triad: Path, target_triad: Path, is_link: bool, backup: Path, result: Dict[str, Any]
+) -> Tuple[bool, bool, Optional[str]]:
+    raw_old = None
+    if is_link:
+        try:
+            raw_old = os.readlink(str(target_triad))
+        except OSError:
+            raw_old = None
+    if os.path.lexists(str(target_triad)) and not is_link:
+        try:
+            os.rename(str(target_triad), str(backup))
+            overlay_err = _save_custom_advisors_overlay(
+                backup / "advisors.json", target_triad.parent / "advisors.local.json", repo_triad / "advisors.json"
+            )
+            if overlay_err:
+                result["detail"] = (result.get("detail", "") + f" ({overlay_err})").strip()
+            return True, True, raw_old
+        except OSError as e:
+            result["status"] = "error"
+            result["detail"] = f"Failed to atomically back up existing directory before junctioning: {e}"
+            return False, False, raw_old
+    if os.path.lexists(str(target_triad)) and is_link and not _rm_link(target_triad):
+        result["status"] = "error"
+        result["detail"] = f"Failed removing existing junction at {target_triad}; aborting to prevent overwrite."
+        return False, False, raw_old
+    return True, False, raw_old
+
+
+def _install_engine_link(
+    repo_triad: Path, target_triad: Path, backup: Path, backed_up: bool, raw_old: Optional[str], result: Dict[str, Any]
+) -> None:
+    if os.name == "nt":
+        if _create_link_or_junction(target_triad, repo_triad):
+            result["status"] = "synchronized"
+            result["action_taken"] = "junction_created"
+            result["detail"] = f"Created live NTFS junction: {target_triad} -> {repo_triad}"
+            _prune_old_backups(target_triad.parent, keep=5, protect=backup)
+            return
+        try:
+            shutil.copytree(str(repo_triad), str(target_triad), dirs_exist_ok=True)
+            result["status"] = "warning"
+            result["action_taken"] = "copied"
+            result["detail"] = "Degraded to copy (NTFS junction creation failed; verify privileges)"
+            _prune_old_backups(target_triad.parent, keep=5, protect=backup)
+        except Exception as e:
+            _rollback_engine_target(target_triad, backup, backed_up, raw_old)
+            result["status"] = "error"
+            result["detail"] = f"Failed creating junction and copy fallback failed: {e}"
+        return
+
+    try:
+        target_triad.symlink_to(repo_triad.resolve())
+        result["status"] = "synchronized"
+        result["action_taken"] = "symlink_created"
+        result["detail"] = f"Created symlink: {target_triad} -> {repo_triad}"
+        _prune_old_backups(target_triad.parent, keep=5, protect=backup)
+    except Exception as e:
+        _rollback_engine_target(target_triad, backup, backed_up, raw_old)
+        result["status"] = "error"
+        result["detail"] = f"Failed creating symlink: {e}"
+
+
 def sync_engine(
     repo_triad: Path,
     target_triad: Path,
@@ -252,175 +390,74 @@ def sync_engine(
 
     r = repo_triad.resolve()
     is_link, _ = _is_junction_or_link(target_triad)
-
-    # Containment & Self-Deletion Guards (test anchor without following leaf junction)
-    anchor = target_triad.parent.resolve() / target_triad.name
-    if anchor == r and not is_link:
-        result["status"] = "error"
-        result["detail"] = "Source and target resolve to the exact same physical directory; aborting to prevent self-deletion."
+    if not _check_engine_containment(r, target_triad, is_link, result):
         return result
-    if anchor in r.parents or (r in anchor.parents and not is_link):
-        result["status"] = "error"
-        result["detail"] = "Source and target cannot be parents/ancestors of each other; aborting to prevent circular containment."
+    if _is_live_junction_to(repo_triad, target_triad, is_link):
+        result["status"] = "junction_ok"
+        result["detail"] = f"Live junction active: {target_triad} -> {repo_triad}"
         return result
-
-    if os.path.lexists(str(target_triad)) and is_link and os.path.exists(str(target_triad)):
-        try:
-            if os.path.samefile(str(target_triad), str(repo_triad)):
-                result["status"] = "junction_ok"
-                result["detail"] = f"Live junction active: {target_triad} -> {repo_triad}"
-                return result
-        except OSError:
-            pass
-
     if dry_run:
         result["status"] = "drift_detected"
         result["action_taken"] = "would_link"
         result["detail"] = f"Would establish junction: {target_triad} -> {repo_triad}"
         return result
 
-    # Ensure parent directory exists
     target_triad.parent.mkdir(parents=True, exist_ok=True)
-
-    # Acquire OS-level file lock with non-blocking retry to prevent races
-    lock_file = target_triad.parent / ".triad_sync.lock"
-    lock_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR)
-    deadline = time.monotonic() + lock_timeout
-    while True:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(lock_fd, 0, 0)
-                msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.monotonic() > deadline:
-                os.close(lock_fd)
-                result["status"] = "error"
-                result["detail"] = "Sync lock held by another process; timeout waiting for lock."
-                return result
-            time.sleep(0.05)
+    lock_fd = _acquire_sync_lock(target_triad.parent / ".triad_sync.lock", lock_timeout)
+    if lock_fd is None:
+        result["status"] = "error"
+        result["detail"] = "Sync lock held by another process; timeout waiting for lock."
+        return result
 
     try:
-        # Re-check state inside locked section to eliminate TOCTOU window
         r = repo_triad.resolve()
         is_link, _ = _is_junction_or_link(target_triad)
-
-        anchor = target_triad.parent.resolve() / target_triad.name
-        if anchor == r and not is_link:
-            result["status"] = "error"
-            result["detail"] = "Source and target resolve to the exact same physical directory; aborting."
+        if not _check_engine_containment(r, target_triad, is_link, result):
             return result
-        if anchor in r.parents or (r in anchor.parents and not is_link):
-            result["status"] = "error"
-            result["detail"] = "Source and target cannot be parents/ancestors of each other; aborting."
+        if _is_live_junction_to(repo_triad, target_triad, is_link):
+            result["status"] = "junction_ok"
+            result["detail"] = f"Live junction active: {target_triad} -> {repo_triad}"
             return result
-
-        if os.path.lexists(str(target_triad)) and is_link and os.path.exists(str(target_triad)):
-            try:
-                if os.path.samefile(str(target_triad), str(repo_triad)):
-                    result["status"] = "junction_ok"
-                    result["detail"] = f"Live junction active: {target_triad} -> {repo_triad}"
-                    return result
-            except OSError:
-                pass
 
         backup = target_triad.parent / f"triad_backup_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        backed_up = False
-        raw_old_link_target = None
-        if is_link:
-            try:
-                raw_old_link_target = os.readlink(str(target_triad))
-            except OSError:
-                raw_old_link_target = None
-
-        if os.path.lexists(str(target_triad)) and not is_link:
-            try:
-                os.rename(str(target_triad), str(backup))
-                backed_up = True
-                overlay_err = _save_custom_advisors_overlay(backup / "advisors.json", target_triad.parent / "advisors.local.json", repo_triad / "advisors.json")
-                if overlay_err:
-                    result["detail"] = (result.get("detail", "") + f" ({overlay_err})").strip()
-            except OSError as e:
-                result["status"] = "error"
-                result["detail"] = f"Failed to atomically back up existing directory before junctioning: {e}"
-                return result
-        elif os.path.lexists(str(target_triad)) and is_link:
-            if not _rm_link(target_triad):
-                result["status"] = "error"
-                result["detail"] = f"Failed removing existing junction at {target_triad}; aborting to prevent overwrite."
-                return result
-
-        if os.name == "nt":
-            junction_ok = _create_link_or_junction(target_triad, repo_triad)
-
-            if junction_ok:
-                result["status"] = "synchronized"
-                result["action_taken"] = "junction_created"
-                result["detail"] = f"Created live NTFS junction: {target_triad} -> {repo_triad}"
-                _prune_old_backups(target_triad.parent, keep=5, protect=backup)
-            else:
-                # Fallback to copy if junction fails
-                try:
-                    shutil.copytree(str(repo_triad), str(target_triad), dirs_exist_ok=True)
-                    result["status"] = "warning"
-                    result["action_taken"] = "copied"
-                    result["detail"] = "Degraded to copy (NTFS junction creation failed; verify privileges)"
-                    _prune_old_backups(target_triad.parent, keep=5, protect=backup)
-                except Exception as e:
-                    # Rollback backup or previous link on failure safely without deleting target
-                    _clear_target(target_triad)
-                    if backed_up and backup.exists():
-                        try:
-                            os.rename(str(backup), str(target_triad))
-                        except Exception:
-                            pass
-                    elif raw_old_link_target:
-                        clean_old = _clean_link_target(raw_old_link_target)
-                        if clean_old:
-                            _create_link_or_junction(target_triad, Path(clean_old))
-                    result["status"] = "error"
-                    result["detail"] = f"Failed creating junction and copy fallback failed: {e}"
-        else:
-            try:
-                target_triad.symlink_to(repo_triad.resolve())
-                result["status"] = "synchronized"
-                result["action_taken"] = "symlink_created"
-                result["detail"] = f"Created symlink: {target_triad} -> {repo_triad}"
-                _prune_old_backups(target_triad.parent, keep=5, protect=backup)
-            except Exception as e:
-                _clear_target(target_triad)
-                if backed_up and backup.exists():
-                    try:
-                        os.rename(str(backup), str(target_triad))
-                    except Exception:
-                        pass
-                elif raw_old_link_target:
-                    clean_old = _clean_link_target(raw_old_link_target)
-                    if clean_old:
-                        _create_link_or_junction(target_triad, Path(clean_old))
-                result["status"] = "error"
-                result["detail"] = f"Failed creating symlink: {e}"
+        ok, backed_up, raw_old = _prepare_target_for_link(repo_triad, target_triad, is_link, backup, result)
+        if not ok:
+            return result
+        _install_engine_link(repo_triad, target_triad, backup, backed_up, raw_old, result)
     finally:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(lock_fd, 0, 0)
-                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except Exception:
-            pass
-        try:
-            os.close(lock_fd)
-        except Exception:
-            pass
+        _release_sync_lock(lock_fd)
 
     return result
+
+
+def _launcher_needs_copy(src: Path, dst: Path, normalize_newlines: bool) -> bool:
+    if not dst.exists():
+        return True
+    h_src = _file_hash(src, normalize_newlines=normalize_newlines)
+    h_dst = _file_hash(dst, normalize_newlines=normalize_newlines)
+    return h_src is None or h_dst is None or h_src != h_dst
+
+
+def _atomic_copy_launcher(src: Path, dst: Path, name: str, target_bin: Path, errors: List[str]) -> None:
+    tmp_dst = target_bin / f".{name}.{os.getpid()}.tmp"
+    try:
+        if name == "triad":
+            tmp_dst.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+        else:
+            shutil.copy2(str(src), str(tmp_dst))
+        try:
+            tmp_dst.chmod(0o755)
+        except Exception:
+            pass
+        os.replace(str(tmp_dst), str(dst))
+    except Exception as e:
+        errors.append(f"{name}: {e}")
+    finally:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except Exception:
+                pass
 
 
 def sync_launchers(
@@ -455,48 +492,15 @@ def sync_launchers(
     env_paths = [_norm_path_str(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     result["path_ok"] = _norm_path_str(target_bin) in env_paths
 
-    launcher_names = ["triad.cmd", "triad.ps1", "triad", "tr.cmd", "tr.ps1"]
     updated = []
-
-    for name in launcher_names:
+    for name in ("triad.cmd", "triad.ps1", "triad", "tr.cmd", "tr.ps1"):
         src = bin_source / name
         dst = target_bin / name
-        if not src.exists():
+        if not src.exists() or not _launcher_needs_copy(src, dst, name == "triad"):
             continue
-
-        needs_copy = False
-        if not dst.exists():
-            needs_copy = True
-        else:
-            is_sh = (name == "triad")
-            h_src = _file_hash(src, normalize_newlines=is_sh)
-            h_dst = _file_hash(dst, normalize_newlines=is_sh)
-            if h_src is None or h_dst is None or h_src != h_dst:
-                needs_copy = True
-
-        if needs_copy:
-            updated.append(name)
-            if not dry_run:
-                tmp_dst = target_bin / f".{name}.{os.getpid()}.tmp"
-                try:
-                    if name == "triad":
-                        content = src.read_bytes().replace(b"\r\n", b"\n")
-                        tmp_dst.write_bytes(content)
-                    else:
-                        shutil.copy2(str(src), str(tmp_dst))
-                    try:
-                        tmp_dst.chmod(0o755)
-                    except Exception:
-                        pass
-                    os.replace(str(tmp_dst), str(dst))
-                except Exception as e:
-                    result["errors"].append(f"{name}: {e}")
-                finally:
-                    if tmp_dst.exists():
-                        try:
-                            tmp_dst.unlink()
-                        except Exception:
-                            pass
+        updated.append(name)
+        if not dry_run:
+            _atomic_copy_launcher(src, dst, name, target_bin, result["errors"])
 
     if result["errors"]:
         result["status"] = "error"
@@ -510,6 +514,53 @@ def sync_launchers(
         result["detail"] = "All launchers up to date with repository versions."
 
     return result
+
+
+def _sync_skill_copy(skill_source: Path, target_skill: Path, dry_run: bool, errors: List[str]) -> List[str]:
+    updated = []
+    for src_file in skill_source.rglob("*"):
+        if not src_file.is_file() or "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
+            continue
+        rel = src_file.relative_to(skill_source)
+        dst_file = target_skill / rel
+        if not _launcher_needs_copy(src_file, dst_file, False):
+            continue
+        updated.append(str(rel))
+        if dry_run:
+            continue
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = dst_file.parent / f".{dst_file.name}.{os.getpid()}.tmp"
+        try:
+            shutil.copy2(str(src_file), str(tmp_file))
+            os.replace(str(tmp_file), str(dst_file))
+        except Exception as e:
+            errors.append(f"{rel}: {e}")
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except Exception:
+                    pass
+    return updated
+
+
+def _prune_stale_skills(skill_source: Path, target_skill: Path, dry_run: bool, errors: List[str]) -> List[str]:
+    has_source_files = (skill_source / "SKILL.md").exists() or any(skill_source.glob("*.py")) or any(skill_source.glob("*.md"))
+    if not (target_skill.exists() and has_source_files):
+        return []
+    deleted = []
+    for dst_file in target_skill.rglob("*"):
+        if not dst_file.is_file() or dst_file.is_symlink() or "__pycache__" in dst_file.parts or dst_file.suffix == ".pyc":
+            continue
+        rel = dst_file.relative_to(target_skill)
+        if not (skill_source / rel).exists():
+            deleted.append(str(rel))
+            if not dry_run:
+                try:
+                    dst_file.unlink()
+                except Exception as e:
+                    errors.append(f"delete {rel}: {e}")
+    return deleted
 
 
 def sync_skills(
@@ -539,57 +590,8 @@ def sync_skills(
     if not dry_run:
         target_skill.mkdir(parents=True, exist_ok=True)
 
-    updated = []
-
-    for src_file in skill_source.rglob("*"):
-        if not src_file.is_file() or "__pycache__" in src_file.parts or src_file.suffix == ".pyc":
-            continue
-        rel = src_file.relative_to(skill_source)
-        dst_file = target_skill / rel
-
-        needs_copy = False
-        if not dst_file.exists():
-            needs_copy = True
-        else:
-            h_src = _file_hash(src_file)
-            h_dst = _file_hash(dst_file)
-            if h_src is None or h_dst is None or h_src != h_dst:
-                needs_copy = True
-
-        if needs_copy:
-            updated.append(str(rel))
-            if not dry_run:
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_file = dst_file.parent / f".{dst_file.name}.{os.getpid()}.tmp"
-                try:
-                    shutil.copy2(str(src_file), str(tmp_file))
-                    os.replace(str(tmp_file), str(dst_file))
-                except Exception as e:
-                    result["errors"].append(f"{rel}: {e}")
-                finally:
-                    if tmp_file.exists():
-                        try:
-                            tmp_file.unlink()
-                        except Exception:
-                            pass
-
-    # Prune deletion drift: remove target files that no longer exist in skill_source
-    # Only prune if source actually contains valid skill files (prevents wiping on partial checkout)
-    has_source_files = (skill_source / "SKILL.md").exists() or any(skill_source.glob("*.py")) or any(skill_source.glob("*.md"))
-    deleted = []
-    if target_skill.exists() and has_source_files:
-        for dst_file in target_skill.rglob("*"):
-            if not dst_file.is_file() or dst_file.is_symlink() or "__pycache__" in dst_file.parts or dst_file.suffix == ".pyc":
-                continue
-            rel = dst_file.relative_to(target_skill)
-            src_file = skill_source / rel
-            if not src_file.exists():
-                deleted.append(str(rel))
-                if not dry_run:
-                    try:
-                        dst_file.unlink()
-                    except Exception as e:
-                        result["errors"].append(f"delete {rel}: {e}")
+    updated = _sync_skill_copy(skill_source, target_skill, dry_run, result["errors"])
+    deleted = _prune_stale_skills(skill_source, target_skill, dry_run, result["errors"])
 
     if result["errors"]:
         result["status"] = "error"
@@ -637,6 +639,64 @@ def _resolve_repo_hooks_dir(repo: Path) -> Optional[Path]:
     return None
 
 
+def _inspect_repo_hook(hook_file: Path, entry: Dict[str, Any]) -> None:
+    if not hook_file.exists():
+        entry["hook_status"] = "not_installed"
+        entry["detail"] = "No pre-commit hook installed"
+        return
+    try:
+        content = hook_file.read_text(encoding="utf-8", errors="replace")
+        if HOOK_MARKER in content or "triad gate" in content:
+            entry["hook_status"] = "installed"
+            entry["detail"] = "Triad pre-commit gate hook active"
+        else:
+            entry["hook_status"] = "third_party"
+            entry["detail"] = "Third-party pre-commit hook present"
+    except Exception as e:
+        entry["hook_status"] = "error"
+        entry["detail"] = f"Error reading hook: {e}"
+
+
+def _install_default_triad_hook(hooks_dir: Path, hook_file: Path, dry_run: bool, entry: Dict[str, Any]) -> None:
+    if dry_run:
+        entry["action_taken"] = "would_install"
+        entry["detail"] = "Would install Triad pre-commit gate hook"
+        return
+    try:
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        template = (
+            "#!/bin/sh\n"
+            f"{HOOK_MARKER}\n"
+            "# Automatically verifies type safety, test suites, and Advisory Council review in an isolated worktree.\n\n"
+            "if [ \"$TRIAD_GATE_ACTIVE\" = \"1\" ]; then\n"
+            "    exit 0\n"
+            "fi\n\n"
+            "echo \"[Triad Hook] Running pre-commit gate...\"\n"
+            "if command -v triad >/dev/null 2>&1; then\n"
+            "    triad gate --worktree --apply-verified\n"
+            "    exit $?\n"
+            "elif command -v python >/dev/null 2>&1 && python -c \"import triad\" >/dev/null 2>&1; then\n"
+            "    python -m triad gate --worktree --apply-verified\n"
+            "    exit $?\n"
+            "else\n"
+            "    echo \"[Triad Hook Warning] Triad CLI not found on PATH or via python module; skipping gate.\"\n"
+            "    exit 0\n"
+            "fi\n"
+        )
+        # Strictly write binary UTF-8 with LF only (\n) to prevent CRLF \r errors in sh
+        hook_file.write_bytes(template.encode("utf-8"))
+        try:
+            hook_file.chmod(0o755)
+        except Exception:
+            pass
+        entry["hook_status"] = "installed"
+        entry["action_taken"] = "installed"
+        entry["detail"] = "Installed Triad pre-commit gate hook"
+    except Exception as e:
+        entry["hook_status"] = "error"
+        entry["detail"] = f"Failed installing hook: {e}"
+
+
 def sync_hooks(
     repos: Optional[List[Path]] = None,
     install_missing: bool = False,
@@ -658,7 +718,6 @@ def sync_hooks(
             "action_taken": "none",
             "detail": ""
         }
-
         hooks_dir = _resolve_repo_hooks_dir(repo)
         if not hooks_dir:
             entry["detail"] = "Repository or .git folder not found on disk"
@@ -666,62 +725,9 @@ def sync_hooks(
             continue
 
         hook_file = hooks_dir / "pre-commit"
-        has_hook = hook_file.exists()
-
-        if has_hook:
-            try:
-                content = hook_file.read_text(encoding="utf-8", errors="replace")
-                if HOOK_MARKER in content or "triad gate" in content:
-                    entry["hook_status"] = "installed"
-                    entry["detail"] = "Triad pre-commit gate hook active"
-                else:
-                    entry["hook_status"] = "third_party"
-                    entry["detail"] = "Third-party pre-commit hook present"
-            except Exception as e:
-                entry["hook_status"] = "error"
-                entry["detail"] = f"Error reading hook: {e}"
-        else:
-            entry["hook_status"] = "not_installed"
-            entry["detail"] = "No pre-commit hook installed"
-
+        _inspect_repo_hook(hook_file, entry)
         if install_missing and entry["hook_status"] == "not_installed":
-            if dry_run:
-                entry["action_taken"] = "would_install"
-                entry["detail"] = "Would install Triad pre-commit gate hook"
-            else:
-                try:
-                    hooks_dir.mkdir(parents=True, exist_ok=True)
-                    template = (
-                        "#!/bin/sh\n"
-                        f"{HOOK_MARKER}\n"
-                        "# Automatically verifies type safety, test suites, and Advisory Council review in an isolated worktree.\n\n"
-                        "if [ \"$TRIAD_GATE_ACTIVE\" = \"1\" ]; then\n"
-                        "    exit 0\n"
-                        "fi\n\n"
-                        "echo \"[Triad Hook] Running pre-commit gate...\"\n"
-                        "if command -v triad >/dev/null 2>&1; then\n"
-                        "    triad gate --worktree --apply-verified\n"
-                        "    exit $?\n"
-                        "elif command -v python >/dev/null 2>&1 && python -c \"import triad\" >/dev/null 2>&1; then\n"
-                        "    python -m triad gate --worktree --apply-verified\n"
-                        "    exit $?\n"
-                        "else\n"
-                        "    echo \"[Triad Hook Warning] Triad CLI not found on PATH or via python module; skipping gate.\"\n"
-                        "    exit 0\n"
-                        "fi\n"
-                    )
-                    # Strictly write binary UTF-8 with LF only (\n) to prevent CRLF \r errors in sh
-                    hook_file.write_bytes(template.encode("utf-8"))
-                    try:
-                        hook_file.chmod(0o755)
-                    except Exception:
-                        pass
-                    entry["hook_status"] = "installed"
-                    entry["action_taken"] = "installed"
-                    entry["detail"] = "Installed Triad pre-commit gate hook"
-                except Exception as e:
-                    entry["hook_status"] = "error"
-                    entry["detail"] = f"Failed installing hook: {e}"
+            _install_default_triad_hook(hooks_dir, hook_file, dry_run, entry)
 
         repo_results.append(entry)
 
@@ -744,6 +750,18 @@ def _find_git_root(start_dir: Path) -> Path:
     return start_dir.parent
 
 
+_SKIPPED_PER_FLAGS = "Skipped per flags"
+
+
+def _skipped_component(comp: str) -> Dict[str, Any]:
+    return {"component": comp, "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
+
+
+def _hook_entry_has_error(h: Dict[str, Any]) -> bool:
+    detail = h.get("detail", "")
+    return h.get("hook_status") == "error" or "Failed" in detail or "Error" in detail
+
+
 def run_full_sync(
     repo_root: Optional[Path] = None,
     dry_run: bool = False,
@@ -759,27 +777,17 @@ def run_full_sync(
     """
     root = repo_root or _find_git_root(TRIAD_DIR)
     home = Path.home()
-    triad_dir = home / ".agents" / "triad"
-    local_bin = home / ".local" / "bin"
-    skill_dir = home / ".agents" / "skills" / "claude-advisor"
     target_repos = repos if repos is not None else get_default_repos()
 
-    # Determine which components to execute
     do_all = sync_all or (include_engine and include_launchers and include_skills and not include_hooks)
-    do_engine = do_all or include_engine
-    do_launchers = do_all or include_launchers
-    do_skills = do_all or include_skills
-    do_hooks = sync_all or include_hooks
-
-    _SKIPPED_PER_FLAGS = "Skipped per flags"
-    engine_res = sync_engine(root / "triad", triad_dir, dry_run=dry_run) if do_engine else {"component": "engine", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
-    launchers_res = sync_launchers(root / "bin", local_bin, dry_run=dry_run) if do_launchers else {"component": "launchers", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
-    skills_res = sync_skills(root / "skills" / "claude-advisor", skill_dir, dry_run=dry_run) if do_skills else {"component": "skills", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
-    hooks_res = sync_hooks(target_repos, install_missing=(sync_all or include_hooks), dry_run=dry_run) if (do_hooks or do_all) else []
+    engine_res = sync_engine(root / "triad", home / ".agents" / "triad", dry_run=dry_run) if (do_all or include_engine) else _skipped_component("engine")
+    launchers_res = sync_launchers(root / "bin", home / ".local" / "bin", dry_run=dry_run) if (do_all or include_launchers) else _skipped_component("launchers")
+    skills_res = sync_skills(root / "skills" / "claude-advisor", home / ".agents" / "skills" / "claude-advisor", dry_run=dry_run) if (do_all or include_skills) else _skipped_component("skills")
+    hooks_res = sync_hooks(target_repos, install_missing=(sync_all or include_hooks), dry_run=dry_run) if (sync_all or include_hooks or do_all) else []
 
     has_error = (
-        any(res.get("status") in ("error", "failed") for res in [engine_res, launchers_res, skills_res] if res.get("status") != "skipped")
-        or any(h.get("hook_status") == "error" or "Failed" in h.get("detail", "") or "Error" in h.get("detail", "") for h in hooks_res)
+        any(res.get("status") in ("error", "failed") for res in (engine_res, launchers_res, skills_res) if res.get("status") != "skipped")
+        or any(_hook_entry_has_error(h) for h in hooks_res)
     )
 
     return {

@@ -118,27 +118,32 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             return base + "\nCONCISE MODE: Reply in 1-5 short lines or bullets. Answer first; skip preamble.\n"
         return base + "\n"
 
+    @staticmethod
+    def _first_nonempty_key(mapping: Any, keys: Tuple[str, ...]) -> Optional[str]:
+        if not isinstance(mapping, dict):
+            return None
+        for key_name in keys:
+            token = mapping.get(key_name)
+            if isinstance(token, str) and token.strip():
+                return token.strip()
+        return None
+
     def _get_nous_api_key(self) -> Optional[str]:
         env_key = os.environ.get("NOUS_API_KEY")
         if isinstance(env_key, str) and env_key.strip():
             return env_key.strip()
-        if NOUS_AUTH_PATH.exists():
-            try:
-                data = json.loads(NOUS_AUTH_PATH.read_text(encoding="utf-8"))
-                providers = data.get("providers")
-                nous_auth = providers.get("nous") if isinstance(providers, dict) else None
-                if isinstance(nous_auth, dict):
-                    for key_name in ("agent_key", "access_token", "api_key"):
-                        token = nous_auth.get(key_name)
-                        if isinstance(token, str) and token.strip():
-                            return token.strip()
-                for key_name in ("api_key", "access_token", "token"):
-                    token = data.get(key_name)
-                    if isinstance(token, str) and token.strip():
-                        return token.strip()
-            except Exception:
-                pass
-        return None
+        if not NOUS_AUTH_PATH.exists():
+            return None
+        try:
+            data = json.loads(NOUS_AUTH_PATH.read_text(encoding="utf-8"))
+            providers = data.get("providers")
+            nous_auth = providers.get("nous") if isinstance(providers, dict) else None
+            return (
+                self._first_nonempty_key(nous_auth, ("agent_key", "access_token", "api_key"))
+                or self._first_nonempty_key(data, ("api_key", "access_token", "token"))
+            )
+        except Exception:
+            return None
 
     def _call_http_openai_compatible(
         self,
@@ -220,6 +225,92 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             raise RuntimeError(f"CLI Error: {text[:200]}")
         return text.strip()
 
+    def _call_tier_cloud_free(
+        self,
+        decision: RoutingDecision,
+        messages: List[Dict[str, str]],
+        on_status: Optional[Callable[[str], None]],
+    ) -> str:
+        key = self._get_nous_api_key()
+        if self.model_override:
+            candidates = [self.model_override]
+        else:
+            lead = (
+                decision.model_name
+                if decision.selected_tier == ModelTier.TIER_2_CLOUD_FREE and decision.model_name
+                else DEFAULT_NOUS_MODEL
+            )
+            candidates = list(dict.fromkeys([lead] + list(NOUS_MODEL_CASCADE)))
+
+        nous_exc: Optional[Exception] = None
+        for idx, nous_model in enumerate(candidates):
+            try:
+                self._last_usage = (0, 0)
+                text = self._call_http_openai_compatible(
+                    base_url="https://inference-api.nousresearch.com/v1",
+                    model=nous_model,
+                    messages=messages,
+                    api_key=key,
+                    timeout=90,
+                )
+                ptok, ctok = getattr(self, "_last_usage", (0, 0))
+                self.tracker.record_request(
+                    provider="nous_free",
+                    model=nous_model,
+                    prompt_tokens=ptok,
+                    completion_tokens=ctok,
+                )
+                return text
+            except Exception as candidate_exc:
+                nous_exc = candidate_exc
+                msg_l = str(candidate_exc).lower()
+                retryable = any(code in msg_l for code in ("429", "500", "502", "503", "504", _RATE_LIMIT_PHRASE, "timed out"))
+                if retryable and idx + 1 < len(candidates):
+                    if on_status:
+                        on_status(f"Nous model [{nous_model}] failed ({str(candidate_exc)[:60]}). Trying [{candidates[idx + 1]}]...")
+                    continue
+                raise
+        raise nous_exc if nous_exc is not None else RuntimeError("No Nous candidates available")
+
+    def _call_tier_local(self, decision: RoutingDecision, messages: List[Dict[str, str]]) -> str:
+        try:
+            from triad.paths import exceeds_context_budget
+        except ImportError:
+            from paths import exceeds_context_budget
+        transcript = "\n".join(m.get("content", "") for m in messages)
+        budget = exceeds_context_budget(transcript, max_tokens=1024)
+        if budget:
+            decision.reason = budget
+            raise RuntimeError(budget)
+        self._last_usage = (0, 0)
+        text = self._call_http_openai_compatible(
+            base_url=local_llama_v1_url(),
+            model="default",
+            messages=messages,
+            timeout=120,
+            max_tokens=1024,
+            loopback=True,
+        )
+        ptok, ctok = getattr(self, "_last_usage", (0, 0))
+        self.tracker.record_request(
+            provider="llama_local",
+            model="qwen3:1.7b",
+            prompt_tokens=ptok,
+            completion_tokens=ctok,
+        )
+        return text
+
+    def _record_tier_failure(self, tier: ModelTier, err_msg: str) -> None:
+        err_l = err_msg.lower()
+        if tier == ModelTier.TIER_1_PRIMARY and "rate_limit" in err_l:
+            self.tracker.mark_circuit_break("primary", cooldown_seconds=600)
+        elif tier == ModelTier.TIER_2_CLOUD_FREE and ("429" in err_l or _RATE_LIMIT_PHRASE in err_l):
+            self.tracker.mark_circuit_break("nous_free", cooldown_seconds=300)
+        elif tier == ModelTier.TIER_3_LOCAL and any(
+            tok in err_l for tok in ("10061", "connection refused", "urlopen error", "timed out")
+        ):
+            self.tracker.mark_circuit_break("llama_local", cooldown_seconds=120)
+
     def _dispatch_waterfall(
         self,
         decision: RoutingDecision,
@@ -233,146 +324,77 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         for tier in tiers_to_try:
             if on_status:
                 on_status(f"Querying [{tier.value}] model...")
-
             try:
                 if tier == ModelTier.TIER_1_PRIMARY:
                     text = self._call_tier_primary(messages)
                     self.tracker.record_request(provider="primary", model=decision.model_name)
                     return text, tier
-
-                elif tier == ModelTier.TIER_2_CLOUD_FREE:
-                    key = self._get_nous_api_key()
-                    if self.model_override:
-                        candidates = [self.model_override]
-                    else:
-                        lead = (
-                            decision.model_name
-                            if decision.selected_tier == ModelTier.TIER_2_CLOUD_FREE and decision.model_name
-                            else DEFAULT_NOUS_MODEL
-                        )
-                        candidates = list(dict.fromkeys([lead] + list(NOUS_MODEL_CASCADE)))
-
-                    nous_exc: Optional[Exception] = None
-                    for idx, nous_model in enumerate(candidates):
-                        try:
-                            self._last_usage = (0, 0)
-                            text = self._call_http_openai_compatible(
-                                base_url="https://inference-api.nousresearch.com/v1",
-                                model=nous_model,
-                                messages=messages,
-                                api_key=key,
-                                timeout=90
-                            )
-                            ptok, ctok = getattr(self, "_last_usage", (0, 0))
-                            self.tracker.record_request(
-                                provider="nous_free",
-                                model=nous_model,
-                                prompt_tokens=ptok,
-                                completion_tokens=ctok,
-                            )
-                            return text, tier
-                        except Exception as candidate_exc:
-                            nous_exc = candidate_exc
-                            msg_l = str(candidate_exc).lower()
-                            retryable = any(code in msg_l for code in ("429", "500", "502", "503", "504", _RATE_LIMIT_PHRASE, "timed out"))
-                            if retryable and idx + 1 < len(candidates):
-                                if on_status:
-                                    on_status(f"Nous model [{nous_model}] failed ({str(candidate_exc)[:60]}). Trying [{candidates[idx + 1]}]...")
-                                continue
-                            raise
-                    if nous_exc is not None:
-                        raise nous_exc
-
-                elif tier == ModelTier.TIER_3_LOCAL:
-                    try:
-                        from triad.paths import exceeds_context_budget
-                    except ImportError:
-                        from paths import exceeds_context_budget
-                    transcript = "\n".join(m.get("content", "") for m in messages)
-                    budget = exceeds_context_budget(transcript, max_tokens=1024)
-                    if budget:
-                        decision.reason = budget
-                        raise RuntimeError(budget)
-                    self._last_usage = (0, 0)
-                    text = self._call_http_openai_compatible(
-                        base_url=local_llama_v1_url(),
-                        model="default",
-                        messages=messages,
-                        timeout=120,
-                        max_tokens=1024,
-                        loopback=True,
-                    )
-                    ptok, ctok = getattr(self, "_last_usage", (0, 0))
-                    self.tracker.record_request(
-                        provider="llama_local",
-                        model="qwen3:1.7b",
-                        prompt_tokens=ptok,
-                        completion_tokens=ctok,
-                    )
-                    return text, tier
-
+                if tier == ModelTier.TIER_2_CLOUD_FREE:
+                    return self._call_tier_cloud_free(decision, messages, on_status), tier
+                if tier == ModelTier.TIER_3_LOCAL:
+                    return self._call_tier_local(decision, messages), tier
             except Exception as exc:
-                err_msg = str(exc)
-                last_error = err_msg
+                last_error = str(exc)
                 if on_status:
-                    on_status(f"Tier [{tier.value}] failed ({err_msg[:80]}). Cascading down waterfall...")
+                    on_status(f"Tier [{tier.value}] failed ({last_error[:80]}). Cascading down waterfall...")
+                self._record_tier_failure(tier, last_error)
 
-                if tier == ModelTier.TIER_1_PRIMARY and "rate_limit" in err_msg.lower():
-                    self.tracker.mark_circuit_break("primary", cooldown_seconds=600)
-                elif tier == ModelTier.TIER_2_CLOUD_FREE and ("429" in err_msg or _RATE_LIMIT_PHRASE in err_msg.lower()):
-                    self.tracker.mark_circuit_break("nous_free", cooldown_seconds=300)
-                elif tier == ModelTier.TIER_3_LOCAL and any(
-                    tok in err_msg.lower() for tok in ("10061", "connection refused", "urlopen error", "timed out")
-                ):
-                    self.tracker.mark_circuit_break("llama_local", cooldown_seconds=120)
-
-        # If everything failed
         raise RuntimeError(f"All waterfall tiers exhausted. Last error: {last_error}")
+
+    @staticmethod
+    def _extract_tool_call_from_block(block: str) -> Optional[Dict[str, Any]]:
+        block = block.strip()
+        for label in ("tool_call", "json"):
+            remainder = block.removeprefix(label)
+            if remainder != block and remainder and (remainder[0].isspace() or remainder[0] == "{"):
+                block = remainder.lstrip()
+                break
+        if not block.startswith("{"):
+            return None
+        try:
+            data = json.loads(block)
+            if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"]:
+                return data
+        except Exception:
+            return None
+        return None
 
     def _parse_tool_call(self, text: str) -> Optional[Dict[str, Any]]:
         """Extracts JSON tool call block from model response."""
         if text.startswith("[Model Thought]:"):
             return None
         for block in text.split("```")[1:-1:2]:
-            block = block.strip()
-            for label in ("tool_call", "json"):
-                remainder = block.removeprefix(label)
-                if remainder != block and remainder and (remainder[0].isspace() or remainder[0] == "{"):
-                    block = remainder.lstrip()
-                    break
-            if not block.startswith("{"):
-                continue
-            try:
-                data = json.loads(block)
-                if isinstance(data, dict) and isinstance(data.get("name"), str) and data["name"]:
-                    return data
-            except Exception:
-                continue
+            parsed = self._extract_tool_call_from_block(block)
+            if parsed is not None:
+                return parsed
+        return None
+
+    def _enrich_architect_context(self, args: Dict[str, Any]) -> Optional[str]:
+        raw_ctx = args.get("context")
+        if raw_ctx is not None and not isinstance(raw_ctx, str):
+            return json.dumps({"error": "Invalid argument: 'context' must be a string."})
+        if not (raw_ctx or "").strip() and len(self.history) > 1:
+            recent = [m for m in self.history[1:] if m.get("content")]
+            snippets = []
+            for m in recent[-6:]:
+                role = m.get("role", "user").upper()
+                body = (m.get("content") or "").strip().replace("\n", " ")
+                if len(body) > 400:
+                    body = body[:397] + "..."
+                snippets.append(f"[{role}] {body}")
+            args["context"] = "\n".join(snippets)[-3000:]
         return None
 
     def _execute_tool(self, tool_call: Dict[str, Any]) -> str:
         """Routes tool call to ToolRegistry."""
         name = tool_call.get("name")
-        args = tool_call.get("arguments")
-        if not isinstance(args, dict):
-            args = {}
-        else:
-            args = dict(args)
+        raw_args = tool_call.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
 
         if name == "consult_architect":
-            raw_ctx = args.get("context")
-            if raw_ctx is not None and not isinstance(raw_ctx, str):
-                return json.dumps({"error": "Invalid argument: 'context' must be a string."})
-            if not (raw_ctx or "").strip() and len(self.history) > 1:
-                recent = [m for m in self.history[1:] if m.get("content")]
-                snippets = []
-                for m in recent[-6:]:
-                    role = m.get("role", "user").upper()
-                    body = (m.get("content") or "").strip().replace("\n", " ")
-                    if len(body) > 400:
-                        body = body[:397] + "..."
-                    snippets.append(f"[{role}] {body}")
-                args["context"] = "\n".join(snippets)[-3000:]
+            err = self._enrich_architect_context(args)
+            if err is not None:
+                return err
 
         method = getattr(self.tools, name, None)
         if not method or not callable(method):
@@ -384,6 +406,55 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         except Exception as exc:
             return json.dumps({"error": f"Tool execution failed: {exc}"})
 
+    def _step_turn(
+        self,
+        decision: RoutingDecision,
+        on_status: Optional[Callable[[str], None]],
+        on_text: Optional[Callable[[str], None]],
+    ) -> Optional[str]:
+        if sum(len(m.get("content", "")) for m in self.history) > self.max_history_chars:
+            compacted = self.compact_history()
+            if compacted.get("removed", 0) > 0 and on_status:
+                on_status(
+                    f"\033[1;30m[Auto-Compacted]\033[0m {compacted['removed']} older messages "
+                    f"({compacted['chars_before']} -> {compacted['chars_after']} chars)"
+                )
+
+        assistant_reply, active_tier = self._dispatch_waterfall(
+            decision=decision,
+            messages=self.history,
+            on_status=on_status,
+        )
+        if active_tier != decision.selected_tier:
+            if active_tier in decision.fallback_chain:
+                idx = decision.fallback_chain.index(active_tier)
+                decision.fallback_chain = decision.fallback_chain[idx + 1:]
+            decision.selected_tier = active_tier
+
+        tool_call = self._parse_tool_call(assistant_reply)
+        if not tool_call:
+            self.history.append({"role": "assistant", "content": assistant_reply})
+            if on_text:
+                on_text(assistant_reply)
+            return assistant_reply
+
+        tool_name = tool_call.get("name")
+        if on_status:
+            on_status(f"\033[1;36m[Tool Action]\033[0m {tool_name}({json.dumps(tool_call.get('arguments', {}))[:80]}...)")
+
+        self.history.append({"role": "assistant", "content": assistant_reply})
+        tool_output = self._execute_tool(tool_call)
+        if len(tool_output) > 12000:
+            orig_len = len(tool_output)
+            tool_output = (
+                tool_output[:8000]
+                + f"\n\n... [truncated {orig_len - 11000} chars] ...\n\n"
+                + tool_output[-3000:]
+            )
+            self._record_savings_safe(orig_len - len(tool_output), source="tool_truncation")
+        self.history.append({"role": "user", "content": f"TOOL_OUTPUT for {tool_name}:\n{tool_output}"})
+        return None
+
     def run_turn(
         self,
         user_input: str,
@@ -392,17 +463,14 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         on_text: Optional[Callable[[str], None]] = None
     ) -> str:
         """Runs an autonomous multi-turn loop until completion or max_turns."""
-        # 1. Routing decision
         decision = self.router.select_route(
             prompt=user_input,
             context_length=sum(len(m.get("content", "")) for m in self.history),
             force_tier=force_tier
         )
-
         if on_status:
             on_status(f"\033[1;34m[Route Selected]\033[0m {decision.selected_tier.value} ({decision.reason})")
 
-        # 2. Append user message
         if not self.history:
             self.history.append({"role": "system", "content": self._get_system_prompt()})
 
@@ -412,64 +480,12 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
 
         current_turn = 0
         final_response = ""
-
         try:
             while current_turn < self.max_turns:
                 current_turn += 1
-
-                if sum(len(m.get("content", "")) for m in self.history) > self.max_history_chars:
-                    compacted = self.compact_history()
-                    if compacted.get("removed", 0) > 0 and on_status:
-                        on_status(
-                            f"\033[1;30m[Auto-Compacted]\033[0m {compacted['removed']} older messages "
-                            f"({compacted['chars_before']} -> {compacted['chars_after']} chars)"
-                        )
-
-                # Dispatch to LLM via waterfall
-                assistant_reply, active_tier = self._dispatch_waterfall(
-                    decision=decision,
-                    messages=self.history,
-                    on_status=on_status
-                )
-                if active_tier != decision.selected_tier:
-                    if active_tier in decision.fallback_chain:
-                        idx = decision.fallback_chain.index(active_tier)
-                        decision.fallback_chain = decision.fallback_chain[idx + 1:]
-                    decision.selected_tier = active_tier
-
-                # Check for tool call
-                tool_call = self._parse_tool_call(assistant_reply)
-
-                if tool_call:
-                    tool_name = tool_call.get("name")
-                    if on_status:
-                        on_status(f"\033[1;36m[Tool Action]\033[0m {tool_name}({json.dumps(tool_call.get('arguments', {}))[:80]}...)")
-
-                    # Record assistant turn with tool call
-                    self.history.append({"role": "assistant", "content": assistant_reply})
-
-                    # Execute tool
-                    tool_output = self._execute_tool(tool_call)
-                    if len(tool_output) > 12000:
-                        orig_len = len(tool_output)
-                        tool_output = (
-                            tool_output[:8000]
-                            + f"\n\n... [truncated {orig_len - 11000} chars] ...\n\n"
-                            + tool_output[-3000:]
-                        )
-                        self._record_savings_safe(orig_len - len(tool_output), source="tool_truncation")
-
-                    # Feed tool result back to agent
-                    self.history.append({
-                        "role": "user",
-                        "content": f"TOOL_OUTPUT for {tool_name}:\n{tool_output}"
-                    })
-                else:
-                    # No tool call, this is the final answer
-                    self.history.append({"role": "assistant", "content": assistant_reply})
-                    final_response = assistant_reply
-                    if on_text:
-                        on_text(assistant_reply)
+                done = self._step_turn(decision, on_status, on_text)
+                if done is not None:
+                    final_response = done
                     break
 
             if current_turn >= self.max_turns and not final_response:
@@ -477,7 +493,6 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
                 if on_text:
                     on_text(final_response)
 
-            # Save session transcript
             self._save_session()
             return final_response
         except BaseException:
@@ -496,6 +511,34 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             return True
         return False
 
+    @staticmethod
+    def _summarize_history_slice(middle: List[Dict[str, str]], summary_prefix: str) -> Dict[str, str]:
+        summary_lines = []
+        for m in middle:
+            content = (m.get("content") or "").strip()
+            if content.startswith(summary_prefix):
+                summary_lines.extend(line.strip() for line in content.splitlines()[1:] if line.strip())
+                continue
+            role = m.get("role", "user").upper()
+            flat = content.replace("\n", " ")
+            if len(flat) > 180:
+                flat = flat[:177] + "..."
+            if flat:
+                summary_lines.append(f"- [{role}] {flat}")
+        return {
+            "role": "user",
+            "content": summary_prefix + "\n" + "\n".join(summary_lines[-25:]),
+        }
+
+    def _trim_oversized_tool_outputs(self, start_idx: int) -> None:
+        if sum(len(m.get("content", "")) for m in self.history) <= self.max_history_chars:
+            return
+        for idx in range(start_idx, len(self.history)):
+            msg = self.history[idx]
+            c = msg.get("content") or ""
+            if c.startswith("TOOL_OUTPUT for ") and len(c) > 3000:
+                msg["content"] = c[:2000] + "\n... [compacted tool output] ...\n" + c[-800:]
+
     def compact_history(self, keep_recent: int = 6) -> Dict[str, int]:
         """Compress older turns and tool outputs while keeping system prompt, active turn, and recent turns."""
         chars_before = sum(len(m.get("content", "")) for m in self.history)
@@ -503,49 +546,18 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         head = [self.history[0]] if has_system else []
         start_idx = 1 if has_system else 0
 
-        # Never compact messages belonging to the currently active turn so rollback stays exact.
-        if self._turn_active and self._turn_start > start_idx:
-            cutoff = min(len(self.history) - keep_recent, self._turn_start)
-        else:
-            cutoff = len(self.history) - keep_recent
-
+        cutoff = min(len(self.history) - keep_recent, self._turn_start) if (self._turn_active and self._turn_start > start_idx) else (len(self.history) - keep_recent)
         removed = 0
         if cutoff > start_idx:
             middle = self.history[start_idx:cutoff]
             tail = self.history[cutoff:]
-
-            summary_prefix = "[Compacted Earlier Turns — Historical Context Only]"
-            summary_lines = []
-            for m in middle:
-                content = (m.get("content") or "").strip()
-                if content.startswith(summary_prefix):
-                    for line in content.splitlines()[1:]:
-                        if line.strip():
-                            summary_lines.append(line.strip())
-                    continue
-                role = m.get("role", "user").upper()
-                flat = content.replace("\n", " ")
-                if len(flat) > 180:
-                    flat = flat[:177] + "..."
-                if flat:
-                    summary_lines.append(f"- [{role}] {flat}")
-
-            compacted_msg = {
-                "role": "user",
-                "content": summary_prefix + "\n" + "\n".join(summary_lines[-25:]),
-            }
+            compacted_msg = self._summarize_history_slice(middle, "[Compacted Earlier Turns — Historical Context Only]")
             self.history = head + [compacted_msg] + tail
             removed = len(middle)
             if self._turn_active:
                 self._turn_start = max(len(head) + 1, self._turn_start - removed + 1)
 
-        # If retained messages still exceed max_history_chars, trim oversized TOOL_OUTPUT entries in tail.
-        if sum(len(m.get("content", "")) for m in self.history) > self.max_history_chars:
-            for idx in range(start_idx, len(self.history)):
-                msg = self.history[idx]
-                c = msg.get("content") or ""
-                if c.startswith("TOOL_OUTPUT for ") and len(c) > 3000:
-                    msg["content"] = c[:2000] + "\n... [compacted tool output] ...\n" + c[-800:]
+        self._trim_oversized_tool_outputs(start_idx)
 
         chars_after = sum(len(m.get("content", "")) for m in self.history)
         if chars_before > chars_after:

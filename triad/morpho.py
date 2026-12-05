@@ -116,6 +116,15 @@ def patch_class_for(check_kind: str, failing_file: str) -> str:
     return f"{check_kind}:{top}"
 
 
+def _validate_friction_target(repo_root: Union[str, Path], failing_file: str) -> None:
+    probe = MorphogeneticEngine(Path(repo_root).resolve())
+    target, err = probe._resolve_within(probe.repo_root, failing_file)
+    if err or target is None:
+        raise ValueError(f"failing_file unresolvable in {probe.repo_root}: {err}")
+    if probe._is_protected_target(probe.repo_root, target):
+        raise ValueError(f"failing_file is protected from mutation: {failing_file}")
+
+
 def friction_from_failing_check(
     *,
     check_kind: str,
@@ -147,13 +156,7 @@ def friction_from_failing_check(
     if bad:
         raise ValueError(f"invalid failing_file ({bad}): {failing_file!r}")
     if repo_root is not None:
-        # Fail fast: a protected or unresolvable target can never survive.
-        probe = MorphogeneticEngine(Path(repo_root).resolve())
-        target, err = probe._resolve_within(probe.repo_root, failing_file)
-        if err or target is None:
-            raise ValueError(f"failing_file unresolvable in {probe.repo_root}: {err}")
-        if probe._is_protected_target(probe.repo_root, target):
-            raise ValueError(f"failing_file is protected from mutation: {failing_file}")
+        _validate_friction_target(repo_root, failing_file)
     output = (check_output or "")[:MAX_CHECK_OUTPUT]
     first_line = output.strip().splitlines()[0][:160] if output.strip() else "(no output captured)"
     eid = event_id or f"friction_{os.urandom(4).hex()}"
@@ -221,6 +224,49 @@ def _diff_counts(unified_diff: str) -> Tuple[int, int]:
     return added, deleted
 
 
+def _prepare_morpho_worktree_target(wt_path: Path, base_sha: str, target_file: str, branch: str) -> Path:
+    probe = MorphogeneticEngine(wt_path)
+    target_path, err = probe._resolve_within(wt_path, target_file)
+    if err or target_path is None:
+        raise RuntimeError(f"survivor target unresolvable on {base_sha[:12]}: {err}")
+    if probe._is_protected_target(wt_path, target_path):
+        raise RuntimeError(f"survivor target is protected: {target_file}")
+    if probe._has_link_component(wt_path, target_file):
+        raise RuntimeError(f"survivor target has a link component: {target_file}")
+    checkout = _git(wt_path, "checkout", "-b", branch)
+    if checkout.returncode != 0:
+        raise RuntimeError(f"could not create {branch}: {checkout.stderr.strip()[-300:]}")
+    return target_path
+
+
+def _commit_morpho_worktree_file(wt_path: Path, target_path: Path, base_sha: str, branch: str, body: str) -> str:
+    rel = target_path.relative_to(wt_path).as_posix()
+    status = _git(wt_path, "status", "--porcelain", "--untracked-files=all")
+    lines = status.stdout.splitlines()
+    if status.returncode != 0 or len(lines) != 1 or not (lines[0].startswith(" M") and lines[0][3:].strip('"') == rel):
+        raise RuntimeError(f"unexpected tree before morpho commit: {lines[:5]}")
+    add = _git(wt_path, "add", "--", f":(literal){rel}")
+    if add.returncode != 0:
+        raise RuntimeError(f"could not stage {rel}: {add.stderr.strip()[-300:]}")
+    commit = _git(
+        wt_path,
+        "-c", "user.email=morpho@exocortex.local",
+        "-c", "user.name=MorphogeneticEngine",
+        "-c", "core.autocrlf=false",
+        "commit", "-m", body,
+    )
+    if commit.returncode != 0:
+        raise RuntimeError(f"could not commit {branch}: {(commit.stderr or commit.stdout).strip()[-300:]}")
+    names = _git(wt_path, "diff", "--name-only", f"{base_sha}..HEAD")
+    touched = [n for n in names.stdout.splitlines() if n.strip()]
+    if touched != [rel]:
+        raise RuntimeError(f"morpho commit touched {touched}, expected [{rel}]")
+    sha = _git(wt_path, "rev-parse", "HEAD")
+    if sha.returncode != 0 or not sha.stdout.strip():
+        raise RuntimeError("could not read back the morpho commit sha")
+    return sha.stdout.strip()
+
+
 def create_morpho_branch(
     *,
     repo_root: Union[str, Path],
@@ -248,8 +294,7 @@ def create_morpho_branch(
     branch = MORPHO_BRANCH_PREFIX + eid
     root = Path(repo_root).resolve()
 
-    exists = _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-    if exists.returncode == 0:
+    if _git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
         raise ValueError(f"branch {branch} already exists; refusing to overwrite it")
     resolved = _git(root, "rev-parse", "--verify", f"{base_commit}^{{commit}}")
     if resolved.returncode != 0 or not resolved.stdout.strip():
@@ -276,43 +321,9 @@ def create_morpho_branch(
 
     with isolated_worktree(str(root), branch_or_commit=base_sha, prefix=f"morpho_branch_{eid}") as wt:
         wt_path = Path(wt)
-        probe = MorphogeneticEngine(wt_path)
-        target_path, err = probe._resolve_within(wt_path, survivor.target_file)
-        if err or target_path is None:
-            raise RuntimeError(f"survivor target unresolvable on {base_sha[:12]}: {err}")
-        if probe._is_protected_target(wt_path, target_path):
-            raise RuntimeError(f"survivor target is protected: {survivor.target_file}")
-        if probe._has_link_component(wt_path, survivor.target_file):
-            raise RuntimeError(f"survivor target has a link component: {survivor.target_file}")
-        checkout = _git(wt_path, "checkout", "-b", branch)
-        if checkout.returncode != 0:
-            raise RuntimeError(f"could not create {branch}: {checkout.stderr.strip()[-300:]}")
+        target_path = _prepare_morpho_worktree_target(wt_path, base_sha, survivor.target_file, branch)
         target_path.write_bytes(survivor.mutated_code.encode("utf-8"))
-        rel = target_path.relative_to(wt_path).as_posix()
-        status = _git(wt_path, "status", "--porcelain", "--untracked-files=all")
-        lines = status.stdout.splitlines()
-        if status.returncode != 0 or len(lines) != 1 or not (lines[0].startswith(" M") and lines[0][3:].strip('"') == rel):
-            raise RuntimeError(f"unexpected tree before morpho commit: {lines[:5]}")
-        add = _git(wt_path, "add", "--", f":(literal){rel}")
-        if add.returncode != 0:
-            raise RuntimeError(f"could not stage {rel}: {add.stderr.strip()[-300:]}")
-        commit = _git(
-            wt_path,
-            "-c", "user.email=morpho@exocortex.local",
-            "-c", "user.name=MorphogeneticEngine",
-            "-c", "core.autocrlf=false",
-            "commit", "-m", body,
-        )
-        if commit.returncode != 0:
-            raise RuntimeError(f"could not commit {branch}: {(commit.stderr or commit.stdout).strip()[-300:]}")
-        names = _git(wt_path, "diff", "--name-only", f"{base_sha}..HEAD")
-        touched = [n for n in names.stdout.splitlines() if n.strip()]
-        if touched != [rel]:
-            raise RuntimeError(f"morpho commit touched {touched}, expected [{rel}]")
-        sha = _git(wt_path, "rev-parse", "HEAD")
-        if sha.returncode != 0 or not sha.stdout.strip():
-            raise RuntimeError("could not read back the morpho commit sha")
-        head_sha = sha.stdout.strip()
+        head_sha = _commit_morpho_worktree_file(wt_path, target_path, base_sha, branch, body)
         pushed = False
         if push:
             res = _git(wt_path, "push", "origin", branch, timeout=300)
@@ -330,6 +341,29 @@ def create_morpho_branch(
         "patch_class": patch_class,
         "pushed": pushed,
     }
+
+
+def _format_gate_row(by_gate: Dict[str, dict], name: str) -> str:
+    rec = by_gate.get(name)
+    if rec is None:
+        return f"| {name} | not run | — |"
+    mark = "PASS" if rec.get("passed") else "FAIL"
+    detail = str(rec.get("detail", "")) or "—"
+    return f"| {name} | {mark} | {detail} |"
+
+
+def _format_rejected_candidate_lines(trial_result: Dict[str, Any]) -> List[str]:
+    out = []
+    for res in (trial_result.get("results") or [])[:10]:
+        if res.get("survival_passed"):
+            continue
+        killer = "apoptosis"
+        for g in reversed(res.get("gates") or []):
+            if isinstance(g, dict) and not g.get("passed"):
+                killer = f"{g.get('gate')}: {g.get('detail', '')}"[:160]
+                break
+        out.append(f"- `{res.get('candidate_id')}` rejected at {killer}")
+    return out
 
 
 def render_gate_report(
@@ -351,14 +385,6 @@ def render_gate_report(
     patch_class = branch_info.get("patch_class") or ctx.get("patch_class", "")
     by_gate = {g.get("gate"): g for g in (survivor.gates or []) if isinstance(g, dict)}
 
-    def row(name: str) -> str:
-        rec = by_gate.get(name)
-        if rec is None:
-            return f"| {name} | not run | — |"
-        mark = "PASS" if rec.get("passed") else "FAIL"
-        detail = str(rec.get("detail", "")) or "—"
-        return f"| {name} | {mark} | {detail} |"
-
     lines = [
         f"# SH-0 gated patch: {event.event_id}",
         "",
@@ -378,7 +404,7 @@ def render_gate_report(
         "| Gate | Result | Detail |",
         "|---|---|---|",
     ])
-    lines.extend(row(name) for name in GATE_ORDER)
+    lines.extend(_format_gate_row(by_gate, name) for name in GATE_ORDER)
     lines.extend([
         "",
         "## Candidates",
@@ -386,15 +412,7 @@ def render_gate_report(
         f"{trial_result.get('candidates_evaluated', 0)} evaluated, "
         f"survivor `{trial_result.get('survivor') or 'none'}`.",
     ])
-    for res in (trial_result.get("results") or [])[:10]:
-        if res.get("survival_passed"):
-            continue
-        killer = "apoptosis"
-        for g in reversed(res.get("gates") or []):
-            if isinstance(g, dict) and not g.get("passed"):
-                killer = f"{g.get('gate')}: {g.get('detail', '')}"[:160]
-                break
-        lines.append(f"- `{res.get('candidate_id')}` rejected at {killer}")
+    lines.extend(_format_rejected_candidate_lines(trial_result))
     output_head = "\n".join((survivor.verification_output or "").splitlines()[:max_output_lines])
     diff_head = "\n".join((survivor.unified_diff or "").splitlines()[:max_diff_lines])
     lines.extend([

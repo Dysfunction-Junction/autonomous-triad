@@ -39,30 +39,36 @@ def ignored_path(path, patterns):
     return False
 
 
+def _is_ignored_git_block(block, patterns):
+    if not block.startswith("diff --git "):
+        return False
+    paths = re.findall(r"^(?:--- |\+\+\+ |rename from |rename to )(.+)$", block, re.MULTILINE)
+    header = block.splitlines()[0][len("diff --git ") :]
+    if '"' in header:
+        return True
+    paths.extend(header.split())
+    return any(ignored_path(path, patterns) for path in paths)
+
+
+def _is_ignored_unified_section(section, patterns):
+    if not section.startswith("--- "):
+        return False
+    paths = [line[4:].split("\t", 1)[0] for line in section.splitlines()[:2]]
+    return any(ignored_path(path, patterns) for path in paths)
+
+
 def filter_diff(text, root=None):
     """Remove complete git diff sections, including renamed source/destination paths."""
     patterns = ignore_patterns(root)
     blocks = re.split(r"(?=^diff --git )", text, flags=re.MULTILINE)
     result = []
     for block in blocks:
-        if block.startswith("diff --git "):
-            paths = re.findall(r"^(?:--- |\+\+\+ |rename from |rename to )(.+)$", block, re.MULTILINE)
-            # Handle binary/header-only diffs too. Quoted/ambiguous headers fail closed.
-            header = block.splitlines()[0][len("diff --git ") :]
-            if '"' in header:
-                continue
-            paths.extend(header.split())
-            if any(ignored_path(path, patterns) for path in paths):
-                continue
+        if _is_ignored_git_block(block, patterns):
+            continue
         # Provider callers may supply standard unified diffs without git's
         # extended header. Apply the same exclusions before accepting hunks.
         unified = re.split(r"(?=^--- [^\n]+\n\+\+\+ )", block, flags=re.MULTILINE)
-        for section in unified:
-            if section.startswith("--- "):
-                paths = [line[4:].split("\t", 1)[0] for line in section.splitlines()[:2]]
-                if any(ignored_path(path, patterns) for path in paths):
-                    continue
-            result.append(section)
+        result.extend(section for section in unified if not _is_ignored_unified_section(section, patterns))
     return "".join(result)
 
 

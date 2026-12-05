@@ -187,12 +187,40 @@ def query_claude(prompt: str, context: str = None, diff: str = None, mode: str =
             kill_process_tree(proc.pid)
         return f"[Error calling Claude Advisor: {e}]"
 
+def _parse_codex_output(temp_out_path: str, stdout: str, stderr: str, returncode: int) -> str:
+    if os.path.exists(temp_out_path):
+        with open(temp_out_path, "r", encoding="utf-8", errors="replace") as f:
+            agent_output = f.read().strip()
+        if agent_output:
+            return agent_output
+
+    clean_lines = []
+    capture = False
+    for line in stdout.splitlines():
+        if line.strip() == "codex":
+            capture = True
+            continue
+        if "tokens used" in line:
+            capture = False
+            continue
+        if capture:
+            clean_lines.append(line)
+
+    parsed = "\n".join(clean_lines).strip()
+    if parsed:
+        return parsed
+    if returncode != 0:
+        return f"[Error from Codex Advisor (exit code {returncode})]: {stderr.strip() or stdout.strip()}"
+    return stdout.strip()
+
+
 def query_codex(prompt: str, context: str = None, diff: str = None, mode: str = "general") -> str:
     codex_path = _resolve("codex", _LOCAL_APPDATA / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe")
 
     full_prompt = build_prompt(prompt, context=context, diff=diff, mode=mode)
 
     temp_out_path = ""
+    proc = None
     try:
         with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".txt", encoding="utf-8") as temp_out:
             temp_out_path = temp_out.name
@@ -223,42 +251,14 @@ def query_codex(prompt: str, context: str = None, diff: str = None, mode: str = 
         )
 
         stdout, stderr = proc.communicate(input=full_prompt, timeout=120)
-
-        # Read pure model response from isolated output file
-        if os.path.exists(temp_out_path):
-            with open(temp_out_path, "r", encoding="utf-8", errors="replace") as f:
-                agent_output = f.read().strip()
-            if agent_output:
-                return agent_output
-
-        # Fallback to parsing stdout if file was empty
-        clean_lines = []
-        capture = False
-        for line in stdout.splitlines():
-            if line.strip() == "codex":
-                capture = True
-                continue
-            if "tokens used" in line:
-                capture = False
-                continue
-            if capture:
-                clean_lines.append(line)
-
-        parsed = "\n".join(clean_lines).strip()
-        if parsed:
-            return parsed
-
-        if proc.returncode != 0:
-            return f"[Error from Codex Advisor (exit code {proc.returncode})]: {stderr.strip() or stdout.strip()}"
-
-        return stdout.strip()
+        return _parse_codex_output(temp_out_path, stdout, stderr, proc.returncode)
 
     except subprocess.TimeoutExpired:
-        if 'proc' in locals() and proc:
+        if proc:
             kill_process_tree(proc.pid)
         return "[Error: OpenAI Codex timed out after 120s (process tree killed)]"
     except Exception as e:
-        if 'proc' in locals() and proc:
+        if proc:
             kill_process_tree(proc.pid)
         return f"[Error calling OpenAI Codex: {e}]"
     finally:
@@ -332,6 +332,24 @@ def query_advisor(
 
     return claude_resp
 
+def _load_diff_arg(diff_file: str, parser: argparse.ArgumentParser) -> str:
+    if not diff_file:
+        return ""
+    if diff_file == "-":
+        return sys.stdin.read()
+    try:
+        diff_path = Path(diff_file).expanduser().resolve(strict=True)
+        allowed_root = os.environ.get("TRIAD_CLI_PATH_ROOT")
+        if allowed_root and not diff_path.is_relative_to(Path(allowed_root).expanduser().resolve(strict=True)):
+            raise ValueError("diff is outside TRIAD_CLI_PATH_ROOT")
+        if not diff_path.is_file():
+            raise ValueError("expected a regular diff file")
+        return diff_path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Query Claude or OpenAI Codex as an autonomous advisor.")
     parser.add_argument("prompt", nargs="?", default="", help="The question or task prompt")
@@ -343,22 +361,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=180, help="Advisor query timeout in seconds (default 180)")
 
     args = parser.parse_args()
-
-    diff_content = ""
-    if args.diff_file:
-        if args.diff_file == "-":
-            diff_content = sys.stdin.read()
-        else:
-            try:
-                diff_path = Path(args.diff_file).expanduser().resolve(strict=True)
-                allowed_root = os.environ.get("TRIAD_CLI_PATH_ROOT")
-                if allowed_root and not diff_path.is_relative_to(Path(allowed_root).expanduser().resolve(strict=True)):
-                    raise ValueError("diff is outside TRIAD_CLI_PATH_ROOT")
-                if not diff_path.is_file():
-                    raise ValueError("expected a regular diff file")
-                diff_content = diff_path.read_text(encoding="utf-8", errors="replace")
-            except (OSError, ValueError) as exc:
-                parser.error(str(exc))
+    diff_content = _load_diff_arg(args.diff_file, parser)
 
     prompt = args.prompt
     if not prompt and not sys.stdin.isatty() and args.diff_file != "-":

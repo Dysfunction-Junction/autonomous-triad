@@ -47,6 +47,36 @@ class RollingWindowTracker:
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self._ensure_ledger_file()
 
+    @staticmethod
+    def _acquire_file_lock(fh, lock_path: Path) -> None:
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring ledger lock: {lock_path}")
+                    time.sleep(0.02)
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+
+    @staticmethod
+    def _release_file_lock(fh) -> None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
     @contextlib.contextmanager
     def _ledger_lock(self):
         """Serialize read-modify-write ledger updates across threads and processes."""
@@ -55,36 +85,12 @@ class RollingWindowTracker:
             fh = open(lock_path, "a+b")
             locked = False
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    deadline = time.monotonic() + 5.0
-                    while True:
-                        try:
-                            fh.seek(0)
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                            locked = True
-                            break
-                        except OSError:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError(f"Timed out acquiring ledger lock: {lock_path}")
-                            time.sleep(0.02)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                    locked = True
+                self._acquire_file_lock(fh, lock_path)
+                locked = True
                 yield
             finally:
                 if locked:
-                    try:
-                        if os.name == "nt":
-                            import msvcrt
-                            fh.seek(0)
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                        else:
-                            import fcntl
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+                    self._release_file_lock(fh)
                 fh.close()
 
     def _ensure_ledger_file(self) -> None:

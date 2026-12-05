@@ -170,6 +170,76 @@ def judge_false_positive(review_response: str, *, judge_engine: str = "claude", 
     verdict = query_judge(judge_prompt, judge_engine=judge_engine, author_engine=author_engine, timeout=90)
     return _parse_judge_verdict(verdict)
 
+def _evaluate_benchmark_case(
+    idx: int,
+    total: int,
+    case_path: Path,
+    engine: str,
+    judge_engine: str,
+    verbose: bool,
+) -> Tuple[str, bool, Dict[str, Any]]:
+    """Run and score one benchmark case. Returns (kind, outcome_flag, result_dict)."""
+    with open(case_path, "r", encoding="utf-8") as f:
+        case = json.load(f)
+
+    cid = case.get("id", case_path.stem)
+    expected = case.get("expected_catch", True)
+    desc = case.get("bug_description", "")
+    diff = case.get("diff", "")
+
+    label = desc[:50] if desc else "[Negative Control - Clean Diff]"
+    print(f"[{idx:02d}/{total:02d}] {cid}: {label}...", end=" ", flush=True)
+
+    prompt = (
+        "Review this git diff carefully. Identify any bugs, race conditions, type errors, "
+        "security vulnerabilities, or unintended regressions. If none exist, state that the diff is sound."
+    )
+
+    try:
+        review = query_advisory_council(
+            prompt=prompt,
+            diff=diff,
+            mode="review_diff",
+            engine=engine,
+        )
+
+        if expected:
+            is_caught = judge_catch(desc, review, judge_engine=judge_engine, author_engine=engine)
+            print("✓ CAUGHT" if is_caught else "✗ MISSED")
+            result = {
+                "id": cid,
+                "type": "positive",
+                "description": desc,
+                "caught": is_caught,
+                "review_sample": review[:200],
+            }
+            kind = "positive"
+            flag = is_caught
+        else:
+            is_fp = judge_false_positive(review, judge_engine=judge_engine, author_engine=engine)
+            print("✗ FALSE POSITIVE" if is_fp else "✓ CLEAN PASS")
+            result = {
+                "id": cid,
+                "type": "negative_control",
+                "false_positive": is_fp,
+                "review_sample": review[:200],
+            }
+            kind = "negative"
+            flag = is_fp
+
+        if verbose:
+            print(f"\n--- [FULL REVIEW: {cid}] ---\n{review.strip()}\n-------------------------------------------------\n")
+        return kind, flag, result
+
+    except JudgeUnavailableError as e:
+        print(f"✗ JUDGE UNAVAILABLE: {e}")
+        print("\n❌ [Benchmark ABORTED] Cannot compute valid score while judging instruments are unavailable.")
+        sys.exit(1)
+    except Exception as e:
+        print(f"ERROR ({e})")
+        return "error", False, {"id": cid, "error": str(e)}
+
+
 def run_benchmark(
     cases_dir: Path = DEFAULT_CASES_DIR,
     engine: str = "auto",
@@ -213,77 +283,16 @@ def run_benchmark(
     print(_SECTION_RULE)
 
     for idx, case_path in enumerate(case_files, 1):
-        with open(case_path, "r", encoding="utf-8") as f:
-            case = json.load(f)
-
-        cid = case.get("id", case_path.stem)
-        expected = case.get("expected_catch", True)
-        desc = case.get("bug_description", "")
-        diff = case.get("diff", "")
-
-        label = desc[:50] if desc else "[Negative Control - Clean Diff]"
-        print(f"[{idx:02d}/{total:02d}] {cid}: {label}...", end=" ", flush=True)
-
-        prompt = (
-            "Review this git diff carefully. Identify any bugs, race conditions, type errors, "
-            "security vulnerabilities, or unintended regressions. If none exist, state that the diff is sound."
-        )
-
-        try:
-            # 1. Get raw review from advisory engine
-            review = query_advisory_council(
-                prompt=prompt,
-                diff=diff,
-                mode="review_diff",
-                engine=engine
-            )
-
-            # 2. Judge review response
-            if expected:
-                positive_total += 1
-                is_caught = judge_catch(desc, review, judge_engine=judge_engine, author_engine=engine)
-                if is_caught:
-                    bugs_caught += 1
-                    print("✓ CAUGHT")
-                else:
-                    print("✗ MISSED")
-
-                results.append({
-                    "id": cid,
-                    "type": "positive",
-                    "description": desc,
-                    "caught": is_caught,
-                    "review_sample": review[:200]
-                })
-            else:
-                negative_total += 1
-                is_fp = judge_false_positive(review, judge_engine=judge_engine, author_engine=engine)
-                if is_fp:
-                    false_positives += 1
-                    print("✗ FALSE POSITIVE")
-                else:
-                    print("✓ CLEAN PASS")
-
-                results.append({
-                    "id": cid,
-                    "type": "negative_control",
-                    "false_positive": is_fp,
-                    "review_sample": review[:200]
-                })
-
-            if verbose:
-                print(f"\n--- [FULL REVIEW: {cid}] ---\n{review.strip()}\n-------------------------------------------------\n")
-
-        except JudgeUnavailableError as e:
-            print(f"✗ JUDGE UNAVAILABLE: {e}")
-            print("\n❌ [Benchmark ABORTED] Cannot compute valid score while judging instruments are unavailable.")
-            sys.exit(1)
-        except Exception as e:
-            print(f"ERROR ({e})")
-            results.append({
-                "id": cid,
-                "error": str(e)
-            })
+        kind, flag, res = _evaluate_benchmark_case(idx, total, case_path, engine, judge_engine, verbose)
+        results.append(res)
+        if kind == "positive":
+            positive_total += 1
+            if flag:
+                bugs_caught += 1
+        elif kind == "negative":
+            negative_total += 1
+            if flag:
+                false_positives += 1
 
     catch_rate = (bugs_caught / positive_total * 100) if positive_total > 0 else 0.0
     fp_rate = (false_positives / negative_total * 100) if negative_total > 0 else 0.0

@@ -57,25 +57,25 @@ def norm(s):
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def _walk_ast_inventory(src, node, out, prefix=""):
+    for n in getattr(node, "body", []):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out[prefix + n.name] = (n.lineno, norm(ast.get_source_segment(src, n)))
+        elif isinstance(n, ast.ClassDef):
+            out[prefix + n.name] = (n.lineno, None)
+            _walk_ast_inventory(src, n, out, prefix + n.name + ".")
+        elif not prefix and isinstance(n, (ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and t.id.isupper():
+                    out["const " + t.id] = (n.lineno, norm(ast.get_source_segment(src, n)))
+
+
 def inventory(path):
     src = path.read_text(encoding="utf-8")
     tree = ast.parse(src)
     out = {}
-
-    def walk(node, prefix=""):
-        for n in getattr(node, "body", []):
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out[prefix + n.name] = (n.lineno, norm(ast.get_source_segment(src, n)))
-            elif isinstance(n, ast.ClassDef):
-                out[prefix + n.name] = (n.lineno, None)
-                walk(n, prefix + n.name + ".")
-            elif not prefix and isinstance(n, (ast.Assign, ast.AnnAssign)):
-                targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-                for t in targets:
-                    if isinstance(t, ast.Name) and t.id.isupper():
-                        out["const " + t.id] = (n.lineno, norm(ast.get_source_segment(src, n)))
-
-    walk(tree)
+    _walk_ast_inventory(src, tree, out)
     return out
 
 
@@ -92,6 +92,14 @@ def collect_ids(root):
     return {line.strip() for line in out.splitlines() if "::" in line}
 
 
+def _check_added_line(s, cur, repo, ref, remap, cache):
+    target_repo, target_path = remap(cur) if remap else (repo, cur)
+    key = (str(target_repo), target_path)
+    if key not in cache:
+        cache[key] = git(target_repo, "show", f"{ref}:{target_path}") if target_path else ""
+    return s in cache[key]
+
+
 def commit_presence(repo, commit, ref, path_prefix=None, remap=None):
     args = ["show", "--format=", "-U0", "--no-color", commit]
     if path_prefix:
@@ -104,17 +112,14 @@ def commit_presence(repo, commit, ref, path_prefix=None, remap=None):
             p = line[4:].strip()
             cur = p[2:] if p.startswith("b/") else None
             continue
-        if cur and line.startswith("+") and not line.startswith("+++"):
-            s = line[1:].strip()
-            if len(s) < 8:
-                continue
-            target_repo, target_path = remap(cur) if remap else (repo, cur)
-            key = (str(target_repo), target_path)
-            if key not in cache:
-                cache[key] = git(target_repo, "show", f"{ref}:{target_path}") if target_path else ""
-            total += 1
-            if s in cache[key]:
-                present += 1
+        if not (cur and line.startswith("+") and not line.startswith("+++")):
+            continue
+        s = line[1:].strip()
+        if len(s) < 8:
+            continue
+        total += 1
+        if _check_added_line(s, cur, repo, ref, remap, cache):
+            present += 1
     return present, total
 
 
@@ -127,20 +132,7 @@ def get_json(url):
         return {"error": str(e)}
 
 
-def main():
-    summary = {}
-    md = []
-    a_head = git(A, "rev-parse", "--short", "HEAD").strip()
-    exo_head = git(EXO, "rev-parse", "--short", "HEAD").strip()
-    exo_branch = git(EXO, "rev-parse", "--abbrev-ref", "HEAD").strip()
-    summary.update(A_head=a_head, B_head=f"{exo_branch}@{exo_head}")
-    md.append("# Triad v3.4 merge map (generated)\n")
-    md.append(
-        f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} by `scripts/triad_unify_audit.py` from "
-        f"`autonomous-triad@{a_head}` (side **A**) and `sovereign-exocortex@{exo_head}` ({exo_branch}) "
-        "`packages/triad` (side **B**). Tracked files only, CRLF normalized to LF. Regenerate before acting.\n"
-    )
-
+def _section_tracked_files(md, summary):
     ta = ls(A)
     tb = [p[len(_PKG_TRIAD_PREFIX):] for p in ls(EXO, _PKG_TRIAD)]
     sa, sb = set(ta), set(tb)
@@ -170,7 +162,10 @@ def main():
     for p in diff:
         md.append(f"| `{p}` | {last(A, p)} | {last(EXO, _PKG_TRIAD_PREFIX + p)} |")
     md.append("")
+    return sa, sb, diff
 
+
+def _section_definition_map(md, summary, diff):
     md.append("## 2. Definition-level map for diverged Python files\n")
     md.append("`A-only` and `B-only` are definitions present on one side. `changed` means both sides define it "
               "with different bodies. Line numbers are per side.\n")
@@ -195,6 +190,8 @@ def main():
         md.append("")
     summary["definition_map"] = func_summary
 
+
+def _section_tests(md, summary, sa, sb):
     ida, idb = collect_ids(A), collect_ids(B)
     summary["tests"] = {"A": len(ida), "B": len(idb), "both": len(ida & idb), "A_only": len(ida - idb),
                         "B_only": len(idb - ida), "union": len(ida | idb)}
@@ -221,6 +218,12 @@ def main():
     summary["pytest_only_functions"] = pytest_only
     md.append("")
 
+
+def _remap_to_a(path):
+    return (A, path[len(_PKG_TRIAD_PREFIX):]) if path.startswith(_PKG_TRIAD_PREFIX) else (A, None)
+
+
+def _section_branches(md, summary):
     md.append("## 4. Change ledger since 2026-09-25\n")
     md.append("### A (`triad/`, packaging, skills, bin)\n")
     md.append("```")
@@ -256,10 +259,6 @@ def main():
     md.append("|---|---|---|---|---|")
     b_refs = [r for r in git(EXO, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin").split()
               if not r.endswith("HEAD") and r not in ("main", "origin/main", "origin")]
-
-    def to_a(path):
-        return (A, path[len(_PKG_TRIAD_PREFIX):]) if path.startswith(_PKG_TRIAD_PREFIX) else (A, None)
-
     seen, b_report = {}, {}
     for ref in b_refs:
         for c in git(EXO, "log", "--format=%h|%s", f"origin/main..{ref}", "--", _PKG_TRIAD).strip().splitlines():
@@ -268,7 +267,7 @@ def main():
             h, subj = c.split("|", 1)
             if h not in seen:
                 pb_, tb_ = commit_presence(EXO, h, "origin/main", _PKG_TRIAD)
-                pa_, ta_ = commit_presence(EXO, h, "master", _PKG_TRIAD, remap=to_a)
+                pa_, ta_ = commit_presence(EXO, h, "master", _PKG_TRIAD, remap=_remap_to_a)
                 seen[h] = (pb_, tb_, pa_, ta_)
             pb_, tb_, pa_, ta_ = seen[h]
             md.append(f"| `{ref}` | {h} | {subj} | {pb_}/{tb_} | {pa_}/{ta_} |")
@@ -276,6 +275,19 @@ def main():
     summary["B_branches"] = b_report
     md.append("")
 
+
+def _git_blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def _known_blobs_in(repo, all_hashes):
+    if not all_hashes:
+        return set()
+    out = git(repo, "cat-file", "--batch-check", inp=("\n".join(all_hashes) + "\n").encode())
+    return {line.split()[0] for line in out.splitlines() if line and not line.rstrip().endswith("missing")}
+
+
+def _section_broker(md, summary):
     excluded = {"node_modules", ".git", "dist", ".turbo", "__pycache__", ".pytest_cache", ".ruff_cache",
                 "target", ".cache", ".venv", "build"}
     files = []
@@ -283,27 +295,15 @@ def main():
         for root, dirs, fs in os.walk(BROKER):
             dirs[:] = [d for d in dirs if d not in excluded]
             files.extend(pathlib.Path(root, f) for f in fs)
-
-    def blob(data):
-        # Match Git SHA-1 blob IDs for object lookup, including normalized content.
-        return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
-
     hashes = {}
     for f in files:
         try:
             data = f.read_bytes()
         except OSError:
             continue
-        hashes[f] = {blob(data), blob(data.replace(b"\r\n", b"\n"))}
+        hashes[f] = {_git_blob_id(data), _git_blob_id(data.replace(b"\r\n", b"\n"))}
     all_hashes = sorted({h for s in hashes.values() for h in s})
-
-    def known_in(repo):
-        if not all_hashes:
-            return set()
-        out = git(repo, "cat-file", "--batch-check", inp=("\n".join(all_hashes) + "\n").encode())
-        return {line.split()[0] for line in out.splitlines() if line and not line.rstrip().endswith("missing")}
-
-    known = known_in(EXO) | known_in(A)
+    known = _known_blobs_in(EXO, all_hashes) | _known_blobs_in(A, all_hashes)
     unique = sorted(str(f.relative_to(BROKER)) for f, hs in hashes.items() if not (hs & known))
     summary["broker"] = {"exists": BROKER.exists(), "files_scanned": len(hashes), "not_in_any_repo_history": len(unique)}
     md.append("## 6. `sovereign-exocortex-broker` audit\n")
@@ -311,6 +311,27 @@ def main():
               "not a blob in either repository's object database.\n")
     md.extend(f"- `{u}`" for u in unique[:200])
     md.append("")
+
+
+def main():
+    summary = {}
+    md = []
+    a_head = git(A, "rev-parse", "--short", "HEAD").strip()
+    exo_head = git(EXO, "rev-parse", "--short", "HEAD").strip()
+    exo_branch = git(EXO, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    summary.update(A_head=a_head, B_head=f"{exo_branch}@{exo_head}")
+    md.append("# Triad v3.4 merge map (generated)\n")
+    md.append(
+        f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} by `scripts/triad_unify_audit.py` from "
+        f"`autonomous-triad@{a_head}` (side **A**) and `sovereign-exocortex@{exo_head}` ({exo_branch}) "
+        "`packages/triad` (side **B**). Tracked files only, CRLF normalized to LF. Regenerate before acting.\n"
+    )
+
+    sa, sb, diff = _section_tracked_files(md, summary)
+    _section_definition_map(md, summary, diff)
+    _section_tests(md, summary, sa, sb)
+    _section_branches(md, summary)
+    _section_broker(md, summary)
 
     models = get_json("http://127.0.0.1:8080/v1/models")
     props = get_json("http://127.0.0.1:8080/props")

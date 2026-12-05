@@ -36,6 +36,33 @@ from typing import Any, Dict, Optional
 _CIRCUIT_LOCK = threading.RLock()
 
 
+def _try_lock_fd(lock_fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_and_close_fd(lock_fd: Optional[int], acquired: bool) -> None:
+    if acquired and lock_fd is not None:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+    if lock_fd is not None:
+        try:
+            os.close(lock_fd)
+        except Exception:
+            pass
+
+
 @contextlib.contextmanager
 def _interprocess_file_lock(timeout: float = 2.0):
     lock_path = circuit_state_path().with_suffix(".lock")
@@ -50,12 +77,7 @@ def _interprocess_file_lock(timeout: float = 2.0):
         lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
         while time.time() < deadline:
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _try_lock_fd(lock_fd)
                 acquired = True
                 break
             except (IOError, OSError):
@@ -66,27 +88,7 @@ def _interprocess_file_lock(timeout: float = 2.0):
     try:
         yield acquired
     finally:
-        if acquired and lock_fd is not None:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    try:
-                        msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
-                    except Exception:
-                        pass
-                else:
-                    import fcntl
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
+        _unlock_and_close_fd(lock_fd, acquired)
 
 _DEFAULT_COOLDOWNS = {
     "limit": 1800,
@@ -303,6 +305,24 @@ def record_success(advisor_name: str, track_circuit: bool = True, call_start_tim
         _save_unlocked(path, data)
 
 
+def _compute_open_cooldown(kind: str, failures: int, threshold: int, prev: dict, now: float) -> tuple[float, str]:
+    base = cooldown_seconds(kind)
+    if kind == "limit":
+        delay = base
+    else:
+        multiplier = 2 ** min(max(failures - threshold, 0), 3)
+        delay = min(base * multiplier, 600)
+    until = now + delay
+    effective_reason = kind
+    prev_until = float(prev.get("until") or 0)
+    # Preserve longer existing cooldowns (e.g. rate limit of 1800s should not be shortened by 45s error)
+    if _entry_open(prev, now=now) and prev_until > until:
+        until = prev_until
+        if prev.get("reason") == "limit":
+            effective_reason = "limit"
+    return until, effective_reason
+
+
 def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
     """
     Record an advisor failure. Opens the breaker on limits (1 failure) or after 2 consecutive
@@ -333,16 +353,10 @@ def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, cal
 
         last_failure = float(prev.get("last_failure") or 0)
         prev_cooldown = cooldown_seconds(prev.get("reason") or kind)
-        if last_failure > 0 and (now - last_failure) > max(prev_cooldown, 300):
-            failures = 1
-        else:
-            failures = int(prev.get("failures") or 0) + 1
+        failures = 1 if (last_failure > 0 and (now - last_failure) > max(prev_cooldown, 300)) else int(prev.get("failures") or 0) + 1
         threshold = TRIP_AFTER.get(kind, 2)
 
-        prev_until = float(prev.get("until") or 0)
-        is_currently_open = _entry_open(prev, now=now)
-
-        if failures < threshold and not is_currently_open:
+        if failures < threshold and not _entry_open(prev, now=now):
             data[key] = {
                 "state": "closed",
                 "reason": None,
@@ -356,21 +370,7 @@ def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, cal
             _save_unlocked(path, data)
             return
 
-        base = cooldown_seconds(kind)
-        if kind == "limit":
-            delay = base
-        else:
-            multiplier = 2 ** min(max(failures - threshold, 0), 3)
-            delay = min(base * multiplier, 600)
-        until = now + delay
-
-        effective_reason = kind
-        # Preserve longer existing cooldowns (e.g. rate limit of 1800s should not be shortened by 45s error)
-        if is_currently_open and prev_until > until:
-            until = prev_until
-            if prev.get("reason") == "limit":
-                effective_reason = "limit"
-
+        until, effective_reason = _compute_open_cooldown(kind, failures, threshold, prev, now)
         data[key] = {
             "state": "open",
             "reason": effective_reason,

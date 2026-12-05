@@ -35,6 +35,50 @@ except ImportError:
 CODEX_MAX_REFRESH_AGE = timedelta(days=30)
 
 
+def _is_codex_refresh_valid(auth_data: Dict[str, Any], has_refresh: bool) -> bool:
+    last_refresh_raw = auth_data.get("last_refresh")
+    if not (has_refresh and last_refresh_raw):
+        return False
+    try:
+        lr_dt = datetime.fromisoformat(str(last_refresh_raw).replace("Z", "+00:00"))
+        if lr_dt.tzinfo is None:
+            lr_dt = lr_dt.replace(tzinfo=timezone.utc)
+        delta = datetime.now(timezone.utc) - lr_dt
+        return -timedelta(minutes=5) <= delta <= CODEX_MAX_REFRESH_AGE
+    except Exception:
+        return False
+
+
+def _codex_status_from_id_token(id_token: Any, is_refresh_valid: bool, info: Dict[str, Any]) -> None:
+    import base64
+
+    parts = id_token.split(".") if isinstance(id_token, str) else []
+    if len(parts) < 2:
+        if is_refresh_valid:
+            info["status"] = "refreshable"
+        return
+    padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+    payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace"))
+    auth_meta = payload.get("https://api.openai.com/auth", {})
+    info["plan"] = auth_meta.get("chatgpt_plan_type")
+    until_raw = auth_meta.get("chatgpt_subscription_active_until")
+    if not until_raw:
+        if is_refresh_valid:
+            info["status"] = "refreshable"
+        return
+    info["active_until"] = str(until_raw)[:10]
+    try:
+        until_dt = datetime.fromisoformat(str(until_raw).replace("Z", "+00:00"))
+        if until_dt.tzinfo is None:
+            until_dt = until_dt.replace(tzinfo=timezone.utc)
+        if until_dt >= datetime.now(timezone.utc):
+            info["status"] = "active"
+        else:
+            info["status"] = "refreshable" if is_refresh_valid else "expired"
+    except ValueError:
+        info["status"] = "refreshable" if is_refresh_valid else "unknown"
+
+
 def _decode_codex_auth(auth_path: Path) -> Dict[str, Any]:
     """
     Inspect the Codex OAuth cache without touching the network. Returns plan metadata
@@ -44,81 +88,27 @@ def _decode_codex_auth(auth_path: Path) -> Dict[str, Any]:
     if not auth_path.exists():
         return info
     try:
-        import base64
         with open(auth_path, "r", encoding="utf-8") as f:
             auth_data = json.load(f)
         raw_tokens = auth_data.get("tokens")
         tokens = raw_tokens if isinstance(raw_tokens, dict) else {}
         has_refresh = bool(tokens.get("refresh_token"))
         info["has_refresh_token"] = has_refresh
-
-        is_refresh_valid = False
-        last_refresh_raw = auth_data.get("last_refresh")
-        if has_refresh and last_refresh_raw:
-            try:
-                lr_str = str(last_refresh_raw).replace("Z", "+00:00")
-                lr_dt = datetime.fromisoformat(lr_str)
-                if lr_dt.tzinfo is None:
-                    lr_dt = lr_dt.replace(tzinfo=timezone.utc)
-                delta = datetime.now(timezone.utc) - lr_dt
-                if -timedelta(minutes=5) <= delta <= CODEX_MAX_REFRESH_AGE:
-                    is_refresh_valid = True
-            except Exception:
-                is_refresh_valid = False
+        is_refresh_valid = _is_codex_refresh_valid(auth_data, has_refresh)
         info["refreshable"] = is_refresh_valid
-
-        id_token = tokens.get("id_token", "")
         info["status"] = "unknown"
-        parts = id_token.split(".") if isinstance(id_token, str) else []
-        if len(parts) >= 2:
-            padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8", errors="replace"))
-            auth_meta = payload.get("https://api.openai.com/auth", {})
-            info["plan"] = auth_meta.get("chatgpt_plan_type")
-            until_raw = auth_meta.get("chatgpt_subscription_active_until")
-            if until_raw:
-                info["active_until"] = str(until_raw)[:10]
-                try:
-                    until_dt = datetime.fromisoformat(str(until_raw).replace("Z", "+00:00"))
-                    if until_dt.tzinfo is None:
-                        until_dt = until_dt.replace(tzinfo=timezone.utc)
-                    if until_dt >= datetime.now(timezone.utc):
-                        info["status"] = "active"
-                    elif is_refresh_valid:
-                        info["status"] = "refreshable"
-                    else:
-                        info["status"] = "expired"
-                except ValueError:
-                    info["status"] = "refreshable" if is_refresh_valid else "unknown"
-            elif is_refresh_valid:
-                info["status"] = "refreshable"
-        elif is_refresh_valid:
-            info["status"] = "refreshable"
+        _codex_status_from_id_token(tokens.get("id_token", ""), is_refresh_valid, info)
     except Exception as e:
         info["status"] = "unknown"
         info["error"] = str(e)
     return info
 
 
-def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int = 15) -> Dict[str, Any]:
-    """
-    Gather the health of every Triad layer as structured data (no printing).
-
-    ``probe_advisors=False`` skips the live Claude round-trip, which otherwise spends a
-    Claude Pro turn on every ``triad doctor`` run.
-    """
-    advisors = get_advisors()
-    by_name = {a.get("name"): a for a in advisors}
-
-    # 1. Antigravity
-    agy = {"binary": str(AGY_PATH), "present": AGY_PATH.exists()}
-
-    # 2. Claude Code
+def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claude_probe_timeout: int) -> Dict[str, Any]:
     claude_cfg = by_name.get("claude", {})
     claude_ready, _ = advisor_is_ready(claude_cfg) if claude_cfg else (False, "")
-    claude_bin = str(claude_cfg.get("binary_path") or CLAUDE_PATH)
     claude = {
-        "binary": claude_bin,
+        "binary": str(claude_cfg.get("binary_path") or CLAUDE_PATH),
         "present": claude_ready or CLAUDE_PATH.exists(),
         "enabled": bool(claude_cfg.get("enabled", False)),
         "probe": "skipped",
@@ -136,27 +126,29 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
         claude["probe_detail"] = resp.strip()[:160]
     elif not claude["present"]:
         claude["probe"] = "missing"
+    return claude
 
-    # 3. Codex
+
+def _collect_codex_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
     codex_cfg = by_name.get("codex", {})
     codex_ready, _ = advisor_is_ready(codex_cfg) if codex_cfg else (False, "")
-    codex_bin = str(codex_cfg.get("binary_path") or CODEX_PATH)
     codex = {
-        "binary": codex_bin,
+        "binary": str(codex_cfg.get("binary_path") or CODEX_PATH),
         "present": codex_ready or CODEX_PATH.exists(),
         "enabled": bool(codex_cfg.get("enabled", False)),
         "auth_file": str(CODEX_AUTH),
     }
     codex.update(_decode_codex_auth(CODEX_AUTH))
-    codex_has_key = bool(
+    codex["has_api_key"] = bool(
         os.environ.get("OPENAI_API_KEY", "").strip()
         or os.environ.get("CODEX_API_KEY", "").strip()
         or (codex_cfg.get("env") or {}).get("OPENAI_API_KEY")
         or (codex_cfg.get("env") or {}).get("CODEX_API_KEY")
     )
-    codex["has_api_key"] = codex_has_key
+    return codex
 
-    # 4. Hermes / Nous
+
+def _collect_hermes_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
     nous_authed = False
     general_cascade: List[str] = []
     nous_error = ""
@@ -170,7 +162,7 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
     except Exception as e:
         nous_error = str(e)
     nous_cfg = by_name.get("nous", {})
-    hermes = {
+    return {
         "binary": str(HERMES_PATH),
         "present": HERMES_PATH.exists(),
         "nous_authed": nous_authed,
@@ -182,7 +174,58 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
         "relay_listening": is_port_open("127.0.0.1", PORT_HERMES_RELAY),
     }
 
-    # 5. Local subsystems (parallel loopback probe for zero latency)
+
+def _advisor_is_usable(adv: Dict[str, Any], open_circuits: set, claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any]) -> bool:
+    name = str(adv.get("name") or "")
+    if not name or name in open_circuits or is_circuit_open(name):
+        return False
+    ready, _ = advisor_is_ready(adv)
+    if not ready:
+        return False
+    if name == "claude" and claude["probe"] in ("error", "limit", "missing"):
+        return False
+    if name == "codex" and codex["status"] in ("expired", "missing") and not codex["has_api_key"]:
+        return False
+    if name == "nous" and not hermes["nous_authed"]:
+        return False
+    return True
+
+
+def _collect_doctor_warnings(claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any], circuits: Dict[str, Any]) -> List[str]:
+    warnings: List[str] = []
+    if claude["probe"] == "limit" or is_circuit_open("claude"):
+        warnings.append("Claude Code is at its session limit; failover to the next advisor is armed.")
+    if claude["probe"] == "error":
+        warnings.append(f"Claude Code probe failed: {claude['probe_detail']}")
+    if codex["enabled"] and not codex["has_api_key"]:
+        if codex["status"] == "expired":
+            warnings.append(f"Codex ChatGPT subscription appears expired (active until {codex['active_until']}).")
+        elif codex["status"] == "missing":
+            warnings.append(f"Codex auth cache not found at {CODEX_AUTH}; run 'codex login' or set OPENAI_API_KEY.")
+        elif codex["status"] == "unknown":
+            warnings.append("Codex authentication is unverified; operating with session cache.")
+    if hermes["nous_enabled"] and not hermes["nous_authed"]:
+        warnings.append("Nous advisor is enabled but no NOUS_API_KEY / Hermes auth.json token was found.")
+    for name, entry in (circuits.get("advisors") or {}).items():
+        if isinstance(entry, dict) and entry.get("state") == "open":
+            warnings.append(f"Advisor '{name}' circuit is open ({entry.get('reason')}, {entry.get('remaining_seconds', 0)}s remaining).")
+    return warnings
+
+
+def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int = 15) -> Dict[str, Any]:
+    """
+    Gather the health of every Triad layer as structured data (no printing).
+
+    ``probe_advisors=False`` skips the live Claude round-trip, which otherwise spends a
+    Claude Pro turn on every ``triad doctor`` run.
+    """
+    advisors = get_advisors()
+    by_name = {a.get("name"): a for a in advisors}
+    agy = {"binary": str(AGY_PATH), "present": AGY_PATH.exists()}
+    claude = _collect_claude_section(by_name, probe_advisors, claude_probe_timeout)
+    codex = _collect_codex_section(by_name)
+    hermes = _collect_hermes_section(by_name)
+
     from concurrent.futures import ThreadPoolExecutor
 
     subsystem_targets = {
@@ -204,44 +247,12 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
         name for name, entry in (circuits.get("advisors") or {}).items()
         if isinstance(entry, dict) and entry.get("state") == "open"
     }
-
-    usable: List[str] = []
-    prod_advisors = get_advisors(enabled_only=True, production_only=True)
-    for adv in prod_advisors:
-        name = str(adv.get("name") or "")
-        if not name or name in open_circuits or is_circuit_open(name):
-            continue
-        ready, _ = advisor_is_ready(adv)
-        if not ready:
-            continue
-        if name == "claude" and claude["probe"] in ("error", "limit", "missing"):
-            continue
-        if name == "codex":
-            if codex["status"] == "expired" and not codex["has_api_key"]:
-                continue
-            if codex["status"] == "missing" and not codex["has_api_key"]:
-                continue
-        if name == "nous" and not hermes["nous_authed"]:
-            continue
-        usable.append(name)
-
-    warnings: List[str] = []
-    if claude["probe"] == "limit" or is_circuit_open("claude"):
-        warnings.append("Claude Code is at its session limit; failover to the next advisor is armed.")
-    if claude["probe"] == "error":
-        warnings.append(f"Claude Code probe failed: {claude['probe_detail']}")
-    if codex["enabled"] and codex["status"] == "expired" and not codex["has_api_key"]:
-        warnings.append(f"Codex ChatGPT subscription appears expired (active until {codex['active_until']}).")
-    if codex["enabled"] and codex["status"] == "missing" and not codex["has_api_key"]:
-        warnings.append(f"Codex auth cache not found at {CODEX_AUTH}; run 'codex login' or set OPENAI_API_KEY.")
-    if codex["enabled"] and codex["status"] == "unknown" and not codex["has_api_key"]:
-        warnings.append("Codex authentication is unverified; operating with session cache.")
-    if hermes["nous_enabled"] and not hermes["nous_authed"]:
-        warnings.append("Nous advisor is enabled but no NOUS_API_KEY / Hermes auth.json token was found.")
-    for name, entry in (circuits.get("advisors") or {}).items():
-        if isinstance(entry, dict) and entry.get("state") == "open":
-            rem = entry.get("remaining_seconds", 0)
-            warnings.append(f"Advisor '{name}' circuit is open ({entry.get('reason')}, {rem}s remaining).")
+    usable = [
+        str(adv.get("name") or "")
+        for adv in get_advisors(enabled_only=True, production_only=True)
+        if _advisor_is_usable(adv, open_circuits, claude, codex, hermes)
+    ]
+    warnings = _collect_doctor_warnings(claude, codex, hermes, circuits)
 
     return {
         "healthy": bool(usable),
@@ -256,10 +267,50 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
     }
 
 
-def _render_doctor_report(report: Dict[str, Any]) -> None:
-    def flag(ok: bool, yes: str = "OK", no: str = "MISSING") -> str:
-        return yes if ok else no
+def _ok_flag(ok: bool, yes: str = "OK", no: str = "MISSING") -> str:
+    return yes if ok else no
 
+
+def _render_codex_section(x: Dict[str, Any]) -> None:
+    print("\n[3] OpenAI Codex (High-Availability Failover Advisor)")
+    print(f"    - Binary:       {x['binary']} ({_ok_flag(x['present'])})")
+    if x["status"] == "missing":
+        print(f"    - Status:       Auth config not found at {x['auth_file']}")
+        return
+    plan = (x.get("plan") or "plus").capitalize()
+    until = x.get("active_until") or "unknown"
+    if x["status"] == "refreshable":
+        print(f"    - Plan:         ChatGPT {plan} (subscription claim lapsed {until})")
+    else:
+        print(f"    - Plan:         ChatGPT {plan} (active until {until})")
+    print("    - Mode:         chatgpt OAuth via WebSockets")
+    print("    - Billing:      $0 extra (Included in ChatGPT subscription)")
+    status_label = "REFRESH TOKEN PRESENT (unverified session)" if x["status"] == "refreshable" else x["status"].upper()
+    print(f"    - Status:       {status_label} | advisors.json enabled={x['enabled']}")
+
+
+def _render_circuits_section(circ: Dict[str, Any]) -> None:
+    print("\n[6] Advisor Circuits (skip open advisors instead of waiting out their timeout)")
+    if not circ.get("enabled", True):
+        print("    - Disabled (TRIAD_CIRCUIT=0)")
+        return
+    advisors_circ = circ.get("advisors") or {}
+    if not advisors_circ:
+        print("    - All closed (no recent failures)")
+    else:
+        for name, entry in advisors_circ.items():
+            if not isinstance(entry, dict):
+                continue
+            state = str(entry.get("state") or "closed").upper()
+            if state == "OPEN":
+                print(f"    - {name}: OPEN ({entry.get('reason')}, {entry.get('remaining_seconds', 0)}s remaining)")
+            else:
+                print(f"    - {name}: closed")
+    if circ.get("path"):
+        print(f"    - State:        {circ['path']}")
+
+
+def _render_doctor_report(report: Dict[str, Any]) -> None:
     print("================================================================================")
     print("           AUTONOMOUS MULTI-AGENT TRIAD: SYSTEM HEALTH & COST AUDIT              ")
     print("================================================================================")
@@ -267,13 +318,13 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
 
     agy = report["antigravity"]
     print("[1] Antigravity (Executive Engine & Context Shield)")
-    print(f"    - Binary:       {agy['binary']} ({flag(agy['present'])})")
+    print(f"    - Binary:       {agy['binary']} ({_ok_flag(agy['present'])})")
     print("    - Context:      Up to 2,000,000 tokens")
     print("    - Billing:      $0 extra (Included in Antigravity IDE access)")
 
     c = report["claude"]
     print("\n[2] Claude Code (Chief Architect & Diff Verifier)")
-    print(f"    - Binary:       {c['binary']} ({flag(c['present'])})")
+    print(f"    - Binary:       {c['binary']} ({_ok_flag(c['present'])})")
     print(f"    - Subscription: Claude Pro (Flat-rate, $0 extra API cost) | advisors.json enabled={c['enabled']}")
     probe_text = {
         "online": "ONLINE & READY",
@@ -284,26 +335,11 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
     }.get(c["probe"], c["probe"])
     print(f"    - Status:       {probe_text}")
 
-    x = report["codex"]
-    print("\n[3] OpenAI Codex (High-Availability Failover Advisor)")
-    print(f"    - Binary:       {x['binary']} ({flag(x['present'])})")
-    if x["status"] == "missing":
-        print(f"    - Status:       Auth config not found at {x['auth_file']}")
-    else:
-        plan = (x.get("plan") or "plus").capitalize()
-        until = x.get("active_until") or "unknown"
-        if x["status"] == "refreshable":
-            print(f"    - Plan:         ChatGPT {plan} (subscription claim lapsed {until})")
-        else:
-            print(f"    - Plan:         ChatGPT {plan} (active until {until})")
-        print("    - Mode:         chatgpt OAuth via WebSockets")
-        print("    - Billing:      $0 extra (Included in ChatGPT subscription)")
-        status_label = "REFRESH TOKEN PRESENT (unverified session)" if x["status"] == "refreshable" else x["status"].upper()
-        print(f"    - Status:       {status_label} | advisors.json enabled={x['enabled']}")
+    _render_codex_section(report["codex"])
 
     h = report["hermes"]
     print("\n[4] Hermes Agent & Nous Research (Device Specialist & Advisory Member)")
-    print(f"    - Binary:       {h['binary']} ({flag(h['present'])})")
+    print(f"    - Binary:       {h['binary']} ({_ok_flag(h['present'])})")
     if h["nous_lead_model"]:
         print(f"    - Advisory Lead: {h['nous_lead_model']} (general cascade default, $0 cost)")
     if h["nous_error"]:
@@ -330,30 +366,10 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
     for key, label in subsystem_labels:
         sub = loc.get(key)
         if sub:
-            st = "ONLINE" if sub["online"] else "OFFLINE"
-            if key == "triad_server":
-                st = "LISTENING" if sub["online"] else "NOT RUNNING"
+            st = ("LISTENING" if sub["online"] else "NOT RUNNING") if key == "triad_server" else ("ONLINE" if sub["online"] else "OFFLINE")
             print(f"    - {label:<17} {st:<11} (port {sub['port']})")
 
-    circ = report.get("circuits") or {}
-    print("\n[6] Advisor Circuits (skip open advisors instead of waiting out their timeout)")
-    if not circ.get("enabled", True):
-        print("    - Disabled (TRIAD_CIRCUIT=0)")
-    else:
-        advisors_circ = circ.get("advisors") or {}
-        if not advisors_circ:
-            print("    - All closed (no recent failures)")
-        else:
-            for name, entry in advisors_circ.items():
-                if not isinstance(entry, dict):
-                    continue
-                state = str(entry.get("state") or "closed").upper()
-                if state == "OPEN":
-                    print(f"    - {name}: OPEN ({entry.get('reason')}, {entry.get('remaining_seconds', 0)}s remaining)")
-                else:
-                    print(f"    - {name}: closed")
-        if circ.get("path"):
-            print(f"    - State:        {circ['path']}")
+    _render_circuits_section(report.get("circuits") or {})
 
     print("\n================================================================================")
     if report["healthy"]:

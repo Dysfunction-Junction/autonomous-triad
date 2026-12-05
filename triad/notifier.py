@@ -38,6 +38,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(_NoRedirectHandler))
 
 
+def _post_json_endpoint(url: str, payload: bytes, headers: dict, timeout: float, check_scheme: bool = False) -> bool:
+    try:
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        if check_scheme and req.type not in ("http", "https"):
+            raise ValueError(f"Refusing non-HTTP(S) URL scheme: {req.type}")
+        # B310 suppressed below: scheme validated above / hardcoded https:// URL, redirects disabled via installed opener
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
 def _send_network_payload(
     title: str,
     body: str,
@@ -53,83 +65,35 @@ def _send_network_payload(
     try:
         bear_house_url = os.environ.get("BEAR_HOUSE_URL", "http://localhost:5173").rstrip("/")
         bearer_token = os.environ.get("BEAR_HOUSE_TOKEN", "")
-
-        if status == "success":
-            icon = "✓"
-        elif status in ("error", "failed"):
-            icon = "❌"
-        else:
-            icon = "⚡"
+        icon = {"success": "✓", "error": "❌", "failed": "❌"}.get(status, "⚡")
         full_title = f"{icon} {title}"
 
-        endpoint = f"{bear_house_url}/api/triad-notify"
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": "Autonomous-Triad/1.0"
-        }
+        headers = {"Content-Type": "application/json", "User-Agent": "Autonomous-Triad/1.0"}
         if bearer_token:
             headers["Authorization"] = f"Bearer {bearer_token}"
-
-        payload_data = {
-            "title": full_title,
-            "body": body,
-            "status": status,
-            "source": "autonomous-triad"
-        }
+        payload_data = {"title": full_title, "body": body, "status": status, "source": "autonomous-triad"}
         if person:
             payload_data["person"] = person
-
         payload = json.dumps(payload_data).encode("utf-8")
 
-        # Check if fallback is configured
         ifttt_key = os.environ.get("IFTTT_WEBHOOKS_KEY", "")
-
-        # 1. Bear House /api/triad-notify
         rem = deadline - time.monotonic()
         if rem > 0:
-            # If fallback is configured, reserve portion of deadline so primary timeout does not starve fallback
-            if ifttt_key:
-                primary_timeout = max(0.02, min(rem * 0.5, rem - 0.05))
-            else:
-                primary_timeout = rem
-            try:
-                req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
-                if req.type not in ("http", "https"):
-                    raise ValueError(f"Refusing non-HTTP(S) URL scheme: {req.type}")
-                # B310 suppressed below: scheme validated above, redirects disabled via installed opener
-                with urllib.request.urlopen(req, timeout=primary_timeout) as resp:  # nosec B310
-                    if 200 <= resp.status < 300:
-                        if outcome is not None:
-                            outcome[0] = True
-                        return True
-            except Exception:
-                pass
+            primary_timeout = max(0.02, min(rem * 0.5, rem - 0.05)) if ifttt_key else rem
+            if _post_json_endpoint(f"{bear_house_url}/api/triad-notify", payload, headers, primary_timeout, check_scheme=True):
+                if outcome is not None:
+                    outcome[0] = True
+                return True
 
-        # 2. IFTTT Maker Webhooks Fallback
         if ifttt_key:
             rem = deadline - time.monotonic()
             if rem > 0:
-                try:
-                    ifttt_url = f"https://maker.ifttt.com/trigger/triad_alert/with/key/{ifttt_key}"
-                    ifttt_payload = json.dumps({
-                        "value1": full_title,
-                        "value2": body,
-                        "value3": status
-                    }).encode("utf-8")
-                    req = urllib.request.Request(
-                        ifttt_url,
-                        data=ifttt_payload,
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-                    # B310 suppressed below: hardcoded literal https:// URL, no injection surface
-                    with urllib.request.urlopen(req, timeout=rem) as resp:  # nosec B310
-                        if 200 <= resp.status < 300:
-                            if outcome is not None:
-                                outcome[0] = True
-                            return True
-                except Exception:
-                    pass
+                ifttt_url = f"https://maker.ifttt.com/trigger/triad_alert/with/key/{ifttt_key}"
+                ifttt_payload = json.dumps({"value1": full_title, "value2": body, "value3": status}).encode("utf-8")
+                if _post_json_endpoint(ifttt_url, ifttt_payload, {"Content-Type": "application/json"}, rem):
+                    if outcome is not None:
+                        outcome[0] = True
+                    return True
     except Exception:
         pass
 

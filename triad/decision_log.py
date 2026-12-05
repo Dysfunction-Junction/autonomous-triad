@@ -158,6 +158,32 @@ def add_block(
     )
 
 
+def _validate_supersedes(
+    log_path: Path,
+    supersedes: Optional[str],
+    resolving: bool,
+    project: Optional[str],
+    trace_id: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    if supersedes is None:
+        return project, trace_id
+    target = get_block(supersedes, log_path=log_path) if supersedes else None
+    if target is None:
+        msg = f"unknown block id: {supersedes}" if resolving else f"--supersedes references unknown block id: {supersedes}"
+        raise ValueError(msg)
+    if target.get("status") not in (None, "proposed"):
+        raise ValueError(f"block {supersedes} is already resolved as {target.get('status')!r}")
+    already = next(
+        (block for block in _read_blocks(log_path) if block.get("supersedes") == supersedes),
+        None,
+    )
+    if already is not None:
+        raise ValueError(f"block {supersedes} was already resolved by [{already['id']}]")
+    if resolving:
+        return project or target.get("project"), target.get("trace_id")
+    return project, trace_id
+
+
 def _append_block(
     log_path: Path,
     intent: str,
@@ -181,23 +207,7 @@ def _append_block(
     # Keep this sidecar and transaction in sync with Foundry's appendBlock.
     with closing(sqlite3.connect(f"{log_path}.lock.sqlite", timeout=5, isolation_level=None)) as lock:
         lock.execute("BEGIN IMMEDIATE")
-        if supersedes is not None:
-            target = get_block(supersedes, log_path=log_path) if supersedes else None
-            if target is None:
-                if resolving:
-                    raise ValueError(f"unknown block id: {supersedes}")
-                raise ValueError(f"--supersedes references unknown block id: {supersedes}")
-            if target.get("status") not in (None, "proposed"):
-                raise ValueError(f"block {supersedes} is already resolved as {target.get('status')!r}")
-            already = next(
-                (block for block in _read_blocks(log_path) if block.get("supersedes") == supersedes),
-                None,
-            )
-            if already is not None:
-                raise ValueError(f"block {supersedes} was already resolved by [{already['id']}]")
-            if resolving:
-                project = project or target.get("project")
-                trace_id = target.get("trace_id")
+        project, trace_id = _validate_supersedes(log_path, supersedes, resolving, project, trace_id)
 
         project = project or fallback_project
         parent = _last_block(log_path, project)
@@ -270,6 +280,27 @@ def resolve_block(
     )
 
 
+def _block_matches_filters(
+    block: dict,
+    project: Optional[str],
+    touches: Optional[str],
+    since: Optional[str],
+    trace_id: Optional[str],
+    status: Optional[str],
+) -> bool:
+    if project and block.get("project") != project:
+        return False
+    if touches and not any(touches in t for t in block.get("touches", [])):
+        return False
+    if since and block.get("ts", "") < since:
+        return False
+    if trace_id and block.get("trace_id") != trace_id:
+        return False
+    if status and block.get("status") != status:
+        return False
+    return True
+
+
 def query_blocks(
     log_path: Optional[Path] = None,
     project: Optional[str] = None,
@@ -280,20 +311,10 @@ def query_blocks(
     limit: int = 20,
 ) -> list[dict]:
     log_path = log_path or _default_log_path()
-    results = []
-    for block in _read_blocks(log_path):
-        if project and block.get("project") != project:
-            continue
-        if touches and not any(touches in t for t in block.get("touches", [])):
-            continue
-        if since and block.get("ts", "") < since:
-            continue
-        if trace_id and block.get("trace_id") != trace_id:
-            continue
-        if status and block.get("status") != status:
-            continue
-        results.append(block)
-
+    results = [
+        block for block in _read_blocks(log_path)
+        if _block_matches_filters(block, project, touches, since, trace_id, status)
+    ]
     return results[-limit:]
 
 

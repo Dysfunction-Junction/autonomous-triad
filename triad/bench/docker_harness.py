@@ -241,6 +241,24 @@ def _apply_patch(checkout: Path, patch_text: str) -> bool:
             pass
 
 
+def _prepare_docker_checkout(
+    bare: Path, checkout: Path, base_commit: str, test_patch: str, candidate_patch: str
+) -> Optional[str]:
+    cloned = subprocess.run(
+        ["git", "clone", "--shared", "--no-checkout", str(bare), str(checkout)],
+        capture_output=True,
+        timeout=180,
+    )
+    if cloned.returncode != 0:
+        return "Could not clone the local bare repo"
+    checked = subprocess.run(checkout_argv(checkout, base_commit), capture_output=True, timeout=180)
+    if checked.returncode != 0:
+        return f"Commit {base_commit[:12]} is not in the local clone"
+    if not _apply_patch(checkout, test_patch) or not _apply_patch(checkout, candidate_patch):
+        return "Patch did not apply in the target checkout"
+    return None
+
+
 def try_native_docker_tests(
     repo: str,
     base_commit: str,
@@ -258,10 +276,11 @@ def try_native_docker_tests(
         return skipped
     argv = native_test_argv(repo, tests)
     if argv is None:
-        if repo == _ASTROPY_REPO:
-            skipped["message"] = "Astropy needs a prebuilt image in TRIAD_ASTROPY_IMAGE"
-        else:
-            skipped["message"] = f"No repo-native Docker harness for {repo}"
+        skipped["message"] = (
+            "Astropy needs a prebuilt image in TRIAD_ASTROPY_IMAGE"
+            if repo == _ASTROPY_REPO
+            else f"No repo-native Docker harness for {repo}"
+        )
         return skipped
     bare = resolve_bare_repo(repos_dir, repo)
     if bare is None:
@@ -272,24 +291,9 @@ def try_native_docker_tests(
     checkout_parent = Path(tempfile.mkdtemp(prefix="triad-docker-eval-"))
     checkout = checkout_parent / "src"
     try:
-        cloned = subprocess.run(
-            ["git", "clone", "--shared", "--no-checkout", str(bare), str(checkout)],
-            capture_output=True,
-            timeout=180,
-        )
-        if cloned.returncode != 0:
-            skipped["message"] = "Could not clone the local bare repo"
-            return skipped
-        checked = subprocess.run(
-            checkout_argv(checkout, base_commit),
-            capture_output=True,
-            timeout=180,
-        )
-        if checked.returncode != 0:
-            skipped["message"] = f"Commit {base_commit[:12]} is not in the local clone"
-            return skipped
-        if not _apply_patch(checkout, test_patch) or not _apply_patch(checkout, candidate_patch):
-            skipped["message"] = "Patch did not apply in the target checkout"
+        prep_err = _prepare_docker_checkout(bare, checkout, base_commit, test_patch, candidate_patch)
+        if prep_err is not None:
+            skipped["message"] = prep_err
             return skipped
 
         container = f"triad-eval-{uuid.uuid4().hex[:12]}"

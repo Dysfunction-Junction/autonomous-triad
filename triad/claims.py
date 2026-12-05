@@ -57,6 +57,45 @@ def _lock_timeout(timeout: float) -> float:
     return value
 
 
+def _try_lock_claims_fd(lock_fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        # msvcrt.locking fails on an empty file: the locked byte is past EOF.
+        if os.lseek(lock_fd, 0, os.SEEK_END) < 1:
+            os.write(lock_fd, b"\0")
+        os.lseek(lock_fd, 0, os.SEEK_SET)
+        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _acquire_claims_lock_fd(lock_fd: int, lock_path: Path, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            _try_lock_claims_fd(lock_fd)
+            return
+        except (IOError, OSError):
+            if time.monotonic() >= deadline:
+                logger.error("Timed out after %.2fs acquiring claims lock %s", timeout, lock_path)
+                raise ClaimsLockError(f"Timed out acquiring claims lock {lock_path} after {timeout:.2f}s")
+            time.sleep(0.02)
+
+
+def _release_claims_lock_fd(lock_fd: int, lock_path: Path) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    except (IOError, OSError) as exc:
+        logger.error("Failed to release claims lock %s: %s", lock_path, exc)
+
+
 @contextlib.contextmanager
 def _interprocess_claims_lock(claims_path: Path, timeout: float = DEFAULT_LOCK_TIMEOUT):
     """Exclusive flock/msvcrt lock for ``claims_path``.
@@ -74,8 +113,6 @@ def _interprocess_claims_lock(claims_path: Path, timeout: float = DEFAULT_LOCK_T
         raise ClaimsLockError(f"Cannot create lock directory {lock_path.parent}") from exc
 
     lock_fd = None
-    acquired = False
-    deadline = time.monotonic() + timeout
     try:
         try:
             lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
@@ -83,42 +120,11 @@ def _interprocess_claims_lock(claims_path: Path, timeout: float = DEFAULT_LOCK_T
             logger.error("Failed to open claims lock %s: %s", lock_path, exc)
             raise ClaimsLockError(f"Cannot open claims lock {lock_path}") from exc
 
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    # msvcrt.locking fails on an empty file: the locked byte is past EOF.
-                    if os.lseek(lock_fd, 0, os.SEEK_END) < 1:
-                        os.write(lock_fd, b"\0")
-                    os.lseek(lock_fd, 0, os.SEEK_SET)
-                    msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except (IOError, OSError):
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.02)
-
-        if not acquired:
-            logger.error("Timed out after %.2fs acquiring claims lock %s", timeout, lock_path)
-            raise ClaimsLockError(f"Timed out acquiring claims lock {lock_path} after {timeout:.2f}s")
-
+        _acquire_claims_lock_fd(lock_fd, lock_path, timeout)
         try:
             yield
         finally:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    os.lseek(lock_fd, 0, os.SEEK_SET)
-                    msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except (IOError, OSError) as exc:
-                logger.error("Failed to release claims lock %s: %s", lock_path, exc)
+            _release_claims_lock_fd(lock_fd, lock_path)
     finally:
         if lock_fd is not None:
             try:
@@ -248,6 +254,30 @@ def _real_overlap(a: set[str], b: set[str]) -> bool:
     return False
 
 
+def _find_claim_conflicts(
+    data: dict,
+    project: str,
+    agent: str,
+    explicit_agent: bool,
+    touching: list[str],
+) -> list[dict]:
+    if not touching:
+        return []
+    touch_set = set(touching)
+    conflicts = []
+    for existing in data.values():
+        if existing.get("project") != project:
+            continue
+        # Only treat "same agent name" as "same agent" when the CALLER's
+        # identity was explicit.
+        if existing.get("agent") == agent and explicit_agent:
+            continue
+        existing_touches = set(existing.get("touching", []))
+        if existing_touches and _real_overlap(touch_set, existing_touches):
+            conflicts.append(existing)
+    return conflicts
+
+
 def claim(
     task: str,
     touching: Optional[list[str]] = None,
@@ -278,24 +308,8 @@ def claim(
     lock_timeout = _lock_timeout(lock_timeout)
 
     with _interprocess_claims_lock(claims_path, timeout=lock_timeout):
-        data = _load(claims_path)
-        data = _prune_stale(data)
-
-        conflicts = []
-        for existing in data.values():
-            if existing.get("project") != project:
-                continue
-            # Only treat "same agent name" as "same agent" when the CALLER's
-            # identity was explicit (we don't know whether the stored claim's
-            # name was explicit too, since that isn't recorded). This means a
-            # stored fallback-name claim can be skipped by an explicit caller
-            # who happens to share that name -- an accepted edge case, not
-            # a guarantee that both sides were explicit.
-            if existing.get("agent") == agent and explicit_agent:
-                continue
-            existing_touches = set(existing.get("touching", []))
-            if touching and existing_touches and _real_overlap(set(touching), existing_touches):
-                conflicts.append(existing)
+        data = _prune_stale(_load(claims_path))
+        conflicts = _find_claim_conflicts(data, project, agent, explicit_agent, touching)
 
         claim_id = uuid.uuid4().hex[:12]
         entry = {
@@ -419,6 +433,46 @@ def _cmd_release(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _build_contest_prompt(args: argparse.Namespace, prior_block: Optional[dict]) -> str:
+    if prior_block:
+        return (
+            f"You previously ruled on this conflict (reproduced below). One of the agents "
+            f"is contesting that verdict -- take the rebuttal seriously; you may have "
+            f"missed something, but don't reverse just because someone pushed back.\n\n"
+            f"--- Your prior verdict ---\n{prior_block['reasoning']}\n"
+            f"(See that block's full council output in the ledger if you logged it; this "
+            f"is only the summary.)\n\n"
+            f"--- Rebuttal from {args.agent_a} ---\n{args.reason_a}\n\n"
+            f"Overlapping scope: {args.touching}\n\n"
+            f"Re-evaluate: does the rebuttal change the answer? Stand by your prior verdict "
+            f"and explain why the rebuttal doesn't change it, or revise and explain what "
+            f"changed your mind."
+        )
+    return (
+        f"Two agents both claim they should proceed on overlapping work and "
+        f"neither wants to yield.\n\n"
+        f"Agent A ({args.agent_a})\n"
+        f"  task:      {args.task_a}\n"
+        f"  reasoning: {args.reason_a}\n\n"
+        f"Agent B ({args.agent_b})\n"
+        f"  task:      {args.task_b}\n"
+        f"  reasoning: {args.reason_b}\n\n"
+        f"Overlapping scope: {args.touching}\n\n"
+        f"Before picking a winner, evaluate the actual tasks and reasoning above, not just "
+        f"who sounds more confident:\n"
+        f"1. Is this conflict even real? Could both tasks be done without touching the same "
+        f"scope (e.g. one is a subset, or they're conceptually separable)?\n"
+        f"2. Is either agent's stated reasoning actually a valid basis for priority, or is it "
+        f"just a justification (e.g. 'I started first' is usually not a real tie-breaker)?\n"
+        f"3. Is there a third approach neither agent proposed -- a different split, a different "
+        f"order, a different boundary -- that resolves this better than picking a winner?\n"
+        f"Only if the conflict is real and no better split exists, decide who should proceed "
+        f"and say why.\n\n"
+        f"This verdict is an opening position, not binding. Either agent may contest it with "
+        f"a rebuttal; say so is possible."
+    )
+
+
 def _cmd_contest(args: argparse.Namespace) -> int:
     """Neither agent wants to yield on a conflicting claim: ask the Advisory
     Council to decide, and log the verdict as the block that resolves it.
@@ -434,7 +488,22 @@ def _cmd_contest(args: argparse.Namespace) -> int:
     (triad_engine.py cmd_consult) and is used elsewhere for architecture
     decisions. This just routes a claims conflict through the same path.
     """
+    import contextlib
     import importlib
+    import io
+
+    class _Tee(io.TextIOBase):
+        def __init__(self, *streams):
+            self._streams = streams
+
+        def write(self, s):
+            for stream in self._streams:
+                stream.write(s)
+            return len(s)
+
+        def flush(self):
+            for stream in self._streams:
+                stream.flush()
 
     decision_log = importlib.import_module("triad.decision_log")
 
@@ -452,44 +521,7 @@ def _cmd_contest(args: argparse.Namespace) -> int:
         )
         return 2
 
-    if prior_block:
-        prompt = (
-            f"You previously ruled on this conflict (reproduced below). One of the agents "
-            f"is contesting that verdict -- take the rebuttal seriously; you may have "
-            f"missed something, but don't reverse just because someone pushed back.\n\n"
-            f"--- Your prior verdict ---\n{prior_block['reasoning']}\n"
-            f"(See that block's full council output in the ledger if you logged it; this "
-            f"is only the summary.)\n\n"
-            f"--- Rebuttal from {args.agent_a} ---\n{args.reason_a}\n\n"
-            f"Overlapping scope: {args.touching}\n\n"
-            f"Re-evaluate: does the rebuttal change the answer? Stand by your prior verdict "
-            f"and explain why the rebuttal doesn't change it, or revise and explain what "
-            f"changed your mind."
-        )
-    else:
-        prompt = (
-            f"Two agents both claim they should proceed on overlapping work and "
-            f"neither wants to yield.\n\n"
-            f"Agent A ({args.agent_a})\n"
-            f"  task:      {args.task_a}\n"
-            f"  reasoning: {args.reason_a}\n\n"
-            f"Agent B ({args.agent_b})\n"
-            f"  task:      {args.task_b}\n"
-            f"  reasoning: {args.reason_b}\n\n"
-            f"Overlapping scope: {args.touching}\n\n"
-            f"Before picking a winner, evaluate the actual tasks and reasoning above, not just "
-            f"who sounds more confident:\n"
-            f"1. Is this conflict even real? Could both tasks be done without touching the same "
-            f"scope (e.g. one is a subset, or they're conceptually separable)?\n"
-            f"2. Is either agent's stated reasoning actually a valid basis for priority, or is it "
-            f"just a justification (e.g. 'I started first' is usually not a real tie-breaker)?\n"
-            f"3. Is there a third approach neither agent proposed -- a different split, a different "
-            f"order, a different boundary -- that resolves this better than picking a winner?\n"
-            f"Only if the conflict is real and no better split exists, decide who should proceed "
-            f"and say why.\n\n"
-            f"This verdict is an opening position, not binding. Either agent may contest it with "
-            f"a rebuttal; say so is possible."
-        )
+    prompt = _build_contest_prompt(args, prior_block)
 
     try:
         triad_engine = importlib.import_module("triad.triad_engine")
@@ -503,25 +535,6 @@ def _cmd_contest(args: argparse.Namespace) -> int:
     )
     verb = "Re-evaluating (rebuttal)" if prior_block else "Asking the Advisory Council to resolve this conflict"
     print(f"[Contest] {verb}...\n")
-
-    # Capture the actual verdict text -- it must be the real ruling, not
-    # boilerplate, or a --rebutting follow-up has nothing real to argue
-    # against and the "whole debate is in the ledger" claim is false.
-    import contextlib
-    import io
-
-    class _Tee(io.TextIOBase):
-        def __init__(self, *streams):
-            self._streams = streams
-
-        def write(self, s):
-            for stream in self._streams:
-                stream.write(s)
-            return len(s)
-
-        def flush(self):
-            for stream in self._streams:
-                stream.flush()
 
     buf = io.StringIO()
     try:

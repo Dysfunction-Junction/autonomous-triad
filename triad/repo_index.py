@@ -94,35 +94,44 @@ def metadata(path, text):
     return fields
 
 
-def chunks(path, text):
-    """Python top-level AST boundaries; bounded line windows for other languages."""
-    lines = text.splitlines(keepends=True)
+def _split_chunk_range(lines, begin, end):
+    at = begin
+    while at < end:
+        stop = at
+        size = 0
+        while stop < end and stop - at < 60 and (size + len(lines[stop]) <= 2400 or stop == at):
+            size += len(lines[stop])
+            stop += 1
+        value = "".join(lines[at:stop])
+        for offset in range(0, len(value), 2400):
+            part = value[offset:offset + 2400]
+            if part.strip():
+                symbols = (SYMBOL_DEF_RE.findall(part) + SYMBOL_VAR_RE.findall(part))[:12]
+                yield at + 1, stop, " ".join(symbols), part
+        at = stop
+
+
+def _collect_chunk_boundaries(path, text, lines):
     boundaries = {0, len(lines)}
-    if Path(path).suffix == ".py":
+    suffix = Path(path).suffix
+    if suffix == ".py":
         try:
             for node in ast.parse(text).body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     boundaries.add(min([node.lineno] + [d.lineno for d in node.decorator_list]) - 1)
         except (SyntaxError, ValueError, RecursionError):
             pass  # Half-written source remains indexable.
-    elif Path(path).suffix == ".md":
+    elif suffix == ".md":
         boundaries.update(i for i, line in enumerate(lines) if re.match(r"^#{1,6} ", line))
-    points = sorted(boundaries)
+    return sorted(boundaries)
+
+
+def chunks(path, text):
+    """Python top-level AST boundaries; bounded line windows for other languages."""
+    lines = text.splitlines(keepends=True)
+    points = _collect_chunk_boundaries(path, text, lines)
     for begin, end in zip(points, points[1:]):
-        at = begin
-        while at < end:
-            stop = at
-            size = 0
-            while stop < end and stop - at < 60 and (size + len(lines[stop]) <= 2400 or stop == at):
-                size += len(lines[stop])
-                stop += 1
-            value = "".join(lines[at:stop])
-            for offset in range(0, len(value), 2400):
-                part = value[offset:offset + 2400]
-                if part.strip():
-                    symbols = (SYMBOL_DEF_RE.findall(part) + SYMBOL_VAR_RE.findall(part))[:12]
-                    yield at + 1, stop, " ".join(symbols), part
-            at = stop
+        yield from _split_chunk_range(lines, begin, end)
 
 
 class RepoIndex:
@@ -254,6 +263,20 @@ class RepoIndex:
                 result.update(totals)
                 return result
 
+    def _apply_snapshot_diff(self, con, snapshot, removed, changed):
+        for path in removed | set(changed):
+            con.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM chunks WHERE path=?)", (path,))
+            con.execute("DELETE FROM files WHERE path=?", (path,))
+        for path in changed:
+            key, text = snapshot[path]
+            meta = json.dumps(metadata(path, text))
+            con.execute("INSERT INTO files VALUES(?,?,?)", (path, key, meta))
+            for first, last, symbols, part in chunks(path, text):
+                row = con.execute("INSERT INTO chunks(path,start_line,end_line,symbols,text) VALUES(?,?,?,?,?)",
+                                  (path, first, last, symbols, part))
+                con.execute("INSERT INTO search(rowid,path,symbols,text,metadata) VALUES(?,?,?,?,?)",
+                            (row.lastrowid, path, symbols, part, meta))
+
     def _sync_once(self, max_chunks):
         # Source snapshots serialize; model calls happen after this transaction commits.
         identity = self.embed_url + "|" + self.model
@@ -267,19 +290,7 @@ class RepoIndex:
             previous = {row["path"]: row["hash"] for row in con.execute("SELECT path, hash FROM files")}
             removed = set(previous) - set(snapshot)
             changed = [path for path, (key, _) in snapshot.items() if previous.get(path) != key]
-            for path in removed | set(changed):
-                con.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM chunks WHERE path=?)", (path,))
-                con.execute("DELETE FROM files WHERE path=?", (path,))
-            for path in changed:
-                key, text = snapshot[path]
-                fields = metadata(path, text)
-                meta = json.dumps(fields)
-                con.execute("INSERT INTO files VALUES(?,?,?)", (path, key, meta))
-                for first, last, symbols, part in chunks(path, text):
-                    row = con.execute("INSERT INTO chunks(path,start_line,end_line,symbols,text) VALUES(?,?,?,?,?)",
-                                      (path, first, last, symbols, part))
-                    con.execute("INSERT INTO search(rowid,path,symbols,text,metadata) VALUES(?,?,?,?,?)",
-                                (row.lastrowid, path, symbols, part, meta))
+            self._apply_snapshot_diff(con, snapshot, removed, changed)
             con.execute("CREATE TEMP TABLE prioritize(path TEXT PRIMARY KEY)")
             con.executemany("INSERT INTO prioritize VALUES(?)", [(path,) for path in changed])
             pending = [dict(row) for row in con.execute(
@@ -343,6 +354,54 @@ class RepoIndex:
                 result["fresh"] = stored == live and last is not None
             return result
 
+    def _semantic_hits(self, con, rows, query):
+        try:
+            vectors = self.embedder(["search_query: " + query])
+        except (OSError, ValueError, TypeError):
+            return []
+        identity = con.execute(_SELECT_EMBED_IDENTITY).fetchone()
+        if not (identity and identity[0] == self.embed_url + "|" + self.model and valid_vectors(vectors, 1)):
+            return []
+        q = vectors[0]
+        qnorm = math.sqrt(sum(v * v for v in q))
+        semantic = []
+        for row in rows.values():
+            try:
+                v = json.loads(row["vector"]) if row["vector"] else None
+                if not valid_vectors([v], 1) or len(v) != len(q):
+                    continue
+                score = sum(a * b for a, b in zip(q, v)) / (qnorm * math.sqrt(sum(x * x for x in v)))
+                semantic.append((row["id"], score))
+            except (ValueError, TypeError):
+                continue
+        semantic.sort(key=lambda pair: pair[1], reverse=True)
+        return semantic
+
+    def _collect_fresh_hits(self, rows, scores, semantic, limit):
+        visible = self._paths()
+        fresh = {}
+        hits = []
+        for rowid in sorted(scores, key=scores.get, reverse=True):
+            row = rows[rowid]
+            path = row["path"]
+            if path not in fresh:
+                source = self._read(path) if path in visible else None
+                fresh[path] = digest(source) if source is not None else None
+            if fresh[path] != row["hash"]:
+                continue
+            fields = json.loads(row.pop("metadata"))
+            row.pop("vector")
+            for private in ("attempted_at", "lease", "lease_until"):
+                row.pop(private, None)
+            row["tags"] = fields["tags"]
+            row["language"] = fields["language"]
+            row["score"] = round(scores[rowid], 6)
+            row["retrieval"] = "hybrid" if semantic else "keyword"
+            hits.append(row)
+            if len(hits) >= limit:
+                break
+        return hits
+
     def search(self, query, limit=8):
         if limit < 1 or limit > 50 or len(query) > 1000:
             raise ValueError("Use 1..50 results and a query no longer than 1000 characters")
@@ -355,52 +414,12 @@ class RepoIndex:
             if expression:
                 lexical = [r[0] for r in con.execute(
                     "SELECT rowid FROM search WHERE search MATCH ? ORDER BY bm25(search) LIMIT 100", (expression,))]
-            try:
-                vectors = self.embedder(["search_query: " + query])
-            except (OSError, ValueError, TypeError):
-                vectors = None
-            semantic = []
-            identity = con.execute(_SELECT_EMBED_IDENTITY).fetchone()
-            if identity and identity[0] == self.embed_url + "|" + self.model and valid_vectors(vectors, 1):
-                q = vectors[0]
-                qnorm = math.sqrt(sum(v * v for v in q))
-                for row in rows.values():
-                    try:
-                        v = json.loads(row["vector"]) if row["vector"] else None
-                        if not valid_vectors([v], 1) or len(v) != len(q):
-                            continue
-                        score = sum(a * b for a, b in zip(q, v)) / (qnorm * math.sqrt(sum(x * x for x in v)))
-                        semantic.append((row["id"], score))
-                    except (ValueError, TypeError):
-                        continue
-                semantic.sort(key=lambda pair: pair[1], reverse=True)
+            semantic = self._semantic_hits(con, rows, query)
             scores = {}
             for ranking in (lexical, [pair[0] for pair in semantic[:100]]):
                 for rank, rowid in enumerate(ranking, 1):
                     scores[rowid] = scores.get(rowid, 0.0) + 1.0 / (60 + rank)
-            visible = self._paths()
-            fresh = {}
-            hits = []
-            for rowid in sorted(scores, key=scores.get, reverse=True):
-                row = rows[rowid]
-                path = row["path"]
-                if path not in fresh:
-                    source = self._read(path) if path in visible else None
-                    fresh[path] = digest(source) if source is not None else None
-                if fresh[path] != row["hash"]:
-                    continue
-                fields = json.loads(row.pop("metadata"))
-                row.pop("vector")
-                for private in ("attempted_at", "lease", "lease_until"):
-                    row.pop(private, None)
-                row["tags"] = fields["tags"]
-                row["language"] = fields["language"]
-                row["score"] = round(scores[rowid], 6)
-                row["retrieval"] = "hybrid" if semantic else "keyword"
-                hits.append(row)
-                if len(hits) >= limit:
-                    break
-            return hits
+            return self._collect_fresh_hits(rows, scores, semantic, limit)
 
 
 def make_parser():
@@ -418,92 +437,109 @@ def make_parser():
     return parser
 
 
+def _run_backfill(args, parser):
+    if not args.config:
+        parser.error("backfill needs --config")
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    log = logging.getLogger("repo-knowledge-backfill")
+    log.setLevel(logging.INFO)
+    log.addHandler(RotatingFileHandler(args.state_dir / "backfill.log", maxBytes=2_000_000, backupCount=2, encoding="utf8"))
+    while True:
+        config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+        pending = False
+        for repo in config["repos"]:
+            try:
+                index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model))
+                result = index.sync(max_chunks=64)
+                pending = pending or result["pending"] > 0
+                log.info(json.dumps(result))
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                pending = True
+                log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__}))
+        if not pending:
+            return 0
+        time.sleep(2)
+
+
+def _acquire_watch_lock(lock):
+    if os.name == "nt":
+        import msvcrt
+        lock.seek(0)
+        if lock.read(1) == b"":
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _watch_tick(args, log):
+    try:
+        config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+        for repo in config["repos"]:
+            try:
+                index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model), lock_timeout=0.25)
+                result = index.sync(max_chunks=int(config.get("watch_batch", 4)))
+                if result["changed"] or result["removed"] or result["embedded"] or result["pending"]:
+                    log.info(json.dumps(result))
+                receipt = index.db_path.with_suffix(".watch.json")
+                temp = receipt.with_suffix(".tmp")
+                temp.write_text(json.dumps(result), encoding="utf8")
+                temp.replace(receipt)
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__}))
+    except (OSError, ValueError, KeyError) as exc:
+        log.error(json.dumps({"error": type(exc).__name__}))
+
+
+def _run_watch(args, parser):
+    if not args.config or args.interval < 2:
+        parser.error("watch needs --config and --interval >= 2")
+    log = logging.getLogger("repo-knowledge")
+    log.setLevel(logging.INFO)
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    log.addHandler(RotatingFileHandler(args.state_dir / "watch.log", maxBytes=2_000_000, backupCount=2, encoding="utf8"))
+    lock_path = args.state_dir / "watch.lock"
+    with lock_path.open("a+b") as lock:
+        _acquire_watch_lock(lock)
+        while True:
+            _watch_tick(args, log)
+            time.sleep(args.interval)
+
+
+def _run_register(args, index):
+    config_path = args.config or args.state_dir / "config.json"
+    with sqlite3.connect(args.state_dir / "registry.sqlite3", timeout=30) as con:
+        con.execute(_BEGIN_IMMEDIATE)
+        config = json.loads(config_path.read_text(encoding="utf-8-sig")) if config_path.exists() else {}
+        repos = config.setdefault("repos", [])
+        if str(index.repo) not in repos:
+            repos.append(str(index.repo))
+        config.setdefault("embed_url", args.embed_url)
+        config.setdefault("model", args.model)
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = config_path.with_suffix(".tmp")
+        temp.write_text(json.dumps(config, indent=2), encoding="utf8")
+        temp.replace(config_path)
+    return {"registered": str(index.repo), "config": str(config_path)}, 0
+
+
 def main(argv=None):
     parser = make_parser()
     args = parser.parse_args(argv)
     try:
         args.state_dir = resolve_cli_path(args.state_dir, kind="directory")
         if args.command == "backfill":
-            if not args.config:
-                parser.error("backfill needs --config")
-            args.state_dir.mkdir(parents=True, exist_ok=True)
-            log = logging.getLogger("repo-knowledge-backfill")
-            log.setLevel(logging.INFO)
-            log.addHandler(RotatingFileHandler(args.state_dir / "backfill.log", maxBytes=2_000_000, backupCount=2, encoding="utf8"))
-            while True:
-                config = json.loads(args.config.read_text(encoding="utf-8-sig"))
-                pending = False
-                for repo in config["repos"]:
-                    try:
-                        index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model))
-                        result = index.sync(max_chunks=64)
-                        pending = pending or result["pending"] > 0
-                        log.info(json.dumps(result))
-                    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                        pending = True
-                        log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__}))
-                if not pending:
-                    return 0
-                time.sleep(2)
+            return _run_backfill(args, parser)
         if args.command == "watch":
-            if not args.config or args.interval < 2:
-                parser.error("watch needs --config and --interval >= 2")
-            log = logging.getLogger("repo-knowledge")
-            log.setLevel(logging.INFO)
-            args.state_dir.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(args.state_dir / "watch.log", maxBytes=2_000_000, backupCount=2, encoding="utf8")
-            log.addHandler(handler)
-            # One watcher per state directory. File lock auto-releases on process death.
-            lock_path = args.state_dir / "watch.lock"
-            with lock_path.open("a+b") as lock:
-                if os.name == "nt":
-                    import msvcrt
-                    lock.seek(0)
-                    if lock.read(1) == b"":
-                        lock.write(b"0")
-                        lock.flush()
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                while True:
-                    try:
-                        config = json.loads(args.config.read_text(encoding="utf-8-sig"))
-                        for repo in config["repos"]:
-                            try:
-                                index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model), lock_timeout=0.25)
-                                result = index.sync(max_chunks=int(config.get("watch_batch", 4)))
-                                if result["changed"] or result["removed"] or result["embedded"] or result["pending"]:
-                                    log.info(json.dumps(result))
-                                receipt = index.db_path.with_suffix(".watch.json")
-                                temp = receipt.with_suffix(".tmp")
-                                temp.write_text(json.dumps(result), encoding="utf8")
-                                temp.replace(receipt)
-                            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                                log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__}))
-                    except (OSError, ValueError, KeyError) as exc:
-                        log.error(json.dumps({"error": type(exc).__name__}))
-                    time.sleep(args.interval)
+            _run_watch(args, parser)
         if not args.repo:
             parser.error("--repo is required")
         index = RepoIndex(args.repo, args.state_dir, args.embed_url, args.model)
         if args.command == "register":
-            config_path = args.config or args.state_dir / "config.json"
-            # The SQLite writer lock also serializes registry updates from agents.
-            with sqlite3.connect(args.state_dir / "registry.sqlite3", timeout=30) as con:
-                con.execute(_BEGIN_IMMEDIATE)
-                config = json.loads(config_path.read_text(encoding="utf-8-sig")) if config_path.exists() else {}
-                repos = config.setdefault("repos", [])
-                if str(index.repo) not in repos:
-                    repos.append(str(index.repo))
-                config.setdefault("embed_url", args.embed_url)
-                config.setdefault("model", args.model)
-                config_path.parent.mkdir(parents=True, exist_ok=True)
-                temp = config_path.with_suffix(".tmp")
-                temp.write_text(json.dumps(config, indent=2), encoding="utf8")
-                temp.replace(config_path)
-            result, code = {"registered": str(index.repo), "config": str(config_path)}, 0
+            result, code = _run_register(args, index)
         elif args.command == "sync":
             result = index.sync(args.max_chunks)
             code = 2 if result["pending"] else 0

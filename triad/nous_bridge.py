@@ -103,6 +103,33 @@ TASK_MODEL_CASCADES = {
 }
 
 
+_MODE_CATEGORY_MAP = {
+    "review_diff": "coding",
+    "debug": "coding",
+    "gate": "coding",
+    "coding": "coding",
+    "architect": "architecture",
+    "consult": "architecture",
+    "architecture": "architecture",
+    "scraping": "scraping",
+    "scrape": "scraping",
+    "browsing": "browsing",
+    "browse": "browsing",
+    "reasoning": "reasoning",
+    "logic": "reasoning",
+    "micro": "micro",
+    "sync": "sync",
+}
+
+_PROMPT_KEYWORD_CATEGORIES = (
+    ("scraping", ("scrape", "scraping", "extract table", "parse html", "dom traversal", "html dump", "crawl", "soup")),
+    ("browsing", ("browse", "file tree", "find file", "locate path", "directory tree", "where is file")),
+    ("reasoning", ("formal proof", "state machine", "deadlock", "race condition", "invariant proof", "recurrence")),
+    ("architecture", ("architecture", "system design", "schema", "scalability", "tradeoff", "consensus")),
+    ("mobile", ("phone", "android", "screen", "sms", "notification", "battery", "relay")),
+)
+
+
 def detect_task_category(prompt: str, mode: Optional[str] = None, task: Optional[str] = None) -> str:
     """Classifies prompt into task category to select the optimal free model."""
     env_task = os.environ.get("TRIAD_TASK", "").strip().lower()
@@ -110,20 +137,8 @@ def detect_task_category(prompt: str, mode: Optional[str] = None, task: Optional
     if candidate_task and candidate_task not in ("general", "auto") and candidate_task in TASK_MODEL_CASCADES:
         return candidate_task
 
-    if mode in ("review_diff", "debug", "gate", "coding"):
-        return "coding"
-    if mode in ("architect", "consult", "architecture"):
-        return "architecture"
-    if mode in ("scraping", "scrape"):
-        return "scraping"
-    if mode in ("browsing", "browse"):
-        return "browsing"
-    if mode in ("reasoning", "logic"):
-        return "reasoning"
-    if mode in ("micro",):
-        return "micro"
-    if mode in ("sync",):
-        return "sync"
+    if mode in _MODE_CATEGORY_MAP:
+        return _MODE_CATEGORY_MAP[mode]
 
     p_lower = prompt.lower()
     # Code diffs, compiler diagnostics, and bug remediation take precedence
@@ -133,16 +148,9 @@ def detect_task_category(prompt: str, mode: Optional[str] = None, task: Optional
         return "coding"
     if re.search(r"^\s*(def|class|import)\s", prompt, re.M):
         return "coding"
-    if any(k in p_lower for k in ("scrape", "scraping", "extract table", "parse html", "dom traversal", "html dump", "crawl", "soup")):
-        return "scraping"
-    if any(k in p_lower for k in ("browse", "file tree", "find file", "locate path", "directory tree", "where is file")):
-        return "browsing"
-    if any(k in p_lower for k in ("formal proof", "state machine", "deadlock", "race condition", "invariant proof", "recurrence")):
-        return "reasoning"
-    if any(k in p_lower for k in ("architecture", "system design", "schema", "scalability", "tradeoff", "consensus")):
-        return "architecture"
-    if any(k in p_lower for k in ("phone", "android", "screen", "sms", "notification", "battery", "relay")):
-        return "mobile"
+    for category, keywords in _PROMPT_KEYWORD_CATEGORIES:
+        if any(k in p_lower for k in keywords):
+            return category
     return candidate_task if candidate_task in TASK_MODEL_CASCADES else "general"
 
 
@@ -198,6 +206,128 @@ def partition_by_cooldown(models: List[str]) -> Tuple[List[str], List[str]]:
     return fresh, cooling
 
 
+def _select_nous_models(model: Optional[str], task_category: str) -> List[str]:
+    cascade = TASK_MODEL_CASCADES.get(task_category, TASK_MODEL_CASCADES["general"])
+    models_to_try: List[str] = []
+    pinned: List[str] = []
+    if model:
+        models_to_try.append(model)
+        pinned.append(model)
+    env_model = os.environ.get("NOUS_MODEL")
+    if env_model and env_model not in models_to_try:
+        models_to_try.append(env_model)
+        pinned.append(env_model)
+    for m in cascade:
+        if m not in models_to_try:
+            models_to_try.append(m)
+    rest = [m for m in models_to_try if m not in pinned]
+    fresh, cooling = partition_by_cooldown(rest)
+    return pinned + fresh + cooling
+
+
+def _parse_retry_after_seconds(err: urllib.error.HTTPError) -> float:
+    retry_after_hdr = err.headers.get("Retry-After") if (hasattr(err, "headers") and err.headers) else None
+    if not retry_after_hdr:
+        return 60.0
+    try:
+        val = float(retry_after_hdr)
+        if math.isfinite(val):
+            return min(max(val, 1.0), 300.0)
+    except (ValueError, TypeError):
+        pass
+    return 60.0
+
+
+def _handle_nous_http_error(
+    err: urllib.error.HTTPError, candidate_model: str, task_category: str
+) -> Tuple[str, bool, Optional[str]]:
+    """Return (last_error, is_rate_limited, fatal_auth_message_or_none)."""
+    err_body = ""
+    try:
+        err_body = err.read().decode("utf-8")
+    except Exception:
+        pass
+    err_body = " ".join(err_body.split())[:300]
+    last_error = f"HTTP {err.code}: {err_body or err.reason}"
+    if err.code == 429:
+        record_model_cooldown(candidate_model, seconds=_parse_retry_after_seconds(err))
+        return last_error, True, None
+    if err.code >= 500:
+        record_model_cooldown(candidate_model, seconds=30.0)
+    elif err.code in (401, 403):
+        last_error = f"HTTP {err.code}: auth rejected ({err_body or err.reason})"
+        print(f"[Nous Failover] Auth rejected ({last_error}); aborting cascade early.", file=sys.stderr)
+        return last_error, False, f"Nous auth failed: {last_error}"
+    print(f"[Nous Failover] Model {candidate_model} unavailable ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+    return last_error, False, None
+
+
+def _attempt_nous_model(
+    candidate_model: str,
+    prompt: str,
+    token: str,
+    attempt_timeout: float,
+    task_category: str,
+) -> Tuple[bool, str, bool, bool]:
+    """Attempt one model. Returns (ok, content_or_err, rate_limited, abort_cascade)."""
+    payload = {
+        "model": candidate_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert AI software architect and code reviewer on the Autonomous Triad Advisory Council. "
+                    "Provide dense, direct, technically rigorous analysis and exact code snippets with zero conversational filler."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        INFERENCE_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "Autonomous-Triad/3.0",
+        },
+    )
+    try:
+        # B310 suppressed below: INFERENCE_URL is a hardcoded https:// constant, no injection surface
+        with urllib.request.urlopen(req, timeout=attempt_timeout) as response:  # nosec B310
+            res_data = json.loads(response.read().decode("utf-8"))
+        choices = res_data.get("choices", [])
+        if choices:
+            finish_reason = choices[0].get("finish_reason")
+            content = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if content and finish_reason != "length":
+                with _COOLDOWN_LOCK:
+                    _MODEL_COOLDOWNS.pop(candidate_model, None)
+                return True, content, False, False
+            err = f"truncated response (finish_reason=length) from {candidate_model}" if content else f"empty content from {candidate_model}"
+        else:
+            err = f"no choices in response from {candidate_model}"
+        print(f"[Nous Failover] Model {candidate_model} response unusable ({err}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+        return False, err, False, False
+    except urllib.error.HTTPError as e:
+        last_error, is_rl, auth_msg = _handle_nous_http_error(e, candidate_model, task_category)
+        if auth_msg is not None:
+            return False, auth_msg, False, True
+        if is_rl:
+            print(f"[Nous Failover] Model {candidate_model} unavailable ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+        return False, last_error, is_rl, False
+    except urllib.error.URLError as e:
+        last_error = f"network error: {e.reason}"
+        record_model_cooldown(candidate_model, seconds=15.0)
+        print(f"[Nous Failover] Model {candidate_model} network error ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+        return False, last_error, False, False
+    except Exception as e:
+        last_error = str(e)
+        print(f"[Nous Failover] Model {candidate_model} failed ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
+        return False, last_error, False, False
+
+
 def query_nous(
     prompt: str,
     model: Optional[str] = None,
@@ -225,27 +355,7 @@ def query_nous(
     prompt = sanitize_egress(prompt)
 
     task_category = detect_task_category(prompt, mode=mode, task=task)
-    cascade = TASK_MODEL_CASCADES.get(task_category, TASK_MODEL_CASCADES["general"])
-
-    # Determine candidate models to try
-    models_to_try: List[str] = []
-    pinned: List[str] = []
-    if model:
-        models_to_try.append(model)
-        pinned.append(model)
-    env_model = os.environ.get("NOUS_MODEL")
-    if env_model and env_model not in models_to_try:
-        models_to_try.append(env_model)
-        pinned.append(env_model)
-    for m in cascade:
-        if m not in models_to_try:
-            models_to_try.append(m)
-
-    # Cooldown prioritization: attempt models not on cooldown first,
-    # but keep any explicitly requested model pinned at the front if provided
-    rest = [m for m in models_to_try if m not in pinned]
-    fresh, cooling = partition_by_cooldown(rest)
-    models_to_try = pinned + fresh + cooling
+    models_to_try = _select_nous_models(model, task_category)
 
     last_error = ""
     attempted_count = 0
@@ -256,92 +366,17 @@ def query_nous(
         if remaining < 2:
             last_error = last_error or "wall-clock budget exhausted before all models were attempted"
             break
-        attempt_timeout = min(timeout, remaining)
         attempted_count += 1
-        payload = {
-            "model": candidate_model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert AI software architect and code reviewer on the Autonomous Triad Advisory Council. "
-                        "Provide dense, direct, technically rigorous analysis and exact code snippets with zero conversational filler."
-                    )
-                },
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.2
-        }
-
-        req = urllib.request.Request(
-            INFERENCE_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "User-Agent": "Autonomous-Triad/3.0"
-            }
+        ok, msg, is_rl, abort = _attempt_nous_model(
+            candidate_model, prompt, token, min(timeout, remaining), task_category
         )
-
-        try:
-            # B310 suppressed below: INFERENCE_URL is a hardcoded https:// constant, no injection surface
-            with urllib.request.urlopen(req, timeout=attempt_timeout) as response:  # nosec B310
-                res_data = json.loads(response.read().decode("utf-8"))
-                choices = res_data.get("choices", [])
-                if choices:
-                    finish_reason = choices[0].get("finish_reason")
-                    content = ((choices[0].get("message") or {}).get("content") or "").strip()
-                    if content and finish_reason != "length":
-                        with _COOLDOWN_LOCK:
-                            _MODEL_COOLDOWNS.pop(candidate_model, None)
-                        return True, content, candidate_model, False
-                    if content:
-                        last_error = f"truncated response (finish_reason=length) from {candidate_model}"
-                    else:
-                        last_error = f"empty content from {candidate_model}"
-                else:
-                    last_error = f"no choices in response from {candidate_model}"
-                print(f"[Nous Failover] Model {candidate_model} response unusable ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
-                continue
-        except urllib.error.HTTPError as e:
-            err_body = ""
-            try:
-                err_body = e.read().decode("utf-8")
-            except Exception:
-                pass
-            err_body = " ".join(err_body.split())[:300]  # collapse to one line, cap length
-            last_error = f"HTTP {e.code}: {err_body or e.reason}"
-            if e.code == 429:
-                rate_limited_count += 1
-                retry_after_hdr = e.headers.get("Retry-After") if (hasattr(e, "headers") and e.headers) else None
-                cooldown_secs = 60.0
-                if retry_after_hdr:
-                    try:
-                        val = float(retry_after_hdr)
-                        if math.isfinite(val):
-                            cooldown_secs = min(max(val, 1.0), 300.0)
-                    except (ValueError, TypeError):
-                        pass
-                record_model_cooldown(candidate_model, seconds=cooldown_secs)
-            elif e.code >= 500:
-                record_model_cooldown(candidate_model, seconds=30.0)
-            elif e.code in (401, 403):
-                # Bad/expired token -- every model will fail identically, don't burn the cascade.
-                last_error = f"HTTP {e.code}: auth rejected ({err_body or e.reason})"
-                print(f"[Nous Failover] Auth rejected ({last_error}); aborting cascade early.", file=sys.stderr)
-                return False, f"Nous auth failed: {last_error}", "", False
-            # Log failover transition to next model in cascade
-            print(f"[Nous Failover] Model {candidate_model} unavailable ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
-            continue
-        except urllib.error.URLError as e:
-            last_error = f"network error: {e.reason}"
-            record_model_cooldown(candidate_model, seconds=15.0)
-            print(f"[Nous Failover] Model {candidate_model} network error ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
-            continue
-        except Exception as e:
-            last_error = str(e)
-            print(f"[Nous Failover] Model {candidate_model} failed ({last_error}). Falling back to next free model in {task_category} cascade...", file=sys.stderr)
-            continue
+        if ok:
+            return True, msg, candidate_model, False
+        if abort:
+            return False, msg, "", False
+        last_error = msg
+        if is_rl:
+            rate_limited_count += 1
 
     all_rate_limited = attempted_count > 0 and rate_limited_count == attempted_count
     verdict = "a rate limit" if all_rate_limited else "an error"

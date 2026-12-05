@@ -51,6 +51,38 @@ class OutputLimitExceeded(RuntimeError):
     """The verification produced more output than the host is willing to buffer. Callers must reject."""
 
 
+def _drain_stream(
+    stream,
+    proc: subprocess.Popen,
+    key: str,
+    state: dict,
+) -> None:
+    try:
+        while True:
+            data = stream.read(8192)
+            if not data:
+                return
+            with state["lock"]:
+                if state["overflow"].is_set():
+                    continue  # keep draining so the child is never blocked, retain nothing
+                state["total"] += len(data)
+                if state["total"] > state["max_total_bytes"]:
+                    state["overflow"].set()
+                    state["chunks"]["out"].clear()
+                    state["chunks"]["err"].clear()
+                else:
+                    state["chunks"][key].append(data)
+            if state["overflow"].is_set():
+                proc.kill()
+    except (OSError, ValueError):
+        return
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
 def bounded_run(
     cmd: List[str],
     *,
@@ -64,41 +96,16 @@ def bounded_run(
     timeout path too.
     """
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    lock = threading.Lock()
-    total = 0
-    overflow = threading.Event()
-    chunks: Dict[str, List[bytes]] = {"out": [], "err": []}
-
-    def drain(stream, key: str) -> None:
-        nonlocal total
-        try:
-            while True:
-                data = stream.read(8192)
-                if not data:
-                    return
-                with lock:
-                    if overflow.is_set():
-                        continue  # keep draining so the child is never blocked, retain nothing
-                    total += len(data)
-                    if total > max_total_bytes:
-                        overflow.set()
-                        chunks["out"].clear()
-                        chunks["err"].clear()
-                    else:
-                        chunks[key].append(data)
-                if overflow.is_set():
-                    proc.kill()
-        except (OSError, ValueError):
-            return
-        finally:
-            try:
-                stream.close()
-            except Exception:
-                pass
-
+    state: dict = {
+        "lock": threading.Lock(),
+        "total": 0,
+        "overflow": threading.Event(),
+        "chunks": {"out": [], "err": []},
+        "max_total_bytes": max_total_bytes,
+    }
     threads = [
-        threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
-        threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True),
+        threading.Thread(target=_drain_stream, args=(proc.stdout, proc, "out", state), daemon=True),
+        threading.Thread(target=_drain_stream, args=(proc.stderr, proc, "err", state), daemon=True),
     ]
     for t in threads:
         t.start()
@@ -112,13 +119,13 @@ def bounded_run(
         raise subprocess.TimeoutExpired(cmd, timeout)
     for t in threads:
         t.join(timeout=5)
-    if overflow.is_set():
+    if state["overflow"].is_set():
         raise OutputLimitExceeded(f"verification output exceeded {max_total_bytes} bytes")
     return subprocess.CompletedProcess(
         cmd,
         proc.returncode,
-        b"".join(chunks["out"]).decode("utf-8", "replace"),
-        b"".join(chunks["err"]).decode("utf-8", "replace"),
+        b"".join(state["chunks"]["out"]).decode("utf-8", "replace"),
+        b"".join(state["chunks"]["err"]).decode("utf-8", "replace"),
     )
 
 

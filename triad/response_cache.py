@@ -172,17 +172,16 @@ def get_cached_response(
     return response
 
 
-def _prune_lru(root: Path, max_bytes: int) -> None:
-    """Evict oldest-mtime cache entries (and stale .tmp files) until total size is within max_bytes."""
-    if max_bytes <= 0 or not root.exists():
-        return
-    now = time.time()
+def _cleanup_stale_tmps(root: Path, now: float) -> None:
     for tmp in root.rglob("*.tmp"):
         try:
             if now - tmp.stat().st_mtime > STALE_TMP_SECONDS:
                 tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _collect_cache_entries(root: Path) -> tuple:
     entries = []
     total = 0
     for p in root.rglob(_JSON_GLOB):
@@ -192,6 +191,15 @@ def _prune_lru(root: Path, max_bytes: int) -> None:
             continue
         entries.append((st.st_mtime, st.st_size, p))
         total += st.st_size
+    return entries, total
+
+
+def _prune_lru(root: Path, max_bytes: int) -> None:
+    """Evict oldest-mtime cache entries (and stale .tmp files) until total size is within max_bytes."""
+    if max_bytes <= 0 or not root.exists():
+        return
+    _cleanup_stale_tmps(root, time.time())
+    entries, total = _collect_cache_entries(root)
     if total <= max_bytes:
         return
     entries.sort(key=lambda item: item[0])
@@ -205,6 +213,16 @@ def _prune_lru(root: Path, max_bytes: int) -> None:
             pass
 
 
+def _is_cacheable_response(key: str, response: str, advisor: str) -> bool:
+    if not cache_enabled() or not key:
+        return False
+    if (advisor or "").strip().lower() == "mock":
+        return False
+    if not isinstance(response, str) or not response.strip():
+        return False
+    return not is_failed_advisor_response(response)
+
+
 def put_cached_response(
     key: str,
     response: str,
@@ -215,13 +233,7 @@ def put_cached_response(
     max_bytes: Optional[int] = None,
 ) -> bool:
     """Atomically write a successful advisor response to cache."""
-    if not cache_enabled() or not key:
-        return False
-    if (advisor or "").strip().lower() == "mock":
-        return False
-    if not isinstance(response, str) or not response.strip():
-        return False
-    if is_failed_advisor_response(response):
+    if not _is_cacheable_response(key, response, advisor):
         return False
 
     effective_ttl = cache_ttl_seconds(ttl)
@@ -272,20 +284,24 @@ def put_cached_response(
     return True
 
 
+def _unlink_cache_pattern(root: Path, pattern: str) -> int:
+    removed = 0
+    for p in root.rglob(pattern):
+        try:
+            p.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def clear_cache(base_dir: Optional[Path] = None) -> int:
     """Delete all cached response files and return the number removed."""
     root = cache_dir(base_dir)
     if not root.exists():
         return 0
-    removed = 0
-    for pattern in (_JSON_GLOB, "*.tmp"):
-        for p in root.rglob(pattern):
-            try:
-                p.unlink(missing_ok=True)
-                if pattern == _JSON_GLOB:
-                    removed += 1
-            except OSError:
-                pass
+    removed = _unlink_cache_pattern(root, _JSON_GLOB)
+    _unlink_cache_pattern(root, "*.tmp")
     for d in sorted(root.rglob("*"), reverse=True):
         if d.is_dir():
             try:

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 try:
     from triad.paths import AGENT_MESH_DIR, AGENT_MESH_SERVER
@@ -65,14 +65,88 @@ def _mesh_list_tools(node_bin: str, server_path: Path, origin: str = "antigravit
     raise RuntimeError("No tools/list response received from Agent Mesh")
 
 
+def _collect_mesh_client_registrations() -> Dict[str, bool]:
+    config_status: Dict[str, bool] = {}
+    home = Path.home()
+    for key, cfg_path in (
+        ("gemini_cli", home / ".gemini" / "config" / "mcp_config.json"),
+        ("antigravity_ide", home / ".gemini" / "antigravity" / "mcp_config.json"),
+        ("claude_code", home / ".claude.json"),
+    ):
+        try:
+            if cfg_path.exists():
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                config_status[key] = "agent-mesh" in cfg_data.get("mcpServers", {})
+            else:
+                config_status[key] = False
+        except Exception:
+            config_status[key] = False
+
+    codex_cfg = home / ".codex" / "config.toml"
+    try:
+        config_status["codex"] = codex_cfg.exists() and "[mcp_servers.agent-mesh]" in codex_cfg.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        config_status["codex"] = False
+    return config_status
+
+
+def _handle_mesh_status(report: Dict[str, Any], node_bin: Optional[str], server_path: Path, origin: str, mesh_action: str, as_json: bool) -> None:
+    if node_bin and server_path.exists():
+        try:
+            tools = _mesh_list_tools(node_bin, server_path, origin=origin)
+            report["tools_count"] = len(tools)
+        except Exception as e:
+            report["probe_error"] = str(e)
+            report["status"] = "degraded"
+
+    config_status = _collect_mesh_client_registrations()
+    report["client_registrations"] = config_status
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        if mesh_action == "doctor" and report["status"] != "ready":
+            sys.exit(1)
+        return
+
+    print("\n=== Agent Mesh MCP Subsystem Status ===")
+    print(f"  Directory:    {AGENT_MESH_DIR}")
+    print(f"  Server:       {server_path} ({'✓ Built' if server_path.exists() else '❌ Not Built'})")
+    print(f"  Node.js:      {node_bin or '❌ Missing'}")
+    print(f"  Active Tools: {report.get('tools_count', 'N/A')}")
+    print("\n  Client Mounts:")
+    for client, mounted in config_status.items():
+        mark = "✓ Mounted" if mounted else "❌ Not mounted"
+        print(f"    - {client:16s}: {mark}")
+    print(f"\n  Subsystem Health: {'✅ OPTIMAL' if report['status'] == 'ready' else '❌ DEGRADED'}\n")
+
+    if mesh_action == "doctor" and report["status"] != "ready":
+        sys.exit(1)
+
+
+def _handle_mesh_tools(node_bin: Optional[str], server_path: Path, origin: str, as_json: bool) -> None:
+    if not node_bin or not server_path.exists():
+        print("❌ Agent Mesh server not built or Node.js missing.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        tools = _mesh_list_tools(node_bin, server_path, origin=origin)
+    except Exception as e:
+        print(f"❌ Failed to list tools: {e}", file=sys.stderr)
+        sys.exit(1)
+    if as_json:
+        print(json.dumps(tools, indent=2))
+        return
+    print(f"\n=== Agent Mesh MCP Registered Tools ({len(tools)}) ===")
+    for t in tools:
+        print(f"  - {t['name']:32s} : {t.get('description', '')[:70]}")
+    print()
+
+
 def cmd_mesh(args=None):
     """
     Agent Mesh MCP coordination, status, and health supervision.
     """
     if args is None or isinstance(args, str):
-        mesh_action = "status"
-        origin = "antigravity"
-        as_json = False
+        mesh_action, origin, as_json = "status", "antigravity", False
     else:
         mesh_action = getattr(args, "mesh_action", "status") or "status"
         origin = getattr(args, "origin", "antigravity") or "antigravity"
@@ -93,90 +167,15 @@ def cmd_mesh(args=None):
     }
 
     if mesh_action in ("status", "doctor"):
-        tools = []
-        if node_bin and server_exists:
-            try:
-                tools = _mesh_list_tools(node_bin, server_path, origin=origin)
-                report["tools_count"] = len(tools)
-            except Exception as e:
-                report["probe_error"] = str(e)
-                report["status"] = "degraded"
-
-        config_status = {}
-        gemini_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
-        gemini_antigravity = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
-        claude_cfg = Path.home() / ".claude.json"
-        codex_cfg = Path.home() / ".codex" / "config.toml"
-
-        for key, cfg_path in (
-            ("gemini_cli", gemini_cfg),
-            ("antigravity_ide", gemini_antigravity),
-            ("claude_code", claude_cfg),
-        ):
-            try:
-                if cfg_path.exists():
-                    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
-                    config_status[key] = "agent-mesh" in cfg_data.get("mcpServers", {})
-                else:
-                    config_status[key] = False
-            except Exception:
-                config_status[key] = False
-
-        try:
-            if codex_cfg.exists():
-                codex_text = codex_cfg.read_text(encoding="utf-8", errors="replace")
-                config_status["codex"] = "[mcp_servers.agent-mesh]" in codex_text
-            else:
-                config_status["codex"] = False
-        except Exception:
-            config_status["codex"] = False
-
-        report["client_registrations"] = config_status
-
-        if as_json:
-            print(json.dumps(report, indent=2))
-            if mesh_action == "doctor" and report["status"] != "ready":
-                sys.exit(1)
-            return
-
-        print("\n=== Agent Mesh MCP Subsystem Status ===")
-        print(f"  Directory:    {AGENT_MESH_DIR}")
-        print(f"  Server:       {server_path} ({'✓ Built' if server_exists else '❌ Not Built'})")
-        print(f"  Node.js:      {node_bin or '❌ Missing'}")
-        print(f"  Active Tools: {report.get('tools_count', 'N/A')}")
-        print("\n  Client Mounts:")
-        for client, mounted in config_status.items():
-            mark = "✓ Mounted" if mounted else "❌ Not mounted"
-            print(f"    - {client:16s}: {mark}")
-        print(f"\n  Subsystem Health: {'✅ OPTIMAL' if report['status'] == 'ready' else '❌ DEGRADED'}\n")
-
-        if mesh_action == "doctor" and report["status"] != "ready":
-            sys.exit(1)
-
+        _handle_mesh_status(report, node_bin, server_path, origin, mesh_action, as_json)
     elif mesh_action == "tools":
-        if not node_bin or not server_exists:
-            print("❌ Agent Mesh server not built or Node.js missing.", file=sys.stderr)
-            sys.exit(1)
-        try:
-            tools = _mesh_list_tools(node_bin, server_path, origin=origin)
-            if as_json:
-                print(json.dumps(tools, indent=2))
-            else:
-                print(f"\n=== Agent Mesh MCP Registered Tools ({len(tools)}) ===")
-                for t in tools:
-                    print(f"  - {t['name']:32s} : {t.get('description', '')[:70]}")
-                print()
-        except Exception as e:
-            print(f"❌ Failed to list tools: {e}", file=sys.stderr)
-            sys.exit(1)
-
+        _handle_mesh_tools(node_bin, server_path, origin, as_json)
     elif mesh_action == "serve":
         if not node_bin or not server_exists:
             print("❌ Agent Mesh server not built or Node.js missing.", file=sys.stderr)
             sys.exit(1)
-        cmd = [node_bin, str(server_path), "--origin", origin]
         try:
-            res = subprocess.run(cmd)
+            res = subprocess.run([node_bin, str(server_path), "--origin", origin])
             sys.exit(res.returncode)
         except KeyboardInterrupt:
             sys.exit(0)
