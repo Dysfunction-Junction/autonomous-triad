@@ -59,8 +59,10 @@ _CONSTRAINT_RE = re.compile(
     r"no new dependencies|minimal|small change|surgical)\b",
     re.IGNORECASE,
 )
-_PATH_RE = re.compile(
-    r"(?P<path>(?:[A-Za-z]:)?(?:[\\/][\w.\-]+)+\.\w{1,8}|[\w.\-]+(?:/[\w.\-]+)+\.\w{1,8}|[\w.\-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|kt|cs|rb|php|md|json|ya?ml|toml|sql|sh|ps1))",
+_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:)?(?:[\\/][\w.-]+)+\.\w{1,8}")
+_REL_PATH_RE = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.\w{1,8}")
+_EXT_PATH_RE = re.compile(
+    r"[\w.-]+\.(?:py|tsx?|jsx?|go|rs|java|kt|cs|rb|php|md|json|ya?ml|toml|sql|sh|ps1)\b",
     re.IGNORECASE,
 )
 _ERROR_HINT_RE = re.compile(
@@ -119,11 +121,13 @@ def _clean_prompt(text: str) -> str:
 
 
 def _extract_paths(text: str) -> List[str]:
+    src = text or ""
     found = []
-    for m in _PATH_RE.finditer(text or ""):
-        p = m.group("path")
-        if p not in found:
-            found.append(p)
+    for pattern in (_ABS_PATH_RE, _REL_PATH_RE, _EXT_PATH_RE):
+        for m in pattern.finditer(src):
+            p = m.group(0)
+            if p not in found and not any(p in existing and p != existing for existing in found):
+                found.append(p)
     return found
 
 
@@ -193,7 +197,7 @@ def _infer_action(text: str, classification: IntentClassification) -> str:
     return f"{verb.capitalize()} the requested change with minimal scope."
 
 
-def _infer_goal(text: str, classification: IntentClassification) -> str:
+def _infer_goal(text: str) -> str:
     cleaned = _clean_prompt(text)
     if not cleaned:
         return "Unspecified goal — prompt was empty."
@@ -408,7 +412,7 @@ def rewrite_prompt(
             constraints.append(h)
 
     is_question = bool(_QUESTION_RE.search(original)) and not bool(_ACTION_RE.search(original))
-    goal = _infer_goal(original, classification)
+    goal = _infer_goal(original)
     action = _infer_action(original, classification)
     acceptance = _default_acceptance(classification, paths, is_question)
     out_of_scope = _default_out_of_scope(classification, original)

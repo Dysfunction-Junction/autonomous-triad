@@ -609,7 +609,7 @@ class MorphogeneticEngine:
                 )
                 unexpected = [
                     line for line in status.stdout.splitlines()
-                    if not (line[:2] == " M" and line[3:].strip('"') == rel)
+                    if not (line.startswith(" M") and line[3:].strip('"') == rel)
                 ]
                 if status.returncode != 0 or unexpected:
                     candidate.verification_output = (
@@ -756,8 +756,10 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
             "if __name__ == '__main__':\n"
             "    unittest.main()\n"
         )
-        (temp_repo / "target_calc.py").write_bytes(module_code.encode("utf-8"))
-        (temp_repo / "test_target_calc.py").write_bytes(test_code.encode("utf-8"))
+        demo_target_file = "target_calc.py"
+        demo_test_file = "test_target_calc.py"
+        (temp_repo / demo_target_file).write_bytes(module_code.encode("utf-8"))
+        (temp_repo / demo_test_file).write_bytes(test_code.encode("utf-8"))
 
         subprocess.run(base_cmd + ["add", "."], check=True)
         subprocess.run(base_cmd + ["commit", "-qm", "initial commit with zero-weight bug"], check=True)
@@ -765,7 +767,7 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
         # Prefer the container sandbox; fall back to the host runner only for this hermetic,
         # locally authored trial, and say so.
         from triad.docker_runner import DockerRunner
-        docker_runner = DockerRunner({"unittest-target-calc": ["python", "-m", "unittest", "test_target_calc.py"]})
+        docker_runner = DockerRunner({"unittest-target-calc": ["python", "-m", "unittest", demo_test_file]})
         if docker_runner.available()[0]:
             docker_runner.ensure_image()
             engine = MorphogeneticEngine(temp_repo, verification_runner=docker_runner, enabled=True)
@@ -774,7 +776,7 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
             engine = MorphogeneticEngine(
                 temp_repo,
                 verification_runner=UnsafeHostRunner(
-                    {"unittest-target-calc": [sys.executable, "-m", "unittest", "test_target_calc.py"]}
+                    {"unittest-target-calc": [sys.executable, "-m", "unittest", demo_test_file]}
                 ),
                 allow_unsafe_host_runner=True,
                 enabled=True,
@@ -786,15 +788,15 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
         except ZeroDivisionError as e:
             friction = engine.intercept_friction(
                 e,
-                failing_file="target_calc.py",
-                context={"test_harness": "test_target_calc.py"},
+                failing_file=demo_target_file,
+                context={"test_harness": demo_test_file},
             )
 
         # 2. Candidate 1: Invariant Violation (forbidden token) -> Apoptosis
         cand_forbidden = MutationCandidate(
             candidate_id="mut_forbidden_token",
             description="Fix attempt introducing deprecated_root_api forbidden token",
-            target_file="target_calc.py",
+            target_file=demo_target_file,
             original_code=module_code,
             mutated_code=(
                 "def calculate_readiness(score, weight):\n"
@@ -807,7 +809,7 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
         cand_broken = MutationCandidate(
             candidate_id="mut_broken_fix",
             description="Fix attempt returning string '0.0' instead of float 0.0",
-            target_file="target_calc.py",
+            target_file=demo_target_file,
             original_code=module_code,
             mutated_code=(
                 "def calculate_readiness(score, weight):\n"
@@ -821,7 +823,7 @@ def run_simulated_darwinian_trial() -> Dict[str, Any]:
         cand_healed = MutationCandidate(
             candidate_id="mut_darwinian_survivor",
             description="Surgical fix handling weight <= 0 safely returning 0.0 float",
-            target_file="target_calc.py",
+            target_file=demo_target_file,
             original_code=module_code,
             mutated_code=(
                 "def calculate_readiness(score, weight):\n"

@@ -19,6 +19,10 @@ import socket
 import subprocess
 from typing import List, Optional
 
+_DIFF_GIT_PREFIX = "diff --git "
+_BINARY_FILES_PREFIX = "Binary files "
+_GIT_BINARY_PATCH_PREFIX = "GIT binary patch"
+
 try:  # psutil is optional; we degrade to OS primitives without it.
     import psutil  # type: ignore
 except Exception:  # pragma: no cover - exercised only when psutil is absent
@@ -393,13 +397,10 @@ def strip_diff_bloat(
                 category = "minified / generated asset"
 
             header_lines = []
-            in_header = True
             for line in lines[:12]:
-                if in_header:
-                    header_lines.append(line)
-                    if line.startswith("+++ ") or line.startswith("Binary files ") or line.startswith("GIT binary patch"):
-                        in_header = False
-                        break
+                header_lines.append(line)
+                if line.startswith("+++ ") or line.startswith(_BINARY_FILES_PREFIX) or line.startswith(_GIT_BINARY_PATCH_PREFIX):
+                    break
 
             hunk_line_count = max(0, len(lines) - len(header_lines))
             if hunk_line_count > 0 or is_git_binary:
@@ -430,11 +431,11 @@ def strip_diff_bloat(
 
             if rem_pairs:
                 if len(rem_pairs) == 1:
-                    single_p, single_chunk, single_lines = rem_pairs[0]
+                    _, _, single_lines = rem_pairs[0]
                     hdr = []
                     for line in single_lines[:12]:
                         hdr.append(line)
-                        if line.startswith("+++ ") or line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+                        if line.startswith("+++ ") or line.startswith(_BINARY_FILES_PREFIX) or line.startswith(_GIT_BINARY_PATCH_PREFIX):
                             break
                     hdr.append(f"[Diff omitted: remaining file changes truncated to protect LLM context ({len(single_lines)} lines omitted)]")
                     sanitized_chunks.append("\n".join(hdr).rstrip("\n"))
@@ -520,7 +521,7 @@ def strip_diff_bloat(
     return "\n\n".join(sanitized_chunks)
 
 
-_CITE_RE = re.compile(r"([A-Za-z0-9_.\-/\\]+?\.[A-Za-z0-9_]+)(?::L?|#L|\s+line\s+|\s+L)(\d+)", re.IGNORECASE)
+_CITE_RE = re.compile(r"([\w.\-/\\]+?\.\w+)(?::L?|#L|\s+line\s+|\s+L)(\d+)", re.IGNORECASE)
 _HUNK_HDR_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _LEADING_DOT_SLASH_RE = re.compile(r"^(?:\./)+")
 _VERDICT_APPROVED_RE = re.compile(r"^[\s*_`>#-]*VERDICT:\s*APPROVED[\s*_`.!]*$", re.IGNORECASE)
@@ -555,7 +556,7 @@ def extract_cited_hunks(
     """
     if not diff:
         return ""
-    if "diff --git " not in diff:
+    if _DIFF_GIT_PREFIX not in diff:
         if len(diff) <= plain_cap:
             return diff
         return diff[:plain_cap] + f"\n[... diff truncated, {len(diff) - plain_cap} chars omitted ...]"
@@ -590,7 +591,7 @@ def extract_cited_hunks(
             file_blocks.append((current_path, list(current_headers), list(current_hunks)))
 
     for raw_line in diff.splitlines():
-        if raw_line.startswith("diff --git "):
+        if raw_line.startswith(_DIFF_GIT_PREFIX):
             _flush_file()
             parts = raw_line.split()
             b_path = parts[-1] if parts else ""
@@ -663,7 +664,7 @@ def prepare_synthesis_evidence(
     - Diffs within budget go in whole; larger ones are trimmed to cited hunks.
     - Long context is truncated with an explicit note instead of being dropped.
     """
-    if not diff and context and "diff --git " in context:
+    if not diff and context and _DIFF_GIT_PREFIX in context:
         diff, context = context, None
     diff_text = ""
     if diff:
@@ -690,7 +691,7 @@ def extract_diff_file_paths(diff_text: Optional[str]) -> List[str]:
     paths: List[str] = []
     seen = set()
     for chunk in re.split(r"(?m)(?=^diff --git )", diff_text):
-        if not chunk.startswith("diff --git "):
+        if not chunk.startswith(_DIFF_GIT_PREFIX):
             continue
         fp = _extract_diff_file_path(chunk.splitlines())
         if fp and fp not in seen:
@@ -731,11 +732,11 @@ def is_trivial_diff(diff_text: Optional[str], *, max_chars: int = TRIVIAL_DIFF_M
     if re.search(r"(?m)^diff --(?:cc|combined) ", diff_text):
         return False
 
-    parts = re.split(r"(?m)(?=^diff --git )", diff_text)
-    if parts and not parts[0].startswith("diff --git "):
+    parts = re.split(rf"(?m)(?=^{_DIFF_GIT_PREFIX})", diff_text)
+    if parts and not parts[0].startswith(_DIFF_GIT_PREFIX):
         if re.search(r"(?m)^(?:---|\+\+\+|@@) ", parts[0]):
             return False
-    chunks = [c for c in parts if c.startswith("diff --git ")]
+    chunks = [c for c in parts if c.startswith(_DIFF_GIT_PREFIX)]
     if not chunks:
         return False
     for chunk in chunks:
@@ -750,7 +751,7 @@ def is_trivial_diff(diff_text: Optional[str], *, max_chars: int = TRIVIAL_DIFF_M
                 "old mode ", "new mode ", "rename from ", "rename to ",
                 "copy from ", "copy to ",
                 "new file mode 120", "new file mode 100755", "deleted file mode ",
-                "Binary files ", "GIT binary patch",
+                _BINARY_FILES_PREFIX, _GIT_BINARY_PATCH_PREFIX,
             ))
             or _INDEX_SPECIAL_MODE_RE.match(line)
             for line in lines[1:header_end]

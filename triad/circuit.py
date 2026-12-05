@@ -121,6 +121,9 @@ def _circuit_override_path() -> Optional[Path]:
     return Path(os.path.expanduser(os.path.expandvars(override)))
 
 
+_CIRCUIT_STATE_FILENAME = "circuit_state.json"
+
+
 def circuit_state_path() -> Path:
     """Write path. ``TRIAD_CIRCUIT_PATH`` wins; otherwise ``$TRIAD_STATE_DIR/circuit_state.json``."""
     override = _circuit_override_path()
@@ -130,7 +133,7 @@ def circuit_state_path() -> Path:
         from triad.paths import write_state_file
     except ImportError:
         from paths import write_state_file
-    return write_state_file("circuit_state.json")
+    return write_state_file(_CIRCUIT_STATE_FILENAME)
 
 
 def circuit_read_path() -> Path:
@@ -143,8 +146,8 @@ def circuit_read_path() -> Path:
     except ImportError:
         from paths import read_state_file
     return read_state_file(
-        "circuit_state.json",
-        Path.home() / ".agents" / "triad" / "logs" / "circuit_state.json",
+        _CIRCUIT_STATE_FILENAME,
+        Path.home() / ".agents" / "triad" / "logs" / _CIRCUIT_STATE_FILENAME,
     )
 
 

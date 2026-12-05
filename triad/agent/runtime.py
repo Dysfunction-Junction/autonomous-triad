@@ -42,6 +42,8 @@ except ImportError:
     from agent.tools import ToolRegistry
     from agent.tracker import RollingWindowTracker
 
+_RATE_LIMIT_PHRASE = "rate limit"
+
 try:
     from triad.paths import state_dir
 except ImportError:
@@ -213,7 +215,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             text = query_configured_advisor("codex", conversation_text, mode="passthrough")
         if is_failed_advisor_response(text):
             lowered = text.lower()
-            if "rate limit" in lowered or "usage limit" in lowered or "429" in lowered:
+            if _RATE_LIMIT_PHRASE in lowered or "usage limit" in lowered or "429" in lowered:
                 raise RuntimeError(f"RATE_LIMIT: {text[:200]}")
             raise RuntimeError(f"CLI Error: {text[:200]}")
         return text.strip()
@@ -272,7 +274,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
                         except Exception as candidate_exc:
                             nous_exc = candidate_exc
                             msg_l = str(candidate_exc).lower()
-                            retryable = any(code in msg_l for code in ("429", "500", "502", "503", "504", "rate limit", "timed out"))
+                            retryable = any(code in msg_l for code in ("429", "500", "502", "503", "504", _RATE_LIMIT_PHRASE, "timed out"))
                             if retryable and idx + 1 < len(candidates):
                                 if on_status:
                                     on_status(f"Nous model [{nous_model}] failed ({str(candidate_exc)[:60]}). Trying [{candidates[idx + 1]}]...")
@@ -317,7 +319,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
 
                 if tier == ModelTier.TIER_1_PRIMARY and "rate_limit" in err_msg.lower():
                     self.tracker.mark_circuit_break("primary", cooldown_seconds=600)
-                elif tier == ModelTier.TIER_2_CLOUD_FREE and ("429" in err_msg or "rate limit" in err_msg.lower()):
+                elif tier == ModelTier.TIER_2_CLOUD_FREE and ("429" in err_msg or _RATE_LIMIT_PHRASE in err_msg.lower()):
                     self.tracker.mark_circuit_break("nous_free", cooldown_seconds=300)
                 elif tier == ModelTier.TIER_3_LOCAL and any(
                     tok in err_msg.lower() for tok in ("10061", "connection refused", "urlopen error", "timed out")

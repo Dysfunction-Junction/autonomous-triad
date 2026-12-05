@@ -38,11 +38,12 @@ try:
 except ImportError:
     from paths import state_dir, write_state_file
 
+_COUNCIL_SESSIONS_FILENAME = "council_sessions.jsonl"
 LOGS_DIR = state_dir() / "logs"
-COUNCIL_SESSIONS_LOG = LOGS_DIR / "council_sessions.jsonl"
+COUNCIL_SESSIONS_LOG = LOGS_DIR / _COUNCIL_SESSIONS_FILENAME
 _LEGACY_COUNCIL_LOGS = (
-    Path(__file__).resolve().parent / "logs" / "council_sessions.jsonl",
-    Path.home() / ".agents" / "triad" / "logs" / "council_sessions.jsonl",
+    Path(__file__).resolve().parent / "logs" / _COUNCIL_SESSIONS_FILENAME,
+    Path.home() / ".agents" / "triad" / "logs" / _COUNCIL_SESSIONS_FILENAME,
 )
 
 DEFAULT_ADVISOR_PAIR: Tuple[str, str] = ("claude", "codex")
@@ -96,13 +97,15 @@ def _maybe_nous_tiebreaker(synthesis: str, diff: str, synth_engine: Optional[str
     if not synthesis or synth_engine == "nous" or rem_timeout <= 5:
         return synthesis
     match = re.search(
-        r"(?:^|\n)###?\s*(?:3\.?\s*)?Direct Contradictions\b([\s\S]*?)(?:\n###?\s|\Z)",
+        r"(?:^|\n)###?\s*(?:3\.?\s*)?Direct Contradictions\b",
         synthesis,
         re.IGNORECASE,
     )
     if not match:
         return synthesis
-    contradictions = match.group(1).strip()
+    rest = synthesis[match.end():]
+    next_sec = re.search(r"\n###?\s", rest)
+    contradictions = (rest[:next_sec.start()] if next_sec else rest).strip()
     if not contradictions or contradictions.lower() in ("none", "none.", "n/a"):
         return synthesis
     if "BLOCKER" not in contradictions.upper():
@@ -307,7 +310,7 @@ def parse_adversarial_verdict(synthesis: str) -> Optional[str]:
 
     for line in lines:
         stripped = line.strip()
-        m = re.match(r"^[ ]{0,3}(`{3,}|~{3,})", line)
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
         if fence_char is None:
             if m:
                 delimiter = m.group(1)
@@ -330,7 +333,6 @@ def parse_adversarial_verdict(synthesis: str) -> Optional[str]:
                     if not rest:
                         fence_char = None
                         fence_len = 0
-            continue
 
     cleaned = "\n".join(out)
 
@@ -360,7 +362,7 @@ def parse_adversarial_verdict(synthesis: str) -> Optional[str]:
 
     # Reject if conflicting verdict declaration appears anywhere in cleaned text
     any_verdict_pat = re.compile(r"\bVERDICT\s*:\s*(RESILIENT|VULNERABLE)\b", re.IGNORECASE)
-    all_verdicts = set(m.upper() for m in any_verdict_pat.findall(cleaned))
+    all_verdicts = {m.upper() for m in any_verdict_pat.findall(cleaned)}
     if len(all_verdicts) > 1:
         return None
 
@@ -641,9 +643,8 @@ def query_competition_council(
 
     effective_quorum = quorum_met and (not failed1) and (not failed2) and (not is_synth_failed)
     verdict = None
-    if adversarial:
-        if status == "ok":
-            verdict = parse_adversarial_verdict(synthesis)
+    if adversarial and status == "ok":
+        verdict = parse_adversarial_verdict(synthesis)
 
     session_data = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -666,7 +667,7 @@ def query_competition_council(
 
     # 3. Log to telemetry file
     try:
-        path = write_state_file("logs/council_sessions.jsonl")
+        path = write_state_file(f"logs/{_COUNCIL_SESSIONS_FILENAME}")
         if not path.exists():
             for old in _LEGACY_COUNCIL_LOGS:
                 try:

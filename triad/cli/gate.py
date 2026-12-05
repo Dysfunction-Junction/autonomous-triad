@@ -26,6 +26,13 @@ except ImportError:
 NPM_CMD = "npm.cmd" if os.name == "nt" else "npm"
 NPX_CMD = "npx.cmd" if os.name == "nt" else "npx"
 
+_DEFAULT_TEST_PATTERN = "test_*.py"
+_VENV_DIR = ".venv"
+_PACKAGE_JSON = "package.json"
+_ERR_DIRECT_GATE_UNSTAGED = "Direct gate validation requires tracked files to match the staged index to ensure what is tested is what is committed."
+_ERR_DIRECT_GATE_HINT = "Either stage all changes, discard unstaged edits, or use 'triad gate --worktree' for isolated index verification."
+
+
 
 def _te():
     mod = sys.modules.get("triad.triad_engine") or sys.modules.get("triad_engine")
@@ -105,7 +112,7 @@ def cmd_gate(args, env: Optional[Dict[str, str]] = None):
         _run_gate(args, env=env, in_worktree=False, cwd=Path(repo_root))
 
     active_pat = getattr(args, "_active_test_pattern", None)
-    pat_detail = f" (targeted: {active_pat})" if active_pat and active_pat != "test_*.py" else ""
+    pat_detail = f" (targeted: {active_pat})" if active_pat and active_pat != _DEFAULT_TEST_PATTERN else ""
     notify_event("Pre-Commit Gate Passed", f"Type safety, test suites{pat_detail}, and Advisory Council review approved.", status="success", timeout=1.5, async_dispatch=True)
 
 
@@ -145,7 +152,7 @@ def _render_unittest_suite_runner(target_repr: str, patterns_repr: str, pattern_
     )
 
 
-def _build_python_isolation_script(cwd: Path, py_test_target: str, excluded_roots: List[Path], pattern: Union[str, List[str], Set[str]] = "test_*.py") -> str:
+def _build_python_isolation_script(cwd: Path, py_test_target: str, excluded_roots: List[Path], pattern: Union[str, List[str], Set[str]] = _DEFAULT_TEST_PATTERN) -> str:
     """Generate isolation script for running Python tests in worktree without leaking parent or originating checkouts."""
     if isinstance(pattern, str):
         if "," in pattern:
@@ -155,9 +162,9 @@ def _build_python_isolation_script(cwd: Path, py_test_target: str, excluded_root
     elif isinstance(pattern, (list, tuple, set)):
         patterns = [str(p).strip() for p in pattern if str(p).strip()]
     else:
-        patterns = ["test_*.py"]
+        patterns = [_DEFAULT_TEST_PATTERN]
     if not patterns:
-        patterns = ["test_*.py"]
+        patterns = [_DEFAULT_TEST_PATTERN]
 
     excluded_roots_repr = repr([str(r.resolve()) for r in excluded_roots])
     cwd_root_repr = repr(str(cwd.resolve()))
@@ -355,7 +362,7 @@ def _build_python_isolation_script(cwd: Path, py_test_target: str, excluded_root
     ) + _render_unittest_suite_runner(test_target_repr, patterns_repr, pattern_desc_repr)
 
 
-def _build_python_multi_pattern_script(cwd: Path, py_test_target: str, patterns: List[str]) -> str:
+def _build_python_multi_pattern_script(py_test_target: str, patterns: List[str]) -> str:
     """Generate simple multi-pattern discovery script for local non-worktree test execution."""
     patterns_repr = repr(patterns)
     target_repr = repr(py_test_target)
@@ -364,7 +371,7 @@ def _build_python_multi_pattern_script(cwd: Path, py_test_target: str, patterns:
 
 
 IGNORED_SOURCE_DEPENDENCY_DIR_NAMES = {
-    "node_modules", ".venv", "venv", "env", ".git", ".pytest_cache",
+    "node_modules", _VENV_DIR, "venv", "env", ".git", ".pytest_cache",
     "__pycache__", "build", "dist", ".next", ".turbo", ".tox",
     ".cache", ".mypy_cache", ".ruff_cache", ".claude", ".cursor",
     ".vscode", ".idea", ".vercel", ".hermes", "supabase", ".temp",
@@ -446,7 +453,7 @@ def _check_no_uncommitted_source_dependencies(cwd: Path, exec_env: dict, in_work
 def _clean_worktree_retry_artifacts(cwd: Path, candidate_tree: str, exec_env: dict) -> bool:
     """Reset tracked files and clean untracked/ignored validator side-effects between retries."""
     ret1, _, _ = run_subprocess_tree_safe(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=cwd, env=exec_env)
-    ret2, _, _ = run_subprocess_tree_safe(["git", "clean", "-fdx", "-e", "node_modules", "-e", "node_modules/**", "-e", ".venv", "-e", "venv"], cwd=cwd, env=exec_env)
+    ret2, _, _ = run_subprocess_tree_safe(["git", "clean", "-fdx", "-e", "node_modules", "-e", "node_modules/**", "-e", _VENV_DIR, "-e", "venv"], cwd=cwd, env=exec_env)
     return ret1 == 0 and ret2 == 0
 
 
@@ -692,7 +699,7 @@ def _handle_validation_failure(
 
 def _affects_typescript(changed_files: List[str]) -> bool:
     ts_exts = frozenset({".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"})
-    ts_configs = frozenset({"package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"})
+    ts_configs = frozenset({_PACKAGE_JSON, "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"})
     for f in changed_files:
         p = f.replace("\\", "/").lower()
         base = os.path.basename(p)
@@ -727,13 +734,13 @@ CORE_MODULE_NAMES = {
 
 BUILD_MANIFEST_NAMES = {
     "pyproject.toml", "uv.lock", "setup.py", "setup.cfg", "tox.ini", "pytest.ini",
-    "conftest.py", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+    "conftest.py", _PACKAGE_JSON, "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
     "bun.lockb", "Pipfile", "Pipfile.lock",
 }
 
 
 SKIP_IMPORT_INDEX_DIRS = {
-    ".git", "node_modules", ".venv", "venv", "__pycache__",
+    ".git", "node_modules", _VENV_DIR, "venv", "__pycache__",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "site-packages", ".eggs",
 }
 
@@ -816,7 +823,7 @@ def _import_index(cwd_resolved: Path) -> Optional[Dict[str, Set[str]]]:
                             v = n.value.replace("\\", "/")
                             file_tokens.add(v)
                             file_tokens.add(v.rsplit("/", 1)[-1])
-                            for match in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b", n.value):
+                            for match in re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\b", n.value):
                                 for part in match.split("."):
                                     file_tokens.add(part)
                     if len(_FILE_IMPORT_CACHE) >= _MAX_FILE_IMPORT_CACHE_ENTRIES:
@@ -880,7 +887,7 @@ def _has_importers(name: str, cwd: Path) -> bool:
 def _resolve_targeted_test_pattern(changed_files: List[str], cwd: Path) -> str:
     """Resolve targeted test pattern from changed files, falling back to 'test_*.py' for core/imported files or ambiguity."""
     if not changed_files:
-        return "test_*.py"
+        return _DEFAULT_TEST_PATTERN
     matched_patterns = set()
     for f in changed_files:
         norm = f.replace("\\", "/")
@@ -889,7 +896,7 @@ def _resolve_targeted_test_pattern(changed_files: List[str], cwd: Path) -> str:
 
         # 1. Core infrastructure or build manifest files MUST trigger full test suite
         if name in CORE_MODULE_NAMES or base in BUILD_MANIFEST_NAMES or base.startswith("requirements"):
-            return "test_*.py"
+            return _DEFAULT_TEST_PATTERN
 
         # 2. Test file itself modified
         if base.startswith("test_") and ext == ".py":
@@ -899,30 +906,30 @@ def _resolve_targeted_test_pattern(changed_files: List[str], cwd: Path) -> str:
         # 3. Documentation or non-code assets
         if is_doc_or_asset_file(norm):
             if _has_importers(name, cwd) or _has_importers(base, cwd):
-                return "test_*.py"
+                return _DEFAULT_TEST_PATTERN
             # Pure documentation files can be safely skipped
             if ext.lower() in (".md", ".txt", ".rst"):
                 continue
             # Any other non-pure-doc asset (e.g. .json, .yaml, .png, templates) triggers full suite
-            return "test_*.py"
+            return _DEFAULT_TEST_PATTERN
 
         # 4. Only Python source files can resolve to targeted Python tests
         if ext != ".py":
-            return "test_*.py"
+            return _DEFAULT_TEST_PATTERN
 
         # 5. If any other module or external test imports this module, partial testing is unsound
         if _has_importers(name, cwd):
-            return "test_*.py"
+            return _DEFAULT_TEST_PATTERN
 
         candidate_name = f"test_{name}.py"
         if (cwd / "triad" / "tests" / candidate_name).exists() or (cwd / "tests" / candidate_name).exists():
             matched_patterns.add(candidate_name)
         else:
-            return "test_*.py"
+            return _DEFAULT_TEST_PATTERN
 
     if matched_patterns:
         return ",".join(sorted(matched_patterns))
-    return "test_*.py"
+    return _DEFAULT_TEST_PATTERN
 
 
 def _resolve_gate_python(cwd: Optional[Path] = None, extra_roots: Optional[List[Optional[Union[Path, str]]]] = None) -> str:
@@ -937,7 +944,7 @@ def _resolve_gate_python(cwd: Optional[Path] = None, extra_roots: Optional[List[
     rel_bins = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
     for root in roots:
         for rel in rel_bins:
-            exe = root / ".venv" / rel
+            exe = root / _VENV_DIR / rel
             if exe.is_file():
                 try:
                     ret, _, _ = run_subprocess_tree_safe([str(exe), "-c", "0"], cwd=root, timeout=5)
@@ -1039,7 +1046,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
             diff_msg = "\n".join(mutated)
             print(f"\n❌ [Triad Gate BLOCKED] Working tree files mutated on disk during evaluation:\n{diff_msg}", file=sys.stderr)
             sys.exit(1)
-        ret, post_idx, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
+        ret, post_idx, _ = run_subprocess_tree_safe(["git", "write-tree"], cwd=cwd, env=exec_env)
         if ret != 0 or post_idx.strip() != c_tree:
             print("\n❌ [Triad Gate BLOCKED] Git index was modified during evaluation.", file=sys.stderr)
             sys.exit(1)
@@ -1049,7 +1056,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
     max_retries = max(0, getattr(args, "max_retries", 1))
 
     tsconfig = cwd / "tsconfig.json"
-    package_json = cwd / "package.json"
+    package_json = cwd / _PACKAGE_JSON
     test_timeout = int(os.environ.get("TRIAD_TEST_TIMEOUT", getattr(args, "test_timeout", 300)))
 
     attempt = 0
@@ -1094,16 +1101,16 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                 _, unstaged_diff, _ = run_subprocess_tree_safe(["git", "diff", "--no-color", "--name-status", candidate_tree, initial_wt_tree], cwd=cwd, env=exec_env)
                 diff_msg = ":\n" + unstaged_diff.strip() if unstaged_diff.strip() else ""
                 print(f"\n❌ [Triad Gate BLOCKED] Working tree differs from candidate index{diff_msg}", file=sys.stderr)
-                print("Direct gate validation requires tracked files to match the staged index to ensure what is tested is what is committed.", file=sys.stderr)
-                print("Either stage all changes, discard unstaged edits, or use 'triad gate --worktree' for isolated index verification.", file=sys.stderr)
+                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
                 sys.exit(1)
 
             run_subprocess_tree_safe(["git", "update-index", "-q", "--refresh"], cwd=cwd, env=exec_env)
-            ret_df, diff_files, _ = run_subprocess_tree_safe(["git", "diff-files", "--no-color", "--name-status"], cwd=cwd, env=exec_env)
+            _, diff_files, _ = run_subprocess_tree_safe(["git", "diff-files", "--no-color", "--name-status"], cwd=cwd, env=exec_env)
             if diff_files.strip():
                 print(f"\n❌ [Triad Gate BLOCKED] Tracked files have unstaged modifications:\n{diff_files.strip()}", file=sys.stderr)
-                print("Direct gate validation requires tracked files to match the staged index to ensure what is tested is what is committed.", file=sys.stderr)
-                print("Either stage all changes, discard unstaged edits, or use 'triad gate --worktree' for isolated index verification.", file=sys.stderr)
+                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
                 sys.exit(1)
 
             # Certify filesystem bytes against expected checkout representation for tracked files (detecting clean-filter bypasses)
@@ -1111,8 +1118,8 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
             if mismatched_files:
                 diff_msg = ":\n" + "\n".join(mismatched_files)
                 print(f"\n❌ [Triad Gate BLOCKED] Tracked files do not match expected checkout representation{diff_msg}", file=sys.stderr)
-                print("Direct gate validation requires tracked files to match the staged index to ensure what is tested is what is committed.", file=sys.stderr)
-                print("Either stage all changes, discard unstaged edits, or use 'triad gate --worktree' for isolated index verification.", file=sys.stderr)
+                print(_ERR_DIRECT_GATE_UNSTAGED, file=sys.stderr)
+                print(_ERR_DIRECT_GATE_HINT, file=sys.stderr)
                 sys.exit(1)
 
         # Query which files changed between target_base and candidate_tree
@@ -1203,26 +1210,26 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
 
             raw_target_arg = getattr(args, "target", "") or exec_env.get("TRIAD_TEST_TARGET", "")
             norm_target = _normalize_target(raw_target_arg)
-            explicit_target = norm_target != "test_*.py"
+            explicit_target = norm_target != _DEFAULT_TEST_PATTERN
             target_source = ""
             if attempt > 0:
                 # Post-heal retry verification: always execute full test suite to guarantee zero side regressions
-                test_pattern = "test_*.py"
+                test_pattern = _DEFAULT_TEST_PATTERN
             elif _is_ci(exec_env):
                 if explicit_target:
                     print("[Triad Gate Notice] CI environment detected; running full test suite 'test_*.py'.")
-                test_pattern = "test_*.py"
+                test_pattern = _DEFAULT_TEST_PATTERN
             elif explicit_target:
                 test_pattern = norm_target
             elif getattr(args, "targeted", False) or exec_env.get("TRIAD_TARGETED_TESTS") == "1":
                 target_source = "--targeted" if getattr(args, "targeted", False) else "TRIAD_TARGETED_TESTS"
                 test_pattern = _resolve_targeted_test_pattern(changed_files, cwd)
             else:
-                test_pattern = "test_*.py"
+                test_pattern = _DEFAULT_TEST_PATTERN
 
             setattr(args, "_active_test_pattern", test_pattern)
-            all_py_test_targets = list(py_test_targets)
-            is_targeted = test_pattern != "test_*.py"
+            all_py_test_targets = py_test_targets.copy()
+            is_targeted = test_pattern != _DEFAULT_TEST_PATTERN
             explicit_target = explicit_target and is_targeted
             active_patterns = [p.strip() for p in test_pattern.split(",") if p.strip()]
             if is_targeted:
@@ -1245,7 +1252,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                         sys.exit(5)
                     else:
                         print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test files in {py_test_targets}; falling back to full test suite.")
-                        test_pattern = "test_*.py"
+                        test_pattern = _DEFAULT_TEST_PATTERN
                         setattr(args, "_active_test_pattern", test_pattern)
                         is_targeted = False
                         active_patterns = [test_pattern]
@@ -1259,7 +1266,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                 ran_any_tests = True
                 pattern_desc = f", pattern: {test_pattern}" if is_targeted else ""
                 print(f"[Step 2/3] Running Python unit test suite ({py_test_target}{pattern_desc})...")
-                py_test_env = dict(exec_env if exec_env is not None else os.environ)
+                py_test_env = dict(exec_env)
                 if gate_pycache_dir and gate_pycache_dir.exists():
                     py_test_env["PYTHONPYCACHEPREFIX"] = str(gate_pycache_dir)
                     py_test_env.pop("PYTHONDONTWRITEBYTECODE", None)
@@ -1330,7 +1337,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                 is_parallel_requested = bool(getattr(args, "parallel", False) or py_test_env.get("TRIAD_PARALLEL_TESTS") == "1")
                 target_patterns = [pat for pat in active_patterns if any((cwd / py_test_target).rglob(pat))] if is_targeted else active_patterns
                 if not target_patterns:
-                    target_patterns = ["test_*.py"]
+                    target_patterns = [_DEFAULT_TEST_PATTERN]
                 if in_worktree:
                     if is_parallel_requested:
                         print("[Step 2/3] [Notice] --parallel is bypassed in isolated worktree mode (worktree runner manages process isolation).")
@@ -1341,7 +1348,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                         if is_parallel_requested:
                             print("[Step 2/3] [Notice] --parallel is bypassed for targeted test pattern(s).")
                         if len(target_patterns) > 1:
-                            multi_script = _build_python_multi_pattern_script(cwd, py_test_target, target_patterns)
+                            multi_script = _build_python_multi_pattern_script(py_test_target, target_patterns)
                             test_cmd = [gate_python, "-c", multi_script]
                         else:
                             test_cmd = [gate_python, "-m", "unittest", "discover", "-s", py_test_target, "-p", target_patterns[0]]
@@ -1368,7 +1375,7 @@ def _run_gate_impl(args, env: Optional[Dict[str, str]] = None, in_worktree: bool
                         sys.exit(5)
                     elif is_targeted:
                         print(f"[Step 2/3] Targeted test pattern '{test_pattern}' matched 0 test cases; falling back to full test suite.")
-                        test_pattern = "test_*.py"
+                        test_pattern = _DEFAULT_TEST_PATTERN
                         setattr(args, "_active_test_pattern", test_pattern)
                         is_targeted = False
                         active_patterns = [test_pattern]

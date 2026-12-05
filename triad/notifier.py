@@ -54,7 +54,12 @@ def _send_network_payload(
         bear_house_url = os.environ.get("BEAR_HOUSE_URL", "http://localhost:5173").rstrip("/")
         bearer_token = os.environ.get("BEAR_HOUSE_TOKEN", "")
 
-        icon = "✓" if status == "success" else ("❌" if status in ("error", "failed") else "⚡")
+        if status == "success":
+            icon = "✓"
+        elif status in ("error", "failed"):
+            icon = "❌"
+        else:
+            icon = "⚡"
         full_title = f"{icon} {title}"
 
         endpoint = f"{bear_house_url}/api/triad-notify"

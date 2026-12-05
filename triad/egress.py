@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 DEFAULT_IGNORES = ("eval/", "*.jsonl", "*.db", "*.sqlite*", ".env*", "secrets/")
+_REDACTED = "[REDACTED]"
 
 
 def ignore_patterns(root=None):
@@ -84,7 +85,7 @@ def _redact_assignments(text):
             continue
         value = _SECRET_VALUE.match(text, separator.end())
         if value is not None:
-            fragments.extend((text[previous_end:separator.end()], "[REDACTED]"))
+            fragments.extend((text[previous_end:separator.end()], _REDACTED))
             previous_end = value.end()
     fragments.append(text[previous_end:])
     return "".join(fragments)
@@ -112,19 +113,19 @@ def redact(text):
     )
     text = re.sub(r"\bBearer\s+[^\s\"'`,;]+", "Bearer [REDACTED]", text, flags=re.I)
     text = _redact_assignments(text)
-    text = re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+", "[REDACTED]", text)
-    text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[REDACTED]", text)
-    text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", text)
+    text = re.sub(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]+", _REDACTED, text)
+    text = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", _REDACTED, text)
+    text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", _REDACTED, text)
     text = re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~@-]+", _redact_email_token, text)
     text = re.sub(
-        r"(?<!\w)(?:\+?\d[\d ().-]{5,}\d)(?!\w)",
+        r"(?<!\w)\+?\d[\d ().-]{5,}\d(?!\w)",
         lambda m: "[PHONE]" if 7 <= sum(c.isdigit() for c in m[0]) <= 15 else m[0],
         text,
     )
     # Also remove configured secrets wherever they appear without a field label.
     for key, value in os.environ.items():
         if re.search(r"(?:TOKEN|SECRET|PASSWORD|API_KEY)$", key) and len(value) >= 8:
-            text = text.replace(value, "[REDACTED]")
+            text = text.replace(value, _REDACTED)
     return text
 
 

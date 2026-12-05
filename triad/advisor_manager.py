@@ -61,14 +61,20 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
+_AGENTS_DIRNAME = ".agents"
+_ADVISOR_CALLS_FILENAME = "advisor_calls.jsonl"
+_ADVISORS_LOCAL_FILENAME = "advisors.local.json"
+_PROMPT_PLACEHOLDER = "{prompt}"
+_OUTPUT_FILE_PLACEHOLDER = "{output_file}"
+
 TRIAD_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = TRIAD_DIR / "advisors.json"
 DEFAULT_EMPTY_MCP = TRIAD_DIR / "empty-mcp.json"
 LOGS_DIR = state_dir() / "logs"
-ADVISOR_CALLS_LOG = LOGS_DIR / "advisor_calls.jsonl"
+ADVISOR_CALLS_LOG = LOGS_DIR / _ADVISOR_CALLS_FILENAME
 _LEGACY_CALL_LOGS = (
-    TRIAD_DIR / "logs" / "advisor_calls.jsonl",
-    Path.home() / ".agents" / "triad" / "logs" / "advisor_calls.jsonl",
+    TRIAD_DIR / "logs" / _ADVISOR_CALLS_FILENAME,
+    Path.home() / _AGENTS_DIRNAME / "triad" / "logs" / _ADVISOR_CALLS_FILENAME,
 )
 
 LIMIT_MARKERS = ("session limit", "rate limit", "usage limit", "weekly limit")
@@ -348,9 +354,9 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
 
     # State dir first, then the two historical overlay paths.
     overlay_candidates = [
-        state_dir() / "advisors.local.json",
-        Path.home() / ".agents" / "triad" / "advisors.local.json",
-        Path.home() / ".agents" / "advisors.local.json",
+        state_dir() / _ADVISORS_LOCAL_FILENAME,
+        Path.home() / _AGENTS_DIRNAME / "triad" / _ADVISORS_LOCAL_FILENAME,
+        Path.home() / _AGENTS_DIRNAME / _ADVISORS_LOCAL_FILENAME,
     ]
 
     def _nm(a):
@@ -710,9 +716,9 @@ def _execute_single_advisor_raw(
         preview_prompt = temp_prompt_path or str(Path.home() / "AppData" / "Local" / "Temp" / "triad_preview_prompt.txt")
         preview_flags = []
         for f in base_flags:
-            f = f.replace("{output_file}", preview_out)
+            f = f.replace(_OUTPUT_FILE_PLACEHOLDER, preview_out)
             if input_mode == "arg":
-                f = f.replace("{prompt}", prompt_arg)
+                f = f.replace(_PROMPT_PLACEHOLDER, prompt_arg)
             elif input_mode == "file":
                 f = f.replace("{prompt_file}", preview_prompt).replace(
                     "{prompt_dir}", str(Path(preview_prompt).parent)
@@ -741,7 +747,7 @@ def _execute_single_advisor_raw(
             while n >= 200:
                 half = n // 2
                 cand = prompt_arg[:half] + mark + prompt_arg[-half:]
-                cand_preview = [resolved_bin] + [f.replace("{output_file}", preview_out).replace("{prompt}", cand) for f in base_flags]
+                cand_preview = [resolved_bin] + [f.replace(_OUTPUT_FILE_PLACEHOLDER, preview_out).replace(_PROMPT_PLACEHOLDER, cand) for f in base_flags]
                 try:
                     cand_len = len(subprocess.list2cmdline(cand_preview))
                 except Exception:
@@ -764,9 +770,9 @@ def _execute_single_advisor_raw(
     resolved_flags = []
     for flag in base_flags:
         if temp_out_path:
-            flag = flag.replace("{output_file}", temp_out_path)
+            flag = flag.replace(_OUTPUT_FILE_PLACEHOLDER, temp_out_path)
         if input_mode == "arg":
-            flag = flag.replace("{prompt}", prompt_arg)
+            flag = flag.replace(_PROMPT_PLACEHOLDER, prompt_arg)
         elif input_mode == "file" and temp_prompt_path:
             flag = flag.replace("{prompt_file}", temp_prompt_path).replace(
                 "{prompt_dir}", str(Path(temp_prompt_path).parent)

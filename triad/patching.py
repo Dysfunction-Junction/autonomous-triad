@@ -17,6 +17,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
+_WRITE_ZERO_PROGRESS_ERR = "os.write made zero progress during restoration"
+_WHITESPACE_NOWARN = "--whitespace=nowarn"
+
 
 def _te():
     mod = sys.modules.get("triad.triad_engine") or sys.modules.get("triad_engine")
@@ -146,8 +149,9 @@ def acquire_repo_mutation_lock(repo_root: Union[str, Path]):
     """
     repo_path = Path(repo_root).resolve()
     lock_file = None
+    lock_name = "triad_mutation.lock"
     try:
-        ret, out, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rev-parse", "--git-path", "triad_mutation.lock"], cwd=repo_path)
+        ret, out, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "rev-parse", "--git-path", lock_name], cwd=repo_path)
         if ret == 0 and out.strip():
             p = Path(out.strip())
             lock_file = p if p.is_absolute() else (repo_path / p).resolve()
@@ -157,13 +161,13 @@ def acquire_repo_mutation_lock(repo_root: Union[str, Path]):
     if lock_file is None:
         git_dir = repo_path / ".git"
         if git_dir.is_dir():
-            lock_file = git_dir / "triad_mutation.lock"
+            lock_file = git_dir / lock_name
         elif git_dir.is_file():
             try:
                 content = git_dir.read_text(encoding="utf-8", errors="replace").strip()
                 if content.startswith("gitdir:"):
                     gitdir = content[len("gitdir:"):].strip()
-                    lock_file = (Path(gitdir).resolve()) / "triad_mutation.lock"
+                    lock_file = (Path(gitdir).resolve()) / lock_name
             except Exception:
                 pass
         if lock_file is None:
@@ -468,7 +472,7 @@ def _restore_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
                     while total_written < len(data):
                         n = os.write(fd, data[total_written:])
                         if n <= 0:
-                            raise OSError("os.write made zero progress during restoration")
+                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
                         total_written += n
                     if target_mode is not None and os.name != "nt":
                         if hasattr(os, "fchmod"):
@@ -563,7 +567,7 @@ def _restore_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
                     while total_written < len(data):
                         n = os.write(fd, data[total_written:])
                         if n <= 0:
-                            raise OSError("os.write made zero progress during restoration")
+                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
                         total_written += n
 
                     if target_mode is not None and os.name != "nt":
@@ -607,7 +611,7 @@ def _restore_entry(p: Path, info: Dict[str, Any], target_dir: Path) -> bool:
                     while total_written < len(data):
                         n = os.write(fd, data[total_written:])
                         if n <= 0:
-                            raise OSError("os.write made zero progress during restoration")
+                            raise OSError(_WRITE_ZERO_PROGRESS_ERR)
                         total_written += n
                     if target_mode is not None and os.name != "nt":
                         if hasattr(os, "fchmod"):
@@ -1092,7 +1096,7 @@ def apply_verified_patch_to_workspace(
             r1, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "read-tree", baseline_tree], cwd=target_dir, env=temp_target_env)
             if r1 != 0:
                 return False
-            r2, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "apply", "--cached", "--whitespace=nowarn", "--", temp_patch_path], cwd=target_dir, env=temp_target_env)
+            r2, _, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "apply", "--cached", _WHITESPACE_NOWARN, "--", temp_patch_path], cwd=target_dir, env=temp_target_env)
             if r2 != 0:
                 return False
             r3, out_tree, _ = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "write-tree"], cwd=target_dir, env=temp_target_env)
@@ -1279,7 +1283,7 @@ def apply_verified_patch_to_workspace(
             backup_entries[file_p] = entry
 
         # 2. Dry run verify against working tree without modifying index (strictly byte-accurate)
-        check_cmd = ["git", "apply", "--check", "--whitespace=nowarn", "--", temp_patch_path]
+        check_cmd = ["git", "apply", "--check", _WHITESPACE_NOWARN, "--", temp_patch_path]
         check_res = subprocess.run(check_cmd, cwd=str(target_dir), env=exec_env, capture_output=True)
         if check_res.returncode != 0:
             return False
@@ -1302,7 +1306,7 @@ def apply_verified_patch_to_workspace(
 
         # 4. Apply strictly to working tree (NO --index, NO --3way, NO --whitespace=fix)
         application_started = True
-        apply_cmd = ["git", "apply", "--whitespace=nowarn", "--", temp_patch_path]
+        apply_cmd = ["git", "apply", _WHITESPACE_NOWARN, "--", temp_patch_path]
         apply_res = subprocess.run(apply_cmd, cwd=str(target_dir), env=exec_env, capture_output=True)
         if apply_res.returncode != 0:
             rec_path = _eng("get_recovery_patch_path", get_recovery_patch_path)(target_dir, unique=True)
@@ -1452,7 +1456,7 @@ def snapshot_worktree_tree(repo_root: Path, head_tree: str = "", env: Optional[D
             ret_ls, out_ls, err_ls = _eng("run_subprocess_tree_safe_bytes", run_subprocess_tree_safe_bytes)(["git", "ls-files", "-z"], cwd=repo_root, env=base_env)
             if ret_ls != 0:
                 raise RuntimeError(f"Failed to query tracked files for snapshot: {err_ls}")
-            tracked_set = set(os.fsdecode(p).replace("\\", "/") for p in out_ls.split(b"\0") if p)
+            tracked_set = {os.fsdecode(p).replace("\\", "/") for p in out_ls.split(b"\0") if p}
 
         # Stage working tree to temporary index
         ret, _, err = _eng("run_subprocess_tree_safe", run_subprocess_tree_safe)(["git", "add", "-A"], cwd=repo_root, env=temp_env)

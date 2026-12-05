@@ -173,20 +173,21 @@ REASONING_KEYWORDS = [
     "recurrence relation", "algorithmic complexity", "time complexity proof"
 ]
 
-_GATE_RE = _compile_keywords(GATE_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
+_VERB_SUFFIX_PATTERN = r"(?:s|es|ed|ing)?"
+_GATE_RE = _compile_keywords(GATE_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
 _DEVICE_RE = _compile_keywords(DEVICE_KEYWORDS, strict_boundary=True)
-_MEMORY_RE = _compile_keywords(MEMORY_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
+_MEMORY_RE = _compile_keywords(MEMORY_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
 _DOCTOR_RE = _compile_keywords(DOCTOR_KEYWORDS, strict_boundary=True)
 _SYNC_RE = _compile_keywords(SYNC_KEYWORDS, strict_boundary=True)
-_ARCHITECT_RE = _compile_keywords(ARCHITECT_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
-_REVIEW_RE = _compile_keywords(REVIEW_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
-_DEBUG_RE = _compile_keywords(DEBUG_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
-_HIGH_STAKES_RE = _compile_keywords(HIGH_STAKES_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
-_MICRO_RE = _compile_keywords(MICRO_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
+_ARCHITECT_RE = _compile_keywords(ARCHITECT_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
+_REVIEW_RE = _compile_keywords(REVIEW_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
+_DEBUG_RE = _compile_keywords(DEBUG_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
+_HIGH_STAKES_RE = _compile_keywords(HIGH_STAKES_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
+_MICRO_RE = _compile_keywords(MICRO_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
 _MESH_RE = _compile_keywords(MESH_KEYWORDS, strict_boundary=True)
-_SCRAPE_RE = _compile_keywords(SCRAPE_KEYWORDS, strict_boundary=True, suffixes=r"(?:s|es|ed|ing)?")
-_BROWSE_RE = _compile_keywords(BROWSE_KEYWORDS, strict_boundary=True, suffixes=r"(?:s|es|ed|ing)?")
-_REASONING_RE = _compile_keywords(REASONING_KEYWORDS, strict_boundary=False, suffixes=r"(?:s|es|ed|ing)?")
+_SCRAPE_RE = _compile_keywords(SCRAPE_KEYWORDS, strict_boundary=True, suffixes=_VERB_SUFFIX_PATTERN)
+_BROWSE_RE = _compile_keywords(BROWSE_KEYWORDS, strict_boundary=True, suffixes=_VERB_SUFFIX_PATTERN)
+_REASONING_RE = _compile_keywords(REASONING_KEYWORDS, strict_boundary=False, suffixes=_VERB_SUFFIX_PATTERN)
 
 
 def is_high_stakes(text: str) -> bool:
@@ -336,15 +337,14 @@ def locate_workspace_paths(query: str, root_dir: Optional[Any] = None, max_resul
     Strictly filters credential and secret files to prevent leaking sensitive paths.
     """
     root = Path(root_dir) if root_dir else Path.cwd()
-    # Extract candidate keywords from query, filtering out common locator and tree noise words
-    cleaned = re.sub(
-        r"\b(find|where|is|are|locate|show|list|search|files?|paths?|directories|folders?|in|the|all|at|for|to|project|tree|repo|repository|codebase|workspace|dir|structure)\b",
-        " ",
-        query,
-        flags=re.IGNORECASE,
-    ).strip()
-    terms = [t.rstrip("?.!,;:\"'").lstrip("?,;:\"'") for t in re.split(r"[\s,\'\"]+", cleaned)]
-    terms = [t for t in terms if len(t) >= 2]
+    _LOCATE_STOP_WORDS = frozenset({
+        "find", "where", "is", "are", "locate", "show", "list", "search",
+        "file", "files", "path", "paths", "directories", "folder", "folders",
+        "in", "the", "all", "at", "for", "to", "project", "tree", "repo",
+        "repository", "codebase", "workspace", "dir", "structure",
+    })
+    raw_terms = [t.rstrip("?.!,;:\"'").lstrip("?,;:\"'") for t in re.split(r"[\s,'\"]+", query)]
+    terms = [t for t in raw_terms if len(t) >= 2 and t.lower() not in _LOCATE_STOP_WORDS]
     if not terms:
         return []
 
@@ -577,7 +577,7 @@ def classify_intent(prompt: str, context: Optional[str] = None, diff: Optional[s
         efficiency_rationale=rat,
     )
 
-def execute_intent(classification: IntentClassification, raw_prompt: str, args: Any = None, env: Any = None) -> None:
+def execute_intent(classification: IntentClassification, raw_prompt: str, args: Any = None, env: Any = None) -> Optional[int]:
     """
     Executes the action corresponding to the classified intent by delegating
     directly to the appropriate subsystem or command handler.
@@ -777,4 +777,4 @@ def execute_intent(classification: IntentClassification, raw_prompt: str, args: 
             print("Note: Mem0 query completed with no results or errors.")
         else:
             print(f"Note: Mem0 script not found at {MEM0_SCRIPT}.")
-        return
+        return None

@@ -29,6 +29,14 @@ Key Capabilities:
 # Links: triad/bench/docker_harness.py, triad/bench/swebench_instances.json
 # Queries: "how is a SWE-bench instance checked out", "which instances are verified"
 
+_DIFF_GIT_PREFIX = "diff --git "
+_RENAME_FROM_PREFIX = "rename from "
+_DEV_NULL_SUFFIX = "dev/null"
+_GIT_AUTOCRLF_FALSE = "core.autocrlf=false"
+_INFRA_ERROR_PREFIX = "Infrastructure error"
+_BANNER_LINE = "=" * 80
+
+
 import sys
 import os
 import re
@@ -134,11 +142,9 @@ def _clean_git_diff_path(raw: str) -> Optional[str]:
         return None
     raw = raw.split("\t")[0].strip()
     unquoted = _unquote_git_path(raw)
-    if unquoted in ("/dev/null", "dev/null"):
+    if unquoted in ("/dev/null", _DEV_NULL_SUFFIX):
         return None
-    if unquoted.startswith(("a/", "b/")):
-        unquoted = unquoted[2:]
-    elif unquoted.startswith(("./",)):
+    if unquoted.startswith(("a/", "b/", "./")):
         unquoted = unquoted[2:]
     unquoted = unquoted.strip()
     return unquoted if unquoted else None
@@ -151,9 +157,9 @@ def _split_git_diff_header(header_line: str) -> List[str]:
     or 'diff --git a/src.py b/src.py'
     """
     raw = header_line.strip()
-    if not raw.startswith("diff --git "):
+    if not raw.startswith(_DIFF_GIT_PREFIX):
         return []
-    rest = raw[len("diff --git "):].strip()
+    rest = raw[len(_DIFF_GIT_PREFIX):].strip()
     parts = []
     current = []
     in_quote = False
@@ -257,7 +263,7 @@ def extract_files_from_diff(diff_text: str) -> List[str]:
                 in_hunk = old_left > 0 or new_left > 0
             i += 1
             continue
-        if line.startswith("diff --git "):
+        if line.startswith(_DIFF_GIT_PREFIX):
             parts = _split_git_diff_header(line)
             for p in parts:
                 cleaned = _clean_git_diff_path(p)
@@ -272,13 +278,13 @@ def extract_files_from_diff(diff_text: str) -> List[str]:
                 files.add(c2)
             i += 2
             continue
-        elif line.startswith("rename from ") or line.startswith("rename to "):
-            prefix_len = len("rename from ") if line.startswith("rename from ") else len("rename to ")
+        elif line.startswith(_RENAME_FROM_PREFIX) or line.startswith("rename to "):
+            prefix_len = len(_RENAME_FROM_PREFIX) if line.startswith(_RENAME_FROM_PREFIX) else len("rename to ")
             c = _clean_git_diff_path(line[prefix_len:])
             if c:
                 files.add(c)
         i += 1
-    return sorted(list(files))
+    return sorted(files)
 
 
 def extract_base_files_needed(diff_text: str) -> List[str]:
@@ -326,14 +332,14 @@ def extract_base_files_needed(diff_text: str) -> List[str]:
                     needed.add(cleaned)
                 i += 2
                 continue
-        elif line.startswith("rename from "):
-            raw_src = line[len("rename from "):]
+        elif line.startswith(_RENAME_FROM_PREFIX):
+            raw_src = line[len(_RENAME_FROM_PREFIX):]
             cleaned = _clean_git_diff_path(raw_src)
             if cleaned:
                 needed.add(cleaned)
         i += 1
 
-    return sorted(list(needed))
+    return sorted(needed)
 
 
 def normalize_unified_diff(patch_text: str) -> str:
@@ -395,9 +401,11 @@ def extract_proposed_patch(response: str, expected_files: Optional[List[str]] = 
 
     # 2. Search for unfenced diff blocks (starts with diff --git or --- a/)
     if not patch_text:
-        raw_diff_match = re.search(r"((?:diff\s+--git|---\s+[ab]/).*?(?:\n\n\n|\Z))", response, re.DOTALL)
-        if raw_diff_match:
-            patch_text = raw_diff_match.group(1).strip()
+        raw_diff_start = re.search(r"(?:diff\s+--git|---\s+[ab]/)", response)
+        if raw_diff_start:
+            end_idx = response.find("\n\n\n", raw_diff_start.start())
+            raw_slice = response[raw_diff_start.start():] if end_idx == -1 else response[raw_diff_start.start():end_idx]
+            patch_text = raw_slice.strip()
 
     # 3. Fallback: Search for generic python or unlabeled code blocks
     other_blocks = list(fenced_blocks(response, "", "python", "py"))
@@ -702,7 +710,7 @@ def evaluate_in_worktree(
     gold_base = extract_base_files_needed(gold_patch)
     test_base = extract_base_files_needed(test_patch)
     cand_base = extract_base_files_needed(candidate_patch_text)
-    all_needed_files = sorted(list(set(gold_base + test_base + cand_base)))
+    all_needed_files = sorted(set(gold_base + test_base + cand_base))
 
     # 1. Syntax check
     is_valid_syntax, syntax_msg = verify_git_patch_syntax(candidate_patch_text)
@@ -750,13 +758,13 @@ def evaluate_in_worktree(
                         continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(cached_file.read_bytes())
-                    staged = subprocess.run(["git", "-C", str(wt), "-c", "core.autocrlf=false", "add", "-f", rel], capture_output=True, text=True)
+                    staged = subprocess.run(["git", "-C", str(wt), "-c", _GIT_AUTOCRLF_FALSE, "add", "-f", rel], capture_output=True, text=True)
                     if staged.returncode != 0:
                         detail = (staged.stderr or staged.stdout or "git add failed").strip().splitlines()[0]
                         infra_errors.append(f"git add {rel}: {detail}")
                     else:
                         files_added_to_base += 1
-                elif err and not rel.endswith("dev/null"):
+                elif err and not rel.endswith(_DEV_NULL_SUFFIX):
                     # Check if file is newly introduced from /dev/null by test_patch or candidate_patch
                     is_new_file = False
                     for patch_src in (test_patch, candidate_patch_text):
@@ -773,7 +781,7 @@ def evaluate_in_worktree(
             if files_added_to_base > 0 and not infra_errors:
                 committed = subprocess.run([
                     "git", "-C", str(wt),
-                    "-c", "core.autocrlf=false",
+                    "-c", _GIT_AUTOCRLF_FALSE,
                     "-c", "user.name=TriadBench", "-c", "user.email=bench@triad.local",
                     "commit", "-m", "Initialize base files at base_commit"
                 ], capture_output=True, text=True)
@@ -785,7 +793,7 @@ def evaluate_in_worktree(
                 is_git_error = any(item.startswith("git ") for item in infra_errors)
                 exec_msg = f"Infrastructure error {'preparing baseline' if is_git_error else 'fetching base files'}: {', '.join(infra_errors[:3])}"
                 resolution_method = "INFRA_GIT_ERROR" if is_git_error else "INFRA_NETWORK_ERROR"
-            elif files_added_to_base == 0 and any(not f.endswith("dev/null") for f in all_needed_files):
+            elif files_added_to_base == 0 and any(not f.endswith(_DEV_NULL_SUFFIX) for f in all_needed_files):
                 exec_msg = "No base files materialized in worktree"
                 resolution_method = "INFRA_BASE_FILES_MISSING"
             else:
@@ -798,13 +806,13 @@ def evaluate_in_worktree(
                     apply_method = "strict"
                     res_apply = subprocess.run([
                         "git", "-C", str(wt),
-                        "-c", "core.autocrlf=false",
+                        "-c", _GIT_AUTOCRLF_FALSE,
                         "apply",
                         "--recount", "--ignore-space-change", "--ignore-whitespace",
                         str(cand_patch_file)
                     ], capture_output=True, text=True)
 
-                    if res_apply.returncode != 0 and not (res_apply.stderr or "").startswith("Infrastructure error"):
+                    if res_apply.returncode != 0 and not (res_apply.stderr or "").startswith(_INFRA_ERROR_PREFIX):
                         # Clean up index and conflict markers before 3-way retry
                         reset = subprocess.run(["git", "-C", str(wt), "reset", "--hard", "-q"], capture_output=True, text=True)
                         clean = subprocess.run(["git", "-C", str(wt), "clean", "-fd"], capture_output=True, text=True)
@@ -816,7 +824,7 @@ def evaluate_in_worktree(
 
                             res_apply = subprocess.run([
                                 "git", "-C", str(wt),
-                                "-c", "core.autocrlf=false",
+                                "-c", _GIT_AUTOCRLF_FALSE,
                                 "apply",
                                 "--3way", "--recount", "--ignore-space-change", "--ignore-whitespace",
                                 str(cand_patch_file)
@@ -824,7 +832,7 @@ def evaluate_in_worktree(
                         if res_apply.returncode == 0:
                             apply_method = "3way"
 
-                    if res_apply.returncode != 0 and not (res_apply.stderr or "").startswith("Infrastructure error"):
+                    if res_apply.returncode != 0 and not (res_apply.stderr or "").startswith(_INFRA_ERROR_PREFIX):
                         # Clean up again before fuzzy retry
                         reset = subprocess.run(["git", "-C", str(wt), "reset", "--hard", "-q"], capture_output=True, text=True)
                         clean = subprocess.run(["git", "-C", str(wt), "clean", "-fd"], capture_output=True, text=True)
@@ -849,7 +857,7 @@ def evaluate_in_worktree(
                         tpatch_file.write_bytes(normalize_unified_diff(test_patch).encode("utf-8"))
                         res_tpatch = subprocess.run([
                             "git", "-C", str(wt),
-                            "-c", "core.autocrlf=false",
+                            "-c", _GIT_AUTOCRLF_FALSE,
                             "apply",
                             "--recount", "--ignore-space-change", "--ignore-whitespace",
                             str(tpatch_file)
@@ -857,7 +865,7 @@ def evaluate_in_worktree(
                         if res_tpatch.returncode != 0:
                             res_tpatch = subprocess.run([
                                 "git", "-C", str(wt),
-                                "-c", "core.autocrlf=false",
+                                "-c", _GIT_AUTOCRLF_FALSE,
                                 "apply",
                                 "--3way", "--recount", "--ignore-space-change", "--ignore-whitespace",
                                 str(tpatch_file)
@@ -912,7 +920,7 @@ def evaluate_in_worktree(
                     patch_applied = False
                     err_clean = (res_apply.stderr or res_apply.stdout or "patch does not apply").strip().splitlines()
                     first_err = err_clean[0] if err_clean else "git apply failed"
-                    if first_err.startswith("Infrastructure error"):
+                    if first_err.startswith(_INFRA_ERROR_PREFIX):
                         exec_msg = first_err
                         resolution_method = "INFRA_GIT_ERROR"
                     else:
@@ -1058,7 +1066,7 @@ def run_swebench(
     else:
         use_docker = docker_is_running()
 
-    print("================================================================================")
+    print(_BANNER_LINE)
     print("TRIAD SWE-BENCH VERIFIED RUNNER (Warm Worktree Pool & Controlled Concurrency)")
     print(
         f"Engine: {engine} | Judge: {judge_engine} | Workers: {effective_workers} | "
@@ -1067,7 +1075,7 @@ def run_swebench(
     print(f"Dataset: {instances_file.resolve()}")
     print("Zero-Incremental-Cost Policy: Active ($0 token billing)")
     print("Worktree Isolation: Enabled (WarmWorktreePool)")
-    print("================================================================================")
+    print(_BANNER_LINE)
 
     initial_wts = len(list_worktrees(repo_root))
     limit_hit = False
@@ -1262,7 +1270,7 @@ def run_swebench(
     sem_count = sum(1 for r in results if r.get("evaluation", {}).get("semantic_resolved", False))
     pct_sem = (sem_count / attempted * 100) if attempted > 0 else 0.0
 
-    print("================================================================================")
+    print(_BANNER_LINE)
     print("SWE-BENCH VERIFIED RESULT:")
     if judge_engine in ("asymmetric", "codex"):
         print("  - Judge:                  Codex first (explicit override)")
@@ -1277,7 +1285,7 @@ def run_swebench(
     print(f"  - Advisory Engine:        {engine}")
     print(f"  - Judge Engine:           {judge_engine}")
     print(f"  - Concurrency Workers:    {effective_workers}")
-    print("================================================================================\n")
+    print(f"{_BANNER_LINE}\n")
 
     return resolved_count, attempted, results
 

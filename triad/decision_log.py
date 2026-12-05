@@ -112,19 +112,19 @@ def add_block(
     actions: Optional[list[dict]] = None,
     verification: Optional[str] = None,
     supersedes: Optional[str] = None,
-    redirect_to: Optional[str] = None,
-    redirect_claim: Optional[str] = None,
     project: Optional[str] = None,
     agent: Optional[str] = None,
-    commit: Optional[str] = None,
     trace_id: Optional[str] = None,
     status: str = "proposed",
     log_path: Optional[Path] = None,
+    **extra,
 ) -> dict:
     """redirect_to/redirect_claim: use when you saw another agent's claim and
     decided to step aside, hand off, or offer to help instead of colliding.
     redirect_to is the other agent's name; redirect_claim is their claim id
     (from `triad.claims status`). The reasoning field should say why.
+
+    commit: optional commit sha recorded as a commit action.
 
     trace_id: shared id across a multi-step task's blocks (claim -> edits ->
     commit -> release), so `query --trace-id <id>` finds everything for that
@@ -137,6 +137,11 @@ def add_block(
     open-ended "proposed" with no resolution is itself a signal something
     stalled.
     """
+    redirect_to: Optional[str] = extra.pop("redirect_to", None)
+    redirect_claim: Optional[str] = extra.pop("redirect_claim", None)
+    commit: Optional[str] = extra.pop("commit", None)
+    if extra:
+        raise TypeError(f"add_block() got unexpected keyword argument(s): {', '.join(sorted(extra))}")
     if status not in BLOCK_STATUSES:
         raise ValueError(f"status must be one of {BLOCK_STATUSES}, got: {status!r}")
 

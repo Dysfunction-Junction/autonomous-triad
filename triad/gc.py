@@ -47,12 +47,10 @@ def gc_cleanup() -> None:
         "triad-real-repo-*",
         "triad-grok-smoke-*",
     ]
-    removed = 0
     for pattern in patterns:
         for p in temp.glob(pattern):
             try:
                 shutil.rmtree(p, ignore_errors=False)
-                removed += 1
             except Exception:
                 pass
     # also prune any worktree registrations whose directories are gone

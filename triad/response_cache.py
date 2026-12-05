@@ -25,6 +25,7 @@ PROMPT_SCHEMA_VERSION = "3"
 DEFAULT_TTL_SECONDS = 7 * 24 * 3600
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 STALE_TMP_SECONDS = 300
+_JSON_GLOB = "*.json"
 
 
 def cache_enabled() -> bool:
@@ -176,7 +177,7 @@ def _prune_lru(root: Path, max_bytes: int) -> None:
     if max_bytes <= 0 or not root.exists():
         return
     now = time.time()
-    for tmp in list(root.rglob("*.tmp")):
+    for tmp in root.rglob("*.tmp"):
         try:
             if now - tmp.stat().st_mtime > STALE_TMP_SECONDS:
                 tmp.unlink(missing_ok=True)
@@ -184,7 +185,7 @@ def _prune_lru(root: Path, max_bytes: int) -> None:
             pass
     entries = []
     total = 0
-    for p in root.rglob("*.json"):
+    for p in root.rglob(_JSON_GLOB):
         try:
             st = p.stat()
         except OSError:
@@ -277,11 +278,11 @@ def clear_cache(base_dir: Optional[Path] = None) -> int:
     if not root.exists():
         return 0
     removed = 0
-    for pattern in ("*.json", "*.tmp"):
-        for p in list(root.rglob(pattern)):
+    for pattern in (_JSON_GLOB, "*.tmp"):
+        for p in root.rglob(pattern):
             try:
                 p.unlink(missing_ok=True)
-                if pattern == "*.json":
+                if pattern == _JSON_GLOB:
                     removed += 1
             except OSError:
                 pass

@@ -20,6 +20,9 @@ except ImportError:
     from worktree import clean_git_env
     from competition import query_competition_council
 
+_MODE_ADVERSARIAL = "Adversarial Red/Blue Arena"
+_MODE_CONCURRENT = "Concurrent Dual Advisors"
+
 
 def _te():
     mod = sys.modules.get("triad.triad_engine") or sys.modules.get("triad_engine")
@@ -192,7 +195,7 @@ def cmd_review(args, env: Optional[Dict[str, str]] = None):
         else:
             adv_pair = ("claude", "codex")
         is_adv = bool(getattr(args, "adversarial", False))
-        mode_desc = "Adversarial Red/Blue Arena" if is_adv else "Concurrent Dual Advisors"
+        mode_desc = _MODE_ADVERSARIAL if is_adv else _MODE_CONCURRENT
         pair_label = adv_pair if adv_pair is not None else f"by-lane:{task}"
         print(f"[Triad Competition Mode] Evaluating diff via {mode_desc} ({pair_label})...")
         session = _eng("query_competition_council", query_competition_council)(
@@ -254,7 +257,7 @@ def cmd_consult(args):
         else:
             adv_pair = ("claude", "codex")
         is_adv = bool(getattr(args, "adversarial", False))
-        mode_desc = "Adversarial Red/Blue Arena" if is_adv else "Concurrent Dual Advisors"
+        mode_desc = _MODE_ADVERSARIAL if is_adv else _MODE_CONCURRENT
         pair_label = adv_pair if adv_pair is not None else f"by-lane:{task}"
         print(f"[Triad Competition Mode] Consulting {mode_desc} ({pair_label})...")
         session = _eng("query_competition_council", query_competition_council)(
@@ -319,7 +322,7 @@ def cmd_debug(args):
         else:
             adv_pair = ("claude", "codex")
         is_adv = bool(getattr(args, "adversarial", False))
-        mode_desc = "Adversarial Red/Blue Arena" if is_adv else "Concurrent Dual Advisors"
+        mode_desc = _MODE_ADVERSARIAL if is_adv else _MODE_CONCURRENT
         pair_label = adv_pair if adv_pair is not None else f"by-lane:{task}"
         print(f"[Triad Competition Mode] Diagnosing error via {mode_desc} ({pair_label})...")
         session = _eng("query_competition_council", query_competition_council)(

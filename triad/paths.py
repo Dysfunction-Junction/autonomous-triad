@@ -91,25 +91,26 @@ def resolve_file_path(env_var: str, default: Path) -> Path:
 
 
 # --- Advisory council binaries ------------------------------------------------
+_LOCAL_BIN_DIR = HOME / ".local" / "bin"
 CLAUDE_PATH: Path = resolve_binary_path(
     "TRIAD_CLAUDE_PATH", "claude",
-    HOME / ".local" / "bin" / "claude.exe",
-    HOME / ".local" / "bin" / "claude",
+    _LOCAL_BIN_DIR / "claude.exe",
+    _LOCAL_BIN_DIR / "claude",
 )
 CODEX_PATH: Path = resolve_binary_path(
     "TRIAD_CODEX_PATH", "codex",
     LOCAL_APPDATA / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe",
-    HOME / ".local" / "bin" / "codex",
+    _LOCAL_BIN_DIR / "codex",
 )
 AGY_PATH: Path = resolve_binary_path(
     "TRIAD_AGY_PATH", "agy",
     LOCAL_APPDATA / "agy" / "bin" / "agy.exe",
-    HOME / ".local" / "bin" / "agy",
+    _LOCAL_BIN_DIR / "agy",
 )
 HERMES_PATH: Path = resolve_binary_path(
     "TRIAD_HERMES_PATH", "hermes",
     LOCAL_APPDATA / "hermes" / "bin" / "hermes.exe",
-    HOME / ".local" / "bin" / "hermes",
+    _LOCAL_BIN_DIR / "hermes",
 )
 LLAMA_SERVER_PATH: Path = resolve_binary_path(
     "TRIAD_LLAMA_SERVER_PATH", "llama-server",

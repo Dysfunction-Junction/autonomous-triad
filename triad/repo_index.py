@@ -54,8 +54,11 @@ SECRET = re.compile(
 )
 COMMENT_MARKER = re.compile(r"/\*+|<!--|//+|#+|--+|\*+|>")
 HEADER = re.compile(r"\*{0,2}(tags|links|queries)\*{0,2}", re.I)
-SYMBOL = re.compile(r"\b(?:async\s+)?(?:def|class|function|interface|type|enum|struct|fn|func)\s+([\w$]+)|(?:export\s+)?(?:const|let)\s+([\w$]+)\s*=")
+SYMBOL_DEF_RE = re.compile(r"\b(?:async\s+)?(?:def|class|function|interface|type|enum|struct|fn|func)\s+([\w$]+)")
+SYMBOL_VAR_RE = re.compile(r"(?:export\s+)?(?:const|let)\s+([\w$]+)\s*=")
 MAX_BYTES = 1_000_000
+_BEGIN_IMMEDIATE = "BEGIN IMMEDIATE"
+_SELECT_EMBED_IDENTITY = "SELECT value FROM meta WHERE key='embed_identity'"
 
 
 def digest(text):
@@ -117,7 +120,7 @@ def chunks(path, text):
             for offset in range(0, len(value), 2400):
                 part = value[offset:offset + 2400]
                 if part.strip():
-                    symbols = ["".join(m).strip() for m in SYMBOL.findall(part)][:12]
+                    symbols = (SYMBOL_DEF_RE.findall(part) + SYMBOL_VAR_RE.findall(part))[:12]
                     yield at + 1, stop, " ".join(symbols), part
             at = stop
 
@@ -145,7 +148,7 @@ class RepoIndex:
             if existing == 4:
                 columns = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
                 if not {"attempted_at", "lease", "lease_until"} <= columns:
-                    con.execute("BEGIN IMMEDIATE")
+                    con.execute(_BEGIN_IMMEDIATE)
                     columns = {row[1] for row in con.execute("PRAGMA table_info(chunks)")}
                     for name, statement in (
                         ("attempted_at", "ALTER TABLE chunks ADD COLUMN attempted_at REAL NOT NULL DEFAULT 0"),
@@ -255,9 +258,9 @@ class RepoIndex:
         # Source snapshots serialize; model calls happen after this transaction commits.
         identity = self.embed_url + "|" + self.model
         with self.connection() as con:
-            con.execute("BEGIN IMMEDIATE")
+            con.execute(_BEGIN_IMMEDIATE)
             snapshot = self._snapshot()
-            old = con.execute("SELECT value FROM meta WHERE key='embed_identity'").fetchone()
+            old = con.execute(_SELECT_EMBED_IDENTITY).fetchone()
             if not old or old[0] != identity:
                 con.execute("UPDATE chunks SET vector=NULL, lease='', lease_until=0")
                 con.execute("INSERT OR REPLACE INTO meta VALUES('embed_identity',?)", (identity,))
@@ -321,7 +324,7 @@ class RepoIndex:
         return result
 
     def _counts(self, con):
-        identity = con.execute("SELECT value FROM meta WHERE key='embed_identity'").fetchone()
+        identity = con.execute(_SELECT_EMBED_IDENTITY).fetchone()
         identity_matches = identity is not None and identity[0] == self.embed_url + "|" + self.model
         return {"repo": str(self.repo), "database": str(self.db_path), "identity_matches": identity_matches,
                 "files": con.execute("SELECT count(*) FROM files").fetchone()[0],
@@ -357,7 +360,7 @@ class RepoIndex:
             except (OSError, ValueError, TypeError):
                 vectors = None
             semantic = []
-            identity = con.execute("SELECT value FROM meta WHERE key='embed_identity'").fetchone()
+            identity = con.execute(_SELECT_EMBED_IDENTITY).fetchone()
             if identity and identity[0] == self.embed_url + "|" + self.model and valid_vectors(vectors, 1):
                 q = vectors[0]
                 qnorm = math.sqrt(sum(v * v for v in q))
@@ -489,7 +492,7 @@ def main(argv=None):
             config_path = args.config or args.state_dir / "config.json"
             # The SQLite writer lock also serializes registry updates from agents.
             with sqlite3.connect(args.state_dir / "registry.sqlite3", timeout=30) as con:
-                con.execute("BEGIN IMMEDIATE")
+                con.execute(_BEGIN_IMMEDIATE)
                 config = json.loads(config_path.read_text(encoding="utf-8-sig")) if config_path.exists() else {}
                 repos = config.setdefault("repos", [])
                 if str(index.repo) not in repos:

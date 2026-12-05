@@ -527,8 +527,9 @@ def _cmd_contest(args: argparse.Namespace) -> int:
     try:
         with contextlib.redirect_stdout(_Tee(sys.stdout, buf)):
             rc = triad_engine.cmd_consult(consult_args)
-    except SystemExit as e:
-        rc = e.code if isinstance(e.code, int) else 1
+    except SystemExit:
+        print("\nConsult failed or returned no output; not logging a verdict.", file=sys.stderr)
+        raise
     verdict = buf.getvalue().strip()
 
     if rc not in (0, None) or not verdict:

@@ -40,60 +40,65 @@ else:
 AUTH_FILE = HERMES_HOME / "auth.json"
 INFERENCE_URL = "https://inference-api.nousresearch.com/v1/chat/completions"
 
+_MODEL_SOLAR_MINI4 = "upstage/solar-mini4:free"
+_MODEL_LONGCAT = "meituan/longcat-2.5:free"
+_MODEL_HY4_FLASH = "tencent/hy4-flash:free"
+_MODEL_STEP_FLASH = "stepfun/step-3.7-flash:free"
+
 # Task-specific prioritized free model cascades:
 # Directs each query to the best model for that specific job, with automatic cascading failover
 TASK_MODEL_CASCADES = {
     "coding": [
-        "upstage/solar-mini4:free",          # Nous 4 free cascade lead
-        "meituan/longcat-2.5:free",          # Fast long-context free fallback
-        "tencent/hy4-flash:free",            # Free flash fallback
-        "stepfun/step-3.7-flash:free",       # General flash fallback
+        _MODEL_SOLAR_MINI4,          # Nous 4 free cascade lead
+        _MODEL_LONGCAT,              # Fast long-context free fallback
+        _MODEL_HY4_FLASH,            # Free flash fallback
+        _MODEL_STEP_FLASH,           # General flash fallback
     ],
     "architecture": [
-        "upstage/solar-mini4:free",          # Nous 4 free cascade lead
-        "meituan/longcat-2.5:free",          # Long-context structural critique
-        "tencent/hy4-flash:free",            # Free flash fallback
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,          # Nous 4 free cascade lead
+        _MODEL_LONGCAT,              # Long-context structural critique
+        _MODEL_HY4_FLASH,            # Free flash fallback
+        _MODEL_STEP_FLASH,
     ],
     "reasoning": [
-        "upstage/solar-mini4:free",          # Nous 4 free cascade lead
-        "meituan/longcat-2.5:free",          # Deep reasoning fallback
-        "tencent/hy4-flash:free",
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,          # Nous 4 free cascade lead
+        _MODEL_LONGCAT,              # Deep reasoning fallback
+        _MODEL_HY4_FLASH,
+        _MODEL_STEP_FLASH,
     ],
     "scraping": [
-        "upstage/solar-mini4:free",
-        "tencent/hy4-flash:free",
-        "meituan/longcat-2.5:free",
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,
+        _MODEL_HY4_FLASH,
+        _MODEL_LONGCAT,
+        _MODEL_STEP_FLASH,
     ],
     "browsing": [
-        "upstage/solar-mini4:free",
-        "tencent/hy4-flash:free",
-        "meituan/longcat-2.5:free",
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,
+        _MODEL_HY4_FLASH,
+        _MODEL_LONGCAT,
+        _MODEL_STEP_FLASH,
     ],
     "mobile": [
-        "upstage/solar-mini4:free",
-        "tencent/hy4-flash:free",
-        "meituan/longcat-2.5:free",
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,
+        _MODEL_HY4_FLASH,
+        _MODEL_LONGCAT,
+        _MODEL_STEP_FLASH,
     ],
     "micro": [
-        "tencent/hy4-flash:free",
-        "upstage/solar-mini4:free",
-        "meituan/longcat-2.5:free",
+        _MODEL_HY4_FLASH,
+        _MODEL_SOLAR_MINI4,
+        _MODEL_LONGCAT,
     ],
     "sync": [
-        "upstage/solar-mini4:free",
-        "tencent/hy4-flash:free",
-        "meituan/longcat-2.5:free",
+        _MODEL_SOLAR_MINI4,
+        _MODEL_HY4_FLASH,
+        _MODEL_LONGCAT,
     ],
     "general": [
-        "upstage/solar-mini4:free",          # Nous 4 free cascade lead
-        "meituan/longcat-2.5:free",
-        "tencent/hy4-flash:free",
-        "stepfun/step-3.7-flash:free",
+        _MODEL_SOLAR_MINI4,          # Nous 4 free cascade lead
+        _MODEL_LONGCAT,
+        _MODEL_HY4_FLASH,
+        _MODEL_STEP_FLASH,
     ],
 }
 
@@ -357,7 +362,7 @@ def main():
     parser.add_argument("--mode", default=None, help="Query mode (review_diff, debug, architect, etc.)")
     parser.add_argument("--task", default=None, help="Task profile (architecture, reasoning, scraping, browsing, etc.)")
     parser.add_argument("--model", default=None, help="Explicit model override")
-    args, unknown = parser.parse_known_args()
+    args, _ = parser.parse_known_args()
 
     prompt = args.prompt
     if not prompt:
@@ -367,7 +372,7 @@ def main():
         print("Error: Empty prompt provided to nous_bridge", file=sys.stderr)
         sys.exit(1)
 
-    success, result, model_used, all_rate_limited = query_nous(prompt, model=args.model, mode=args.mode, task=args.task)
+    success, result, _, all_rate_limited = query_nous(prompt, model=args.model, mode=args.mode, task=args.task)
     if success:
         print(result)
         sys.exit(0)

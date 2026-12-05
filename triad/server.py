@@ -28,6 +28,14 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import logging
+
+_UTC_ISO_FMT = "%Y-%m-%dT%H:%M:%SZ"
+_ERR_UNAUTHORIZED_TOKEN = "Unauthorized: sensitive action requires valid TRIAD_SERVER_TOKEN"
+_ERR_INVALID_ATTESTATION = "Invalid biometric_attestation (must be non-empty string <= 4096 UTF-8 bytes)"
+_REASON_MOBILE_APPROVED = "Approved via Mobile 1-Tap Bridge"
+_REASON_MOBILE_REJECTED = "Rejected via Mobile 1-Tap Bridge"
+_DEFAULT_REVIEW_PROMPT = "Review this diff"
+
 import re
 import unicodedata
 
@@ -748,7 +756,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "service": "autonomous-triad",
                 "version": TRIAD_VERSION,
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "timestamp": time.strftime(_UTC_ISO_FMT, time.gmtime()),
                 "auth_required": bool(SERVER_TOKEN),
                 "advisors": _public_advisors(),
                 "subsystems": _subsystem_status(),
@@ -855,7 +863,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "from": "autonomous-triad",
                 "to": sender,
                 "ok": False,
-                "error": "Unauthorized: sensitive action requires valid TRIAD_SERVER_TOKEN",
+                "error": _ERR_UNAUTHORIZED_TOKEN,
             })
             return
 
@@ -939,12 +947,12 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                     "from": "autonomous-triad",
                     "to": sender,
                     "ok": False,
-                    "error": "Unauthorized: sensitive action requires valid TRIAD_SERVER_TOKEN",
+                    "error": _ERR_UNAUTHORIZED_TOKEN,
                 })
                 return
             proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
             nonce = str(payload.get("nonce") or payload.get("approval_nonce") or payload.get("approvalNonce") or "").strip()
-            reason = str(payload.get("reason") or "Approved via Mobile 1-Tap Bridge").strip()
+            reason = str(payload.get("reason") or _REASON_MOBILE_APPROVED).strip()
             attestation = payload.get("biometric_attestation")
             payload_hash = str(payload.get("payload_hash") or payload.get("payloadHash") or "").strip()
             require_hash = bool(payload.get("require_payload_hash") or payload.get("requirePayloadHash"))
@@ -997,11 +1005,11 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                     "from": "autonomous-triad",
                     "to": sender,
                     "ok": False,
-                    "error": "Unauthorized: sensitive action requires valid TRIAD_SERVER_TOKEN",
+                    "error": _ERR_UNAUTHORIZED_TOKEN,
                 })
                 return
             proposal_id = str(payload.get("proposal_id") or payload.get("proposalId") or "").strip()
-            reason = str(payload.get("reason") or "Rejected via Mobile 1-Tap Bridge").strip()
+            reason = str(payload.get("reason") or _REASON_MOBILE_REJECTED).strip()
             if not proposal_id:
                 self._send_json(400, {
                     "v": 1,
@@ -1097,17 +1105,17 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             return 400, {"ok": False, "error": "Invalid payload_hash (must be 64-char sha256 hex)"}
         if biometric_attestation is not None:
             if not isinstance(biometric_attestation, str) or not biometric_attestation.strip():
-                return 400, {"ok": False, "error": "Invalid biometric_attestation (must be non-empty string <= 4096 UTF-8 bytes)"}
+                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
             if len(biometric_attestation) > 4096:
-                return 400, {"ok": False, "error": "Invalid biometric_attestation (must be non-empty string <= 4096 UTF-8 bytes)"}
+                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
             try:
                 att_bytes = biometric_attestation.encode("utf-8")
             except UnicodeEncodeError:
-                return 400, {"ok": False, "error": "Invalid biometric_attestation (must be non-empty string <= 4096 UTF-8 bytes)"}
+                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
             if len(att_bytes) > 4096:
-                return 400, {"ok": False, "error": "Invalid biometric_attestation (must be non-empty string <= 4096 UTF-8 bytes)"}
+                return 400, {"ok": False, "error": _ERR_INVALID_ATTESTATION}
 
-        clean_reason = str(reason or "Approved via Mobile 1-Tap Bridge")[:500]
+        clean_reason = str(reason or _REASON_MOBILE_APPROVED)[:500]
 
         release_payload: Dict[str, Any] = {
             "proposalId": proposal_id,
@@ -1131,7 +1139,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "proposal_id": proposal_id,
                 "reason": clean_reason,
                 "release": call_detail,
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "timestamp": time.strftime(_UTC_ISO_FMT, time.gmtime()),
             }
         if call_status == "http":
             if call_detail >= 500:
@@ -1143,7 +1151,12 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                     "upstream_status": call_detail,
                     "error": f"Upstream returned HTTP {call_detail}; release state unconfirmed",
                 }
-            mapped_code = 409 if call_detail in (401, 403, 409, 410) else (call_detail if call_detail == 404 else 502)
+            if call_detail in (401, 403, 409, 410):
+                mapped_code = 409
+            elif call_detail == 404:
+                mapped_code = 404
+            else:
+                mapped_code = 502
             logger.warning("Upstream release rejected with HTTP %r for proposal %r", call_detail, proposal_id)
             return mapped_code, {
                 "ok": False,
@@ -1182,7 +1195,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         if not _ID_RE.fullmatch(proposal_id):
             return 400, {"ok": False, "error": "Invalid proposal_id format (must be 1-128 chars alphanumeric/-/_)"}
 
-        clean_reason = str(reason or "Rejected via Mobile 1-Tap Bridge")[:500]
+        clean_reason = str(reason or _REASON_MOBILE_REJECTED)[:500]
 
         call_status, call_detail = _registry_call("reject", {
             "proposalId": proposal_id,
@@ -1197,7 +1210,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "proposal_id": proposal_id,
                 "upstream_notified": True,
                 "reason": clean_reason,
-                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "timestamp": time.strftime(_UTC_ISO_FMT, time.gmtime()),
             }
         if call_status == "unknown":
             logger.warning("Upstream reject timeout for proposal %r: %r", proposal_id, call_detail)
@@ -1219,7 +1232,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _handle_action_approve(self, body: Dict[str, Any]):
-        reason = str(body.get("reason", "Approved via Mobile 1-Tap Bridge"))[:500]
+        reason = str(body.get("reason", _REASON_MOBILE_APPROVED))[:500]
         proposal_id = str(body.get("proposal_id") or body.get("proposalId") or "").strip()
         patch_file = body.get("patch_file", "")
 
@@ -1335,11 +1348,11 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "patch_applied": applied,
             "repo_path": str(repo_dir),
             "reason": reason,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            "timestamp": time.strftime(_UTC_ISO_FMT, time.gmtime())
         })
 
     def _handle_action_reject(self, body: Dict[str, Any]):
-        reason = str(body.get("reason", "Rejected via Mobile 1-Tap Bridge"))[:500]
+        reason = str(body.get("reason", _REASON_MOBILE_REJECTED))[:500]
         proposal_id = str(body.get("proposal_id") or body.get("proposalId") or "").strip()
         if proposal_id:
             status_code, resp_data = self._reject_proposal_flow(proposal_id, reason)
@@ -1350,7 +1363,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "status": "rejected",
             "action": "reject",
             "reason": reason,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "timestamp": time.strftime(_UTC_ISO_FMT, time.gmtime()),
         })
 
     def _handle_auto(self, body: Dict[str, Any]):
@@ -1398,9 +1411,9 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
 
         if intent == "REVIEW":
             if engine == "competition":
-                session = query_competition_council(prompt or "Review this diff", context=context, diff=diff, mode="review_diff")
+                session = query_competition_council(prompt or _DEFAULT_REVIEW_PROMPT, context=context, diff=diff, mode="review_diff")
                 return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
-            resp = query_configured_advisor("auto", prompt or "Review this diff", context=context, diff=diff, mode="review_diff")
+            resp = query_configured_advisor("auto", prompt or _DEFAULT_REVIEW_PROMPT, context=context, diff=diff, mode="review_diff")
             return {"response": resp}
 
         if intent in ("ARCHITECT", "GENERAL", "MICRO"):
@@ -1444,7 +1457,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         return {"message": f"Intent {intent} received"}
 
     def _handle_review(self, body: Dict[str, Any]):
-        prompt = str(body.get("prompt", "")).strip() or "Review this diff"
+        prompt = str(body.get("prompt", "")).strip() or _DEFAULT_REVIEW_PROMPT
         diff = str(body.get("diff", "")).strip()
         context = str(body.get("context", "")).strip()
         competition = bool(body.get("competition", False))

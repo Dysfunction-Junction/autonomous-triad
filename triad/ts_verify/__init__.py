@@ -37,6 +37,7 @@ MAX_TEST_FILES = 20
 SOURCE_DIR = Path(__file__).resolve().parent
 DOCKERFILE_NAME = "Dockerfile"
 VERIFY_TS_NAME = "verify-ts"
+_PACKAGE_JSON = "package.json"
 
 _PKG_RE = re.compile(r"^(?:apps|packages)/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _TEST_COMPONENTS = {"test", "tests", "__tests__"}
@@ -62,7 +63,7 @@ def _validate_package(package: str, repo_root: Optional[Path] = None) -> str:
         raise ValueError(f"package must look like apps/<ws> or packages/<ws>: {package!r}")
     if repo_root is not None:
         root = Path(repo_root).resolve()
-        if not (root / pkg).is_dir() or not (root / pkg / "package.json").is_file():
+        if not (root / pkg).is_dir() or not (root / pkg / _PACKAGE_JSON).is_file():
             raise ValueError(f"package not in repo {root}: {pkg}")
     return pkg
 
@@ -117,15 +118,15 @@ def workspace_package_jsons(repo_root: str | Path) -> List[str]:
         if not base.is_dir():
             continue
         for child in sorted(base.iterdir()):
-            manifest = child / "package.json"
+            manifest = child / _PACKAGE_JSON
             if child.is_dir() and not child.is_symlink() and manifest.is_file():
-                found.append(f"{top}/{child.name}/package.json")
+                found.append(f"{top}/{child.name}/{_PACKAGE_JSON}")
     return found
 
 
 def _stage_build_context(repo_root: str | Path, dest: Path) -> None:
     root = Path(repo_root).resolve()
-    for name in ("package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
+    for name in (_PACKAGE_JSON, "pnpm-workspace.yaml", "pnpm-lock.yaml"):
         src = root / name
         if not src.is_file():
             raise FileNotFoundError(f"cannot stage verify-image context: missing {name} under {root}")

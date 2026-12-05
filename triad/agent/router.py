@@ -199,7 +199,7 @@ class ZeroCostRouter:
 
         # 2. RouteLLM Scoring & Thresholding (Triad Local Orchestrator Default)
         difficulty = self.classifier.score_prompt(prompt, context_length=context_length)
-        threshold_c, threshold_reason = self.get_effective_threshold()
+        threshold_c, _ = self.get_effective_threshold()
 
         # F2: skip the local tier when the prompt cannot fit llama-server's n_ctx.
         # Escalates to Nous free, never to a premium council seat.

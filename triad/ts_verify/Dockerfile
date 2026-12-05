@@ -18,5 +18,5 @@ COPY apps ./apps
 COPY packages ./packages
 RUN pnpm install --frozen-lockfile
 COPY verify-ts /usr/local/bin/verify-ts
-RUN sed -i 's/\r$//' /usr/local/bin/verify-ts && chmod +x /usr/local/bin/verify-ts
+RUN sed -i 's/\r$//' /usr/local/bin/verify-ts && chmod +x /usr/local/bin/verify-ts && chown -R node:node /deps
 USER node

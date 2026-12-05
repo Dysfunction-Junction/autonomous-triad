@@ -29,6 +29,9 @@ from pathlib import Path
 from contextlib import contextmanager
 from typing import Optional, Union, List, Dict, Any, Generator, Tuple
 
+_GITDIR_PREFIX = "gitdir:"
+_CMD_EXE = "cmd.exe"
+
 
 def _remove_readonly(func, path, exc_info):
     """Clear Windows read-only attribute and retry deletion."""
@@ -150,8 +153,8 @@ def _discover_repo_from_worktree(worktree_path: Path) -> Optional[Path]:
 
     try:
         content = git_file.read_text(encoding="utf-8", errors="replace").strip()
-        if content.startswith("gitdir:"):
-            gitdir = content[len("gitdir:"):].strip()
+        if content.startswith(_GITDIR_PREFIX):
+            gitdir = content[len(_GITDIR_PREFIX):].strip()
             gitdir_path = Path(gitdir).resolve()
             # Standard path: <repo_root>/.git/worktrees/<name>
             if gitdir_path.parent.name == "worktrees" and gitdir_path.parent.parent.name == ".git":
@@ -254,8 +257,8 @@ def _get_worktree_admin_dir(worktree_path: Union[str, Path]) -> Optional[Path]:
     if git_ref.is_file():
         try:
             content = git_ref.read_text(encoding="utf-8", errors="replace").strip()
-            if content.startswith("gitdir:"):
-                gitdir = content[len("gitdir:"):].strip()
+            if content.startswith(_GITDIR_PREFIX):
+                gitdir = content[len(_GITDIR_PREFIX):].strip()
                 p = Path(gitdir)
                 if not p.is_absolute():
                     p = (wt / p).resolve()
@@ -327,7 +330,12 @@ def get_provisioned_manifest_entries(worktree_path: Union[str, Path]) -> List[st
     entries: List[str] = []
     try:
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
-        raw_list = data.get("entries", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if isinstance(data, dict):
+            raw_list = data.get("entries", [])
+        elif isinstance(data, list):
+            raw_list = data
+        else:
+            raw_list = []
         for item in raw_list:
             if isinstance(item, str):
                 p = Path(item)
@@ -405,7 +413,7 @@ def _link_dependency_entry(
         candidate_target = _lexical_clean_path(wt_root / rel_path)
         if candidate_target.exists():
             if candidate_target.is_dir() and os.name == "nt":
-                res = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
+                res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
                 if res.returncode == 0:
                     if manifest is not None:
                         manifest.append(str(dst))
@@ -428,7 +436,7 @@ def _link_dependency_entry(
         candidate_target = _lexical_clean_path(wt_nm / rel_path)
         if candidate_target.exists():
             if candidate_target.is_dir() and os.name == "nt":
-                res = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
+                res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(candidate_target)], capture_output=True, text=True)
                 if res.returncode == 0:
                     if manifest is not None:
                         manifest.append(str(dst))
@@ -447,7 +455,7 @@ def _link_dependency_entry(
     # External dependency: create junction on Windows or symlink on POSIX
     if src.is_dir():
         if os.name == "nt":
-            res = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True)
+            res = subprocess.run([_CMD_EXE, "/c", "mklink", "/J", str(dst), str(src)], capture_output=True, text=True)
             if res.returncode == 0:
                 if manifest is not None:
                     manifest.append(str(dst))
@@ -801,7 +809,6 @@ def provision_worktree_dependencies(repo_root: Union[str, Path], worktree_path: 
         except Exception as e:
             if isinstance(e, RuntimeError):
                 raise
-            pass
 
     # Persist tracking manifest OUTSIDE the worktree checkout
     if manifest:
@@ -843,7 +850,12 @@ def deprovision_worktree_dependencies(worktree_path: Union[str, Path]) -> None:
     manifest_file = _get_provisioned_manifest_path(wt)
     old_manifest_file = wt / ".triad_provisioned_manifest.json"
 
-    target_manifest = manifest_file if manifest_file.exists() else (old_manifest_file if old_manifest_file.exists() else None)
+    if manifest_file.exists():
+        target_manifest = manifest_file
+    elif old_manifest_file.exists():
+        target_manifest = old_manifest_file
+    else:
+        target_manifest = None
 
     if target_manifest and target_manifest.exists():
         # Failures here are deliberately NOT swallowed: callers (e.g. WarmWorktreePool._reset_worktree)
@@ -980,16 +992,20 @@ def capture_directory_snapshot(dir_path: Union[str, Path]) -> Optional[Dict[str,
             rel_root = parent_path.relative_to(p)
             rel_parts = tuple(x.lower() for x in (p.name, *rel_root.parts))
             dirs[:] = [d for d in dirs if not _is_volatile_dir(rel_parts, d)]
-            for d in list(dirs):
+            for d in dirs.copy():
                 full_d = parent_path / d
                 try:
                     is_link = is_reparse_or_link(full_d)
                     if is_link and d in dirs:
                         dirs.remove(d)
                     st = full_d.stat(follow_symlinks=False)
-                    snapshot[str(rel_root / d)] = (
-                        _link_sig(full_d) if is_link else (0, 0) if stat.S_ISDIR(st.st_mode) else (st.st_size, st.st_mtime_ns)
-                    )
+                    if is_link:
+                        sig = _link_sig(full_d)
+                    elif stat.S_ISDIR(st.st_mode):
+                        sig = (0, 0)
+                    else:
+                        sig = (st.st_size, st.st_mtime_ns)
+                    snapshot[str(rel_root / d)] = sig
                 except (OSError, ValueError):
                     if d in dirs:
                         dirs.remove(d)
@@ -1446,7 +1462,7 @@ class WarmWorktreePool:
                 self._cv.wait(timeout=remaining)
 
             # Clean up all unleased worktrees immediately
-            unleased = [w for w in list(self._all_worktrees) if w not in self._leased_worktrees]
+            unleased = [w for w in self._all_worktrees if w not in self._leased_worktrees]
             for wt in unleased:
                 try:
                     remove_worktree(wt, force=True, repo_path=self.repo_root, env=self.env)

@@ -23,6 +23,14 @@ import time
 from pathlib import Path
 from typing import Tuple, Optional, Dict, Union
 
+_DEFAULT_TEST_PATTERN = "test_*.py"
+_HUSKY_DIRNAME = ".husky"
+_HELP_TASK_PROFILE = "Task profile override for efficiency-based model routing"
+_HELP_CONTEXT_FILE = "Path to context file"
+_HELP_ADVISOR_ENGINE = "Advisor engine override (e.g. auto, claude, codex, ollama, mock)"
+_HELP_COMPETITION = "Execute Claude Code & OpenAI Codex concurrently with structured synthesis"
+
+
 # Ensure UTF-8 output on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -257,10 +265,10 @@ def _normalize_single_target(raw: str) -> str:
     """Normalize a single target test pattern or file path into a test pattern (e.g. 'test_*.py')."""
     s = (raw or "").strip().replace("\\", "/")
     base = os.path.basename(s)
-    if not base or base == "test_*.py":
-        return "test_*.py"
+    if not base or base == _DEFAULT_TEST_PATTERN:
+        return _DEFAULT_TEST_PATTERN
     if s.endswith("/") or base in ("tests", "test"):
-        return "test_*.py"
+        return _DEFAULT_TEST_PATTERN
     if "*" in base:
         if not base.startswith("test_"):
             return f"test_{base}" if base.endswith(".py") else f"test_{base}.py"
@@ -276,12 +284,12 @@ def _normalize_single_target(raw: str) -> str:
 def _normalize_target(raw: str) -> str:
     """Normalize target test pattern(s) or file paths into test pattern(s) (e.g. 'test_*.py' or 'test_a.py,test_b.py')."""
     if not raw or not raw.strip():
-        return "test_*.py"
+        return _DEFAULT_TEST_PATTERN
     raw_str = raw.strip()
     if "," in raw_str:
         parts = [_normalize_single_target(p) for p in raw_str.split(",") if p.strip()]
-        if any(p == "test_*.py" for p in parts) or not parts:
-            return "test_*.py"
+        if any(p == _DEFAULT_TEST_PATTERN for p in parts) or not parts:
+            return _DEFAULT_TEST_PATTERN
         return ",".join(sorted(set(parts)))
     return _normalize_single_target(raw_str)
 
@@ -293,7 +301,7 @@ def _check_apply_verified_safety(args, env: Optional[Dict[str, str]] = None) -> 
     raw_target = getattr(args, "target", "") or exec_env.get("TRIAD_TEST_TARGET", "")
     norm_target = _normalize_target(raw_target)
     is_targeted_req = bool(
-        (norm_target != "test_*.py")
+        (norm_target != _DEFAULT_TEST_PATTERN)
         or getattr(args, "targeted", False)
         or exec_env.get("TRIAD_TARGETED_TESTS") == "1"
     )
@@ -649,7 +657,7 @@ def cmd_bench(args):
         from triad.bench.run_bench import run_benchmark, DEFAULT_CASES_DIR
 
     cases_dir = Path(args.cases_dir) if args.cases_dir else DEFAULT_CASES_DIR
-    bugs_caught, pos_tot, fps, neg_tot, results = run_benchmark(
+    run_benchmark(
         cases_dir=cases_dir,
         engine=args.engine,
         limit=args.limit,
@@ -1253,9 +1261,9 @@ def resolve_target_hook_file(repo_root: Union[str, Path], hook_name: str = "pre-
     # Check for modern Husky layout:
     # Redirect to .husky only when Git's active hook entrypoint or core.hooksPath demonstrably delegates to Husky.
     # 1. hooks_dir is literally within .husky ('_') or is .husky
-    if hooks_dir.name == "_" and hooks_dir.parent.name == ".husky":
+    if hooks_dir.name == "_" and hooks_dir.parent.name == _HUSKY_DIRNAME:
         return hooks_dir.parent / hook_name
-    if hooks_dir.name == ".husky":
+    if hooks_dir.name == _HUSKY_DIRNAME:
         return hooks_dir / hook_name
 
     # 2. primary_hook delegates to a bootstrap like "${0%/*}/h" or "/_/h" or "husky.sh"
@@ -1263,8 +1271,8 @@ def resolve_target_hook_file(repo_root: Union[str, Path], hook_name: str = "pre-
         try:
             content = primary_hook.read_text(encoding="utf-8", errors="replace")
             if "${0%/*}/h" in content or "/_/h" in content or "husky.sh" in content:
-                husky_user_hook = repo_root / ".husky" / hook_name
-                if husky_user_hook != primary_hook and (husky_user_hook.is_symlink() or husky_user_hook.exists() or (repo_root / ".husky" / "_").exists()):
+                husky_user_hook = repo_root / _HUSKY_DIRNAME / hook_name
+                if husky_user_hook != primary_hook and (husky_user_hook.is_symlink() or husky_user_hook.exists() or (repo_root / _HUSKY_DIRNAME / "_").exists()):
                     return husky_user_hook
         except Exception:
             pass
@@ -1753,10 +1761,10 @@ def build_parser() -> argparse.ArgumentParser:
     # auto / intent / run
     p_auto = subparsers.add_parser("auto", aliases=["intent", "run"], help="Auto-classify intent and autonomously route across Triad subsystems")
     p_auto.add_argument("prompt", nargs="*", default=[], help="Natural language request, diff, or query")
-    p_auto.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help="Task profile override for efficiency-based model routing")
+    p_auto.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help=_HELP_TASK_PROFILE)
     p_auto.add_argument("--diff-file", default="", help="Path to diff file or - for stdin")
     p_auto.add_argument("--context", default="", help="Inline context or error snippet")
-    p_auto.add_argument("--context-file", default="", help="Path to context file")
+    p_auto.add_argument("--context-file", default="", help=_HELP_CONTEXT_FILE)
     p_auto.add_argument("--competition", action="store_true", help="Force competition mode regardless of auto-stake assessment")
     p_auto.add_argument("--adversarial", action="store_true", help="Execute Red/Blue adversarial arena audit")
     p_auto.add_argument("--engine", default="auto", help="Advisor engine override")
@@ -1781,38 +1789,38 @@ def build_parser() -> argparse.ArgumentParser:
     # review
     p_rev = subparsers.add_parser("review", help="Review a git diff with the Advisory Council")
     p_rev.add_argument("prompt", nargs="?", default="", help="Specific review instructions or feature intent")
-    p_rev.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help="Task profile override for efficiency-based model routing")
+    p_rev.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help=_HELP_TASK_PROFILE)
     p_rev.add_argument("--diff-file", default="", help="Path to diff file or - for stdin")
     p_rev.add_argument("--cached", "--staged", action="store_true", help="Review staged changes")
     p_rev.add_argument("--head", action="store_true", help="Review the most recent commit (HEAD~1..HEAD)")
-    p_rev.add_argument("--engine", default="auto", help="Advisor engine override (e.g. auto, claude, codex, ollama, mock)")
-    p_rev.add_argument("--competition", action="store_true", help="Execute Claude Code & OpenAI Codex concurrently with structured synthesis")
+    p_rev.add_argument("--engine", default="auto", help=_HELP_ADVISOR_ENGINE)
+    p_rev.add_argument("--competition", action="store_true", help=_HELP_COMPETITION)
     p_rev.add_argument("--adversarial", action="store_true", help="Execute Red/Blue adversarial arena security and resilience audit")
 
     # consult
     p_con = subparsers.add_parser("consult", help="Consult Advisory Council on architectural design")
     p_con.add_argument("prompt", nargs="?", default="", help="Architectural question or proposal")
-    p_con.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help="Task profile override for efficiency-based model routing")
+    p_con.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help=_HELP_TASK_PROFILE)
     p_con.add_argument("--context", default="", help="Inline context or schema")
-    p_con.add_argument("--context-file", default="", help="Path to context file")
-    p_con.add_argument("--engine", default="auto", help="Advisor engine override (e.g. auto, claude, codex, ollama, mock)")
-    p_con.add_argument("--competition", action="store_true", help="Execute Claude Code & OpenAI Codex concurrently with structured synthesis")
+    p_con.add_argument("--context-file", default="", help=_HELP_CONTEXT_FILE)
+    p_con.add_argument("--engine", default="auto", help=_HELP_ADVISOR_ENGINE)
+    p_con.add_argument("--competition", action="store_true", help=_HELP_COMPETITION)
     p_con.add_argument("--adversarial", action="store_true", help="Execute Red/Blue adversarial arena architecture challenge")
 
     # debug
     p_dbg = subparsers.add_parser("debug", help="Diagnose a stubborn error or bug with Advisory Council")
     p_dbg.add_argument("error", nargs="?", default="", help="Error message or description")
-    p_dbg.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help="Task profile override for efficiency-based model routing")
+    p_dbg.add_argument("--task", default="auto", choices=["auto", "architecture", "reasoning", "scraping", "browsing", "coding", "micro", "general"], help=_HELP_TASK_PROFILE)
     p_dbg.add_argument("--context", default="", help="Code snippet or context")
-    p_dbg.add_argument("--context-file", default="", help="Path to context file")
-    p_dbg.add_argument("--engine", default="auto", help="Advisor engine override (e.g. auto, claude, codex, ollama, mock)")
-    p_dbg.add_argument("--competition", action="store_true", help="Execute Claude Code & OpenAI Codex concurrently with structured synthesis")
+    p_dbg.add_argument("--context-file", default="", help=_HELP_CONTEXT_FILE)
+    p_dbg.add_argument("--engine", default="auto", help=_HELP_ADVISOR_ENGINE)
+    p_dbg.add_argument("--competition", action="store_true", help=_HELP_COMPETITION)
     p_dbg.add_argument("--adversarial", action="store_true", help="Execute Red/Blue adversarial diagnosis")
 
     # gate
     p_gate = subparsers.add_parser("gate", help="Run full pre-commit verification (tsc + tests + diff review)")
-    p_gate.add_argument("--engine", default="auto", help="Advisor engine override (e.g. auto, claude, codex, ollama, mock)")
-    p_gate.add_argument("--competition", action="store_true", help="Execute Claude Code & OpenAI Codex concurrently with structured synthesis")
+    p_gate.add_argument("--engine", default="auto", help=_HELP_ADVISOR_ENGINE)
+    p_gate.add_argument("--competition", action="store_true", help=_HELP_COMPETITION)
     p_gate.add_argument("--max-retries", type=int, default=1, help="Max self-healing retries for tsc/tests (default 1)")
     p_gate.add_argument("--timeout", type=int, default=240, help="Advisor signoff timeout in seconds (default 240)")
     p_gate.add_argument("--test-timeout", type=int, default=600, help="Test runner timeout in seconds (default 600)")
@@ -1888,7 +1896,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rw.add_argument("prompt", nargs="*", default=[], help="Raw prompt to expand (or pass via stdin)")
     p_rw.add_argument("--context", default="", help="Inline extra context")
-    p_rw.add_argument("--context-file", default="", help="Path to context file")
+    p_rw.add_argument("--context-file", default="", help=_HELP_CONTEXT_FILE)
     p_rw.add_argument("--diff-file", default="", help="Optional diff path (or - for stdin when prompt is on argv)")
     p_rw.add_argument("--constraint", action="append", default=[], help="Extra hard constraint (repeatable)")
     p_rw.add_argument(

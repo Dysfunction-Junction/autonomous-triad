@@ -251,7 +251,7 @@ def sync_engine(
         return result
 
     r = repo_triad.resolve()
-    is_link, target = _is_junction_or_link(target_triad)
+    is_link, _ = _is_junction_or_link(target_triad)
 
     # Containment & Self-Deletion Guards (test anchor without following leaf junction)
     anchor = target_triad.parent.resolve() / target_triad.name
@@ -307,7 +307,7 @@ def sync_engine(
     try:
         # Re-check state inside locked section to eliminate TOCTOU window
         r = repo_triad.resolve()
-        is_link, target = _is_junction_or_link(target_triad)
+        is_link, _ = _is_junction_or_link(target_triad)
 
         anchor = target_triad.parent.resolve() / target_triad.name
         if anchor == r and not is_link:
@@ -771,9 +771,10 @@ def run_full_sync(
     do_skills = do_all or include_skills
     do_hooks = sync_all or include_hooks
 
-    engine_res = sync_engine(root / "triad", triad_dir, dry_run=dry_run) if do_engine else {"component": "engine", "status": "skipped", "detail": "Skipped per flags"}
-    launchers_res = sync_launchers(root / "bin", local_bin, dry_run=dry_run) if do_launchers else {"component": "launchers", "status": "skipped", "detail": "Skipped per flags"}
-    skills_res = sync_skills(root / "skills" / "claude-advisor", skill_dir, dry_run=dry_run) if do_skills else {"component": "skills", "status": "skipped", "detail": "Skipped per flags"}
+    _SKIPPED_PER_FLAGS = "Skipped per flags"
+    engine_res = sync_engine(root / "triad", triad_dir, dry_run=dry_run) if do_engine else {"component": "engine", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
+    launchers_res = sync_launchers(root / "bin", local_bin, dry_run=dry_run) if do_launchers else {"component": "launchers", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
+    skills_res = sync_skills(root / "skills" / "claude-advisor", skill_dir, dry_run=dry_run) if do_skills else {"component": "skills", "status": "skipped", "detail": _SKIPPED_PER_FLAGS}
     hooks_res = sync_hooks(target_repos, install_missing=(sync_all or include_hooks), dry_run=dry_run) if (do_hooks or do_all) else []
 
     has_error = (

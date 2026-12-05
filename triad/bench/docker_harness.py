@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
+_ASTROPY_REPO = "astropy/astropy"
+
 DOCKER_SANDBOX_ARGS = [
     "--network=none",
     "--cap-drop=ALL",
@@ -120,7 +122,7 @@ def native_test_argv(repo: str, tests: List[str]) -> Optional[List[str]]:
         if not usable or len(labels) != len(usable):
             return None
         return ["python", "tests/runtests.py", "--verbosity", "1", *labels]
-    if repo == "astropy/astropy":
+    if repo == _ASTROPY_REPO:
         image = os.environ.get("TRIAD_ASTROPY_IMAGE", "").strip()
         if not image:
             return None
@@ -256,7 +258,7 @@ def try_native_docker_tests(
         return skipped
     argv = native_test_argv(repo, tests)
     if argv is None:
-        if repo == "astropy/astropy":
+        if repo == _ASTROPY_REPO:
             skipped["message"] = "Astropy needs a prebuilt image in TRIAD_ASTROPY_IMAGE"
         else:
             skipped["message"] = f"No repo-native Docker harness for {repo}"
@@ -266,7 +268,7 @@ def try_native_docker_tests(
         skipped["message"] = f"No local bare clone for {repo}"
         return skipped
 
-    image = os.environ.get("TRIAD_ASTROPY_IMAGE", "").strip() if repo == "astropy/astropy" else "python:3.11"
+    image = os.environ.get("TRIAD_ASTROPY_IMAGE", "").strip() if repo == _ASTROPY_REPO else "python:3.11"
     checkout_parent = Path(tempfile.mkdtemp(prefix="triad-docker-eval-"))
     checkout = checkout_parent / "src"
     try:

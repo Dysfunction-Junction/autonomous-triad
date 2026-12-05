@@ -69,11 +69,7 @@ def cmd_mesh(args=None):
     """
     Agent Mesh MCP coordination, status, and health supervision.
     """
-    if isinstance(args, str):
-        mesh_action = "status"
-        origin = "antigravity"
-        as_json = False
-    elif args is None:
+    if args is None or isinstance(args, str):
         mesh_action = "status"
         origin = "antigravity"
         as_json = False

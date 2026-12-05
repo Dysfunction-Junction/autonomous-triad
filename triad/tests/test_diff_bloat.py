@@ -978,7 +978,7 @@ class TestTargetedTestResolution(unittest.TestCase):
 
     def test_build_python_multi_pattern_script(self):
         script = _build_python_multi_pattern_script(
-            Path("."), "triad/tests", ["test_a.py", "test_b.py"]
+            "triad/tests", ["test_a.py", "test_b.py"]
         )
         self.assertIn("test_a.py", script)
         self.assertIn("test_b.py", script)

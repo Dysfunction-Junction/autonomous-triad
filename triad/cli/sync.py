@@ -7,6 +7,9 @@
 import json
 import sys
 
+_SECTION_RULE = "=" * 80
+_SECTION_RULE_NL = f"{_SECTION_RULE}\n"
+
 
 def cmd_sync(args):
     """
@@ -60,9 +63,9 @@ def cmd_sync(args):
             sys.exit(1)
         return
 
-    print("================================================================================")
+    print(_SECTION_RULE)
     print("               AUTONOMOUS MULTI-AGENT TRIAD: ECOSYSTEM SYNCHRONIZATION           ")
-    print("================================================================================")
+    print(_SECTION_RULE)
     mode_str = "[DRY-RUN PREVIEW]" if dry_run else "[ACTIVE SYNCHRONIZATION]"
     print(f"Status: {mode_str}\n")
 
@@ -94,7 +97,7 @@ def cmd_sync(args):
             print(f"    - {h['repo']:<22} {status_tag:<16} {h['detail']}{action_note}")
         print()
 
-    print("================================================================================")
+    print(_SECTION_RULE)
     statuses = [report[k]["status"] for k in ("engine", "launchers", "skills") if report.get(k)]
     hook_actions = [h.get("action_taken") for h in report.get("hooks", [])]
     has_drift = (
@@ -108,16 +111,16 @@ def cmd_sync(args):
 
     if report.get("has_error"):
         print("[ERROR] TRIAD SYNC FAILED: Errors encountered during synchronization.")
-        print("================================================================================\n")
+        print(_SECTION_RULE_NL)
         sys.exit(1)
     elif has_drift and dry_run:
         print("TRIAD SYNC: DRIFT DETECTED (Run with --apply to synchronize ecosystem)")
-        print("================================================================================\n")
+        print(_SECTION_RULE_NL)
         if check_mode:
             sys.exit(2)
     elif has_warning:
         print("TRIAD SYNC WARNING: Synchronization completed with warnings (e.g. junction failed, copied fallback).")
-        print("================================================================================\n")
+        print(_SECTION_RULE_NL)
     else:
         print("TRIAD SYNC COMPLETE: Zero drift maintained across development and runtime.")
-        print("================================================================================\n")
+        print(_SECTION_RULE_NL)

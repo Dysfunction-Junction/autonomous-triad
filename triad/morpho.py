@@ -291,7 +291,7 @@ def create_morpho_branch(
         rel = target_path.relative_to(wt_path).as_posix()
         status = _git(wt_path, "status", "--porcelain", "--untracked-files=all")
         lines = status.stdout.splitlines()
-        if status.returncode != 0 or len(lines) != 1 or not (lines[0][:2] == " M" and lines[0][3:].strip('"') == rel):
+        if status.returncode != 0 or len(lines) != 1 or not (lines[0].startswith(" M") and lines[0][3:].strip('"') == rel):
             raise RuntimeError(f"unexpected tree before morpho commit: {lines[:5]}")
         add = _git(wt_path, "add", "--", f":(literal){rel}")
         if add.returncode != 0:

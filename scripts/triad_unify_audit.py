@@ -26,6 +26,10 @@ BROKER = EXO.parent / "sovereign-exocortex-broker"
 OUT = pathlib.Path(os.environ.get("TRIAD_OUT", str(A / "docs" / "TRIAD_V34_MERGE_MAP.md")))
 VENV_PY = A / ".venv" / "Scripts" / "python.exe"
 PYTHON = str(VENV_PY) if VENV_PY.exists() else sys.executable
+_PKG_TRIAD = "packages/triad"
+_PKG_TRIAD_PREFIX = f"{_PKG_TRIAD}/"
+_GIT_LOG_FMT = "--format=%h %ad %s"
+_GIT_DATE_FMT = "--date=short"
 
 
 def run(args, inp=None, cwd=None):
@@ -42,7 +46,7 @@ def ls(repo, *paths):
 
 
 def last(repo, path):
-    return git(repo, "log", "-1", "--format=%h %ad %s", "--date=short", "--", path).strip()
+    return git(repo, "log", "-1", _GIT_LOG_FMT, _GIT_DATE_FMT, "--", path).strip()
 
 
 def nb(p):
@@ -138,7 +142,7 @@ def main():
     )
 
     ta = ls(A)
-    tb = [p[len("packages/triad/"):] for p in ls(EXO, "packages/triad")]
+    tb = [p[len(_PKG_TRIAD_PREFIX):] for p in ls(EXO, _PKG_TRIAD)]
     sa, sb = set(ta), set(tb)
     shared = sorted(sa & sb)
     same, diff = [], []
@@ -155,7 +159,7 @@ def main():
     md.append(f"- Only in A: {len(only_a)}. Only in B: {len(only_b)}.\n")
     md.append("### Only in B (must be ported into A)\n")
     for p in only_b:
-        md.append(f"- `{p}` (last B commit: {last(EXO, 'packages/triad/' + p)})")
+        md.append(f"- `{p}` (last B commit: {last(EXO, _PKG_TRIAD_PREFIX + p)})")
     md.append("\n### Only in A, under `triad/` or packaging (B lacks them)\n")
     for p in only_a:
         if p.startswith(("triad/", "pyproject", "skills/", "bin/", "uv.lock")):
@@ -164,7 +168,7 @@ def main():
     md.append("| File | Last A commit | Last B commit |")
     md.append("|---|---|---|")
     for p in diff:
-        md.append(f"| `{p}` | {last(A, p)} | {last(EXO, 'packages/triad/' + p)} |")
+        md.append(f"| `{p}` | {last(A, p)} | {last(EXO, _PKG_TRIAD_PREFIX + p)} |")
     md.append("")
 
     md.append("## 2. Definition-level map for diverged Python files\n")
@@ -220,12 +224,12 @@ def main():
     md.append("## 4. Change ledger since 2026-09-25\n")
     md.append("### A (`triad/`, packaging, skills, bin)\n")
     md.append("```")
-    md.append(git(A, "log", "--since=2026-09-25", "--format=%h %ad %s", "--date=short", "--",
+    md.append(git(A, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--",
                   "triad", "pyproject.toml", "skills", "bin", "uv.lock").strip())
     md.append("```\n")
     md.append("### B (`packages/triad`)\n")
     md.append("```")
-    md.append(git(EXO, "log", "--since=2026-09-25", "--format=%h %ad %s", "--date=short", "--", "packages/triad").strip())
+    md.append(git(EXO, "log", "--since=2026-09-25", _GIT_LOG_FMT, _GIT_DATE_FMT, "--", _PKG_TRIAD).strip())
     md.append("```\n")
 
     md.append("## 5. Branch content not on the default branch\n")
@@ -254,17 +258,17 @@ def main():
               if not r.endswith("HEAD") and r not in ("main", "origin/main", "origin")]
 
     def to_a(path):
-        return (A, path[len("packages/triad/"):]) if path.startswith("packages/triad/") else (A, None)
+        return (A, path[len(_PKG_TRIAD_PREFIX):]) if path.startswith(_PKG_TRIAD_PREFIX) else (A, None)
 
     seen, b_report = {}, {}
     for ref in b_refs:
-        for c in git(EXO, "log", "--format=%h|%s", f"origin/main..{ref}", "--", "packages/triad").strip().splitlines():
+        for c in git(EXO, "log", "--format=%h|%s", f"origin/main..{ref}", "--", _PKG_TRIAD).strip().splitlines():
             if "|" not in c:
                 continue
             h, subj = c.split("|", 1)
             if h not in seen:
-                pb_, tb_ = commit_presence(EXO, h, "origin/main", "packages/triad")
-                pa_, ta_ = commit_presence(EXO, h, "master", "packages/triad", remap=to_a)
+                pb_, tb_ = commit_presence(EXO, h, "origin/main", _PKG_TRIAD)
+                pa_, ta_ = commit_presence(EXO, h, "master", _PKG_TRIAD, remap=to_a)
                 seen[h] = (pb_, tb_, pa_, ta_)
             pb_, tb_, pa_, ta_ = seen[h]
             md.append(f"| `{ref}` | {h} | {subj} | {pb_}/{tb_} | {pa_}/{ta_} |")

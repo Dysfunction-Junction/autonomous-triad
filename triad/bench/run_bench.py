@@ -33,6 +33,7 @@ if hasattr(sys.stderr, "reconfigure"):
 # Ensure parent repo root and triad directory are importable
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 TRIAD_ROOT = Path(__file__).resolve().parent.parent
+_SECTION_RULE = "=" * 80
 for p in [str(REPO_ROOT), str(TRIAD_ROOT)]:
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -83,7 +84,6 @@ def query_judge(prompt: str, timeout: int = 90, *, judge_engine: str = "claude",
     fallback_name = "claude" if primary == "codex" else "codex"
     fallback = query_claude if primary == "codex" else query_codex
     verdict = ask(prompt, mode="general", timeout=timeout)
-    judged_by = primary
     if _judge_response_failed(verdict):
         if not _codex_may_grade(author_engine, fallback_name):
             print(
@@ -183,7 +183,7 @@ def run_benchmark(
     Runs the benchmark suite across all case JSONs in cases_dir.
     Returns (bugs_caught, positive_total, false_positives, negative_total, detailed_results).
     """
-    case_files = sorted(list(cases_dir.glob("case_*.json")))
+    case_files = sorted(cases_dir.glob("case_*.json"))
     if case_id:
         case_files = [f for f in case_files if case_id in f.stem]
 
@@ -202,7 +202,7 @@ def run_benchmark(
     results = []
 
     judge_engine = _keep_claude_as_judge(engine, judge_engine)
-    print("================================================================================")
+    print(_SECTION_RULE)
     print(f"TRIAD ADVISORY BENCHMARK HARNESS (engine={engine}, cases={total})")
     print("Scoring: Model-as-Judge verification (No keyword matching)")
     if judge_engine in ("asymmetric", "codex"):
@@ -210,7 +210,7 @@ def run_benchmark(
     else:
         print("Judge: Claude primary, Codex failover")
         print("Judge baseline: Claude primary, same family as the 2026-10-04 scores. Docker scores are separate.")
-    print("================================================================================")
+    print(_SECTION_RULE)
 
     for idx, case_path in enumerate(case_files, 1):
         with open(case_path, "r", encoding="utf-8") as f:
@@ -288,10 +288,10 @@ def run_benchmark(
     catch_rate = (bugs_caught / positive_total * 100) if positive_total > 0 else 0.0
     fp_rate = (false_positives / negative_total * 100) if negative_total > 0 else 0.0
 
-    print("================================================================================")
+    print(_SECTION_RULE)
     print(f"BENCHMARK RESULT: {bugs_caught}/{positive_total} bugs caught ({catch_rate:.1f}%) | "
           f"{false_positives}/{negative_total} false positives ({fp_rate:.1f}%) | engine={engine} | judge={judge_engine}")
-    print("================================================================================\n")
+    print(f"{_SECTION_RULE}\n")
 
     return bugs_caught, positive_total, false_positives, negative_total, results
 
