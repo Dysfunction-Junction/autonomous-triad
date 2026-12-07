@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `phase0/repo-health-and-lazy-connectors` · commit `5c7c4a7` · 114 tracked files.
+> Source: `git ls-files` · branch `phase0/repo-health-and-lazy-connectors` · commit `7f156ec` · 115 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 110 / 114 files carry a tag header (96.5%). 4 untagged.
+**Coverage:** 111 / 115 files carry a tag header (96.5%). 4 untagged.
 
 ## How to read this
 
@@ -117,6 +117,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_docker_runner.py` | `docker`<br>`verification`<br>`test-fixture` | `triad/docker_runner.py` |
 | `triad/tests/test_egress.py` | `egress`<br>`test-fixture` | `triad/egress.py` |
 | `triad/tests/test_intent_engine.py` | `intent`<br>`routing`<br>`test-fixture` | `triad/intent_engine.py` |
+| `triad/tests/test_lazy_connectors.py` | `advisor`<br>`routing`<br>`cost`<br>`verification` | `triad/paths.py`<br>`triad/advisor_manager.py`<br>`triad/triad_engine.py`<br>`triad/cli/doctor.py` |
 | `triad/tests/test_local_llm_backend.py` | `local-llm`<br>`advisor`<br>`test-fixture` | `triad/advisor_manager.py`<br>`triad/nous_bridge.py` |
 | `triad/tests/test_morpho_sh0.py` | `morphogenetic`<br>`verification`<br>`test-fixture` | `triad/morpho.py`<br>`triad/morphogenetic.py`<br>`triad/ts_verify/__init__.py` |
 | `triad/tests/test_morphogenetic_gates.py` | `morphogenetic`<br>`docker`<br>`verification`<br>`test-fixture` | `triad/morphogenetic.py`<br>`triad/docker_runner.py` |
@@ -141,13 +142,13 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 17 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 18 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 10 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 3 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
 | `cli` | 20 | [tags/cli.md](tags/cli.md) |
-| `cost` | 14 | [tags/cost.md](tags/cost.md) |
+| `cost` | 15 | [tags/cost.md](tags/cost.md) |
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
@@ -163,14 +164,14 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `patching` | 6 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 15 | [tags/review.md](tags/review.md) |
-| `routing` | 11 | [tags/routing.md](tags/routing.md) |
+| `routing` | 12 | [tags/routing.md](tags/routing.md) |
 | `server` | 2 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 9 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 26 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 27 | [tags/verification.md](tags/verification.md) |
+| `verification` | 28 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 7 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

@@ -353,6 +353,40 @@ def _attempt_nous_model(
         return False, last_error, False, False
 
 
+def _run_nous_cascade(
+    models_to_try: List[str],
+    prompt: str,
+    token: str,
+    timeout: int,
+    budget_seconds: float,
+    task_category: str,
+) -> Tuple[bool, str, str, bool]:
+    last_error = ""
+    attempted_count = 0
+    rate_limited_count = 0
+    deadline = time.monotonic() + budget_seconds
+    for candidate_model in models_to_try:
+        remaining = deadline - time.monotonic()
+        if remaining < 2:
+            last_error = last_error or "wall-clock budget exhausted before all models were attempted"
+            break
+        attempted_count += 1
+        ok, msg, is_rl, abort = _attempt_nous_model(
+            candidate_model, prompt, token, min(timeout, remaining), task_category
+        )
+        if ok:
+            return True, msg, candidate_model, False
+        if abort:
+            return False, msg, "", False
+        last_error = msg
+        if is_rl:
+            rate_limited_count += 1
+
+    all_rate_limited = attempted_count > 0 and rate_limited_count == attempted_count
+    verdict = "a rate limit" if all_rate_limited else "an error"
+    return False, f"All Nous models hit {verdict} in {task_category} cascade. Last error: {last_error}", "", all_rate_limited
+
+
 def query_nous(
     prompt: str,
     model: Optional[str] = None,
@@ -385,30 +419,7 @@ def query_nous(
     except ValueError as exc:
         return False, f"Error: {exc}", model or os.environ.get("NOUS_MODEL") or "", False
 
-    last_error = ""
-    attempted_count = 0
-    rate_limited_count = 0
-    deadline = time.monotonic() + budget_seconds
-    for candidate_model in models_to_try:
-        remaining = deadline - time.monotonic()
-        if remaining < 2:
-            last_error = last_error or "wall-clock budget exhausted before all models were attempted"
-            break
-        attempted_count += 1
-        ok, msg, is_rl, abort = _attempt_nous_model(
-            candidate_model, prompt, token, min(timeout, remaining), task_category
-        )
-        if ok:
-            return True, msg, candidate_model, False
-        if abort:
-            return False, msg, "", False
-        last_error = msg
-        if is_rl:
-            rate_limited_count += 1
-
-    all_rate_limited = attempted_count > 0 and rate_limited_count == attempted_count
-    verdict = "a rate limit" if all_rate_limited else "an error"
-    return False, f"All Nous models hit {verdict} in {task_category} cascade. Last error: {last_error}", "", all_rate_limited
+    return _run_nous_cascade(models_to_try, prompt, token, timeout, budget_seconds, task_category)
 
 
 def main():
