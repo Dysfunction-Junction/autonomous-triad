@@ -202,6 +202,48 @@ def _resolve_selected_advisors(
     return selected, unknown
 
 
+def _inspect_profile_file(
+    adv: str, rel: str, expected_text: str, target_root: Path,
+    drifted: List[Dict[str, str]], conflicts: List[str], backup_sources: List[Path],
+) -> None:
+    try:
+        target_file = profile_path(adv, rel, root=target_root)
+    except ValueError as exc:
+        conflicts.append(str(exc))
+        return
+    if target_file.is_dir():
+        conflicts.append(f"Expected file but found directory: {target_file}")
+        return
+    expected_hash = _lf_sha256_bytes(expected_text.encode("utf-8"))
+    actual_hash = _lf_sha256_file(target_file) if target_file.exists() else None
+    if actual_hash is None:
+        drifted.append({"advisor": adv, "path": str(target_file), "reason": "missing"})
+    elif actual_hash != expected_hash:
+        drifted.append({"advisor": adv, "path": str(target_file), "reason": "modified"})
+        backup_sources.append(target_file)
+
+
+def _inspect_profile_empty_dir(
+    adv: str, rel_dir: str, target_root: Path,
+    drifted: List[Dict[str, str]], conflicts: List[str], backup_sources: List[Path],
+) -> None:
+    try:
+        target_dir = profile_path(adv, rel_dir, root=target_root)
+    except ValueError as exc:
+        conflicts.append(str(exc))
+        return
+    if target_dir.exists() and not target_dir.is_dir():
+        conflicts.append(f"Expected directory but found file: {target_dir}")
+        return
+    if not target_dir.exists():
+        drifted.append({"advisor": adv, "path": str(target_dir), "reason": "missing_dir"})
+        return
+    stray = list(target_dir.iterdir())
+    if stray:
+        drifted.append({"advisor": adv, "path": str(target_dir), "reason": "non_empty_dir"})
+        backup_sources.extend(stray)
+
+
 def _inspect_advisor_profile(
     adv: str,
     spec: Dict[str, Any],
@@ -213,38 +255,9 @@ def _inspect_advisor_profile(
     backup_sources: List[Path] = []
 
     for rel, expected_text in (spec.get("files") or {}).items():
-        try:
-            target_file = profile_path(adv, rel, root=target_root)
-        except ValueError as exc:
-            conflicts.append(str(exc))
-            continue
-        if target_file.is_dir():
-            conflicts.append(f"Expected file but found directory: {target_file}")
-            continue
-        expected_hash = _lf_sha256_bytes(expected_text.encode("utf-8"))
-        actual_hash = _lf_sha256_file(target_file) if target_file.exists() else None
-        if actual_hash is None:
-            drifted.append({"advisor": adv, "path": str(target_file), "reason": "missing"})
-        elif actual_hash != expected_hash:
-            drifted.append({"advisor": adv, "path": str(target_file), "reason": "modified"})
-            backup_sources.append(target_file)
-
+        _inspect_profile_file(adv, rel, expected_text, target_root, drifted, conflicts, backup_sources)
     for rel_dir in (spec.get("empty_dirs") or []):
-        try:
-            target_dir = profile_path(adv, rel_dir, root=target_root)
-        except ValueError as exc:
-            conflicts.append(str(exc))
-            continue
-        if target_dir.exists() and not target_dir.is_dir():
-            conflicts.append(f"Expected directory but found file: {target_dir}")
-            continue
-        if not target_dir.exists():
-            drifted.append({"advisor": adv, "path": str(target_dir), "reason": "missing_dir"})
-            continue
-        stray = list(target_dir.iterdir())
-        if stray:
-            drifted.append({"advisor": adv, "path": str(target_dir), "reason": "non_empty_dir"})
-            backup_sources.extend(stray)
+        _inspect_profile_empty_dir(adv, rel_dir, target_root, drifted, conflicts, backup_sources)
 
     return {
         "advisor": adv,
@@ -293,6 +306,42 @@ def _build_error_report(target_root: Path, dry_run: bool, detail: str) -> Dict[s
     }
 
 
+def _apply_profile_backups_and_writes(
+    selected: List[str],
+    specs: Dict[str, Dict[str, Any]],
+    inspections: Dict[str, Dict[str, Any]],
+    backup_sources: List[Path],
+    target_root: Path,
+    keep_backups: int,
+) -> Tuple[Optional[str], List[str]]:
+    backup_path: Optional[str] = None
+    apply_errors: List[str] = []
+    if backup_sources:
+        backup_root = target_root.parent / _BACKUP_DIRNAME
+        backup_dir = backup_root / f"{_BACKUP_PREFIX}{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for src in backup_sources:
+            _backup_existing_path(src, target_root, backup_dir)
+        _prune_profile_backups(backup_root, keep=keep_backups, protect=backup_dir)
+        backup_path = str(backup_dir)
+    for adv in selected:
+        if inspections[adv]["drifted"]:
+            apply_errors.extend(_apply_advisor_profile(adv, specs[adv], target_root))
+    return backup_path, apply_errors
+
+
+def _profiles_status_detail(
+    apply_errors: List[str], has_drift: bool, dry_run: bool, drifted_count: int
+) -> Tuple[str, str]:
+    if apply_errors:
+        return "error", "; ".join(apply_errors)
+    if not has_drift:
+        return "up_to_date", "All Triad-owned profiles are up to date."
+    if dry_run:
+        return "drift_detected", f"Detected {drifted_count} drifted profile item(s) (run with --apply to synchronize)."
+    return "synchronized", f"Synchronized {drifted_count} profile item(s)."
+
+
 def sync_profiles(
     dry_run: bool = True,
     *,
@@ -325,32 +374,12 @@ def sync_profiles(
     has_drift = len(all_drifted) > 0
     backup_path: Optional[str] = None
     apply_errors: List[str] = []
-
     if not dry_run and has_drift:
-        if backup_sources:
-            backup_root = target_root.parent / _BACKUP_DIRNAME
-            backup_dir = backup_root / f"{_BACKUP_PREFIX}{int(time.time())}_{uuid.uuid4().hex[:8]}"
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            for src in backup_sources:
-                _backup_existing_path(src, target_root, backup_dir)
-            _prune_profile_backups(backup_root, keep=keep_backups, protect=backup_dir)
-            backup_path = str(backup_dir)
-        for adv in selected:
-            if inspections[adv]["drifted"]:
-                apply_errors.extend(_apply_advisor_profile(adv, specs[adv], target_root))
+        backup_path, apply_errors = _apply_profile_backups_and_writes(
+            selected, specs, inspections, backup_sources, target_root, keep_backups
+        )
 
-    if apply_errors:
-        status = "error"
-        detail = "; ".join(apply_errors)
-    elif not has_drift:
-        status = "up_to_date"
-        detail = "All Triad-owned profiles are up to date."
-    elif dry_run:
-        status = "drift_detected"
-        detail = f"Detected {len(all_drifted)} drifted profile item(s) (run with --apply to synchronize)."
-    else:
-        status = "synchronized"
-        detail = f"Synchronized {len(all_drifted)} profile item(s)."
+    status, detail = _profiles_status_detail(apply_errors, has_drift, dry_run, len(all_drifted))
 
     advisor_summary = {
         adv: {

@@ -783,6 +783,16 @@ def _hook_entry_has_error(h: Dict[str, Any]) -> bool:
     return h.get("hook_status") == "error" or "Failed" in detail or "Error" in detail
 
 
+def _sync_profiles_component(enabled: bool, dry_run: bool) -> Dict[str, Any]:
+    if not enabled:
+        return _skipped_component("profiles")
+    try:
+        from triad.profiles import sync_profiles
+    except ImportError:
+        from profiles import sync_profiles
+    return sync_profiles(dry_run=dry_run)
+
+
 def run_full_sync(
     repo_root: Optional[Path] = None,
     dry_run: bool = False,
@@ -806,14 +816,7 @@ def run_full_sync(
     launchers_res = sync_launchers(root / "bin", home / ".local" / "bin", dry_run=dry_run) if (do_all or include_launchers) else _skipped_component("launchers")
     skills_res = sync_skills(root / "skills" / "claude-advisor", home / ".agents" / "skills" / "claude-advisor", dry_run=dry_run) if (do_all or include_skills) else _skipped_component("skills")
     hooks_res = sync_hooks(target_repos, install_missing=(sync_all or include_hooks), dry_run=dry_run) if (sync_all or include_hooks or do_all) else []
-    if sync_all or include_profiles:
-        try:
-            from triad.profiles import sync_profiles
-        except ImportError:
-            from profiles import sync_profiles
-        profiles_res = sync_profiles(dry_run=dry_run)
-    else:
-        profiles_res = _skipped_component("profiles")
+    profiles_res = _sync_profiles_component(sync_all or include_profiles, dry_run)
 
     has_error = (
         any(res.get("status") in ("error", "failed") for res in (engine_res, launchers_res, skills_res, profiles_res) if res.get("status") != "skipped")

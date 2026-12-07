@@ -382,6 +382,20 @@ def _merge_deny_env(base_list: Any, overlay_list: Any) -> List[str]:
     return merged
 
 
+def _merge_single_role_override(existing: Dict[str, Any], block: Dict[str, Any]) -> Dict[str, Any]:
+    combined = dict(existing)
+    if isinstance(block.get("env"), dict):
+        c_env = dict(existing.get("env") or {})
+        c_env.update(block["env"])
+        combined["env"] = c_env
+    if isinstance(block.get("deny_env"), list):
+        combined["deny_env"] = _merge_deny_env(existing.get("deny_env"), block["deny_env"])
+    for k, v in block.items():
+        if k not in ("env", "deny_env"):
+            combined[k] = copy.deepcopy(v)
+    return combined
+
+
 def _merge_role_overrides(base_ro: Any, overlay_ro: Any) -> Dict[str, Any]:
     merged: Dict[str, Any] = copy.deepcopy(base_ro) if isinstance(base_ro, dict) else {}
     if not isinstance(overlay_ro, dict):
@@ -390,45 +404,37 @@ def _merge_role_overrides(base_ro: Any, overlay_ro: Any) -> Dict[str, Any]:
         if not isinstance(block, dict):
             continue
         existing = merged.get(role_name)
-        if not isinstance(existing, dict):
-            merged[role_name] = copy.deepcopy(block)
+        merged[role_name] = (
+            _merge_single_role_override(existing, block)
+            if isinstance(existing, dict)
+            else copy.deepcopy(block)
+        )
+    return merged
+
+
+def _merge_existing_advisor(base: Dict[str, Any], adv: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(base)
+    for key, value in adv.items():
+        if key == "name":
             continue
-        combined = dict(existing)
-        if isinstance(block.get("env"), dict):
-            c_env = dict(existing.get("env") or {})
-            c_env.update(block["env"])
-            combined["env"] = c_env
-        if isinstance(block.get("deny_env"), list):
-            combined["deny_env"] = _merge_deny_env(existing.get("deny_env"), block["deny_env"])
-        for k, v in block.items():
-            if k not in ("env", "deny_env"):
-                combined[k] = copy.deepcopy(v)
-        merged[role_name] = combined
+        if key == "deny_env":
+            merged["deny_env"] = _merge_deny_env(base.get("deny_env"), value)
+        elif key == "role_overrides":
+            merged["role_overrides"] = _merge_role_overrides(base.get("role_overrides"), value)
+        else:
+            merged[key] = value
+    merged["name"] = base.get("name")
     return merged
 
 
 def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Dict[str, str], index_by_canon: Dict[str, int]) -> None:
     for adv in _adv_list(o_data):
-        if not isinstance(adv, dict):
-            continue
         n = _adv_name(adv)
         if not n:
             continue
         canon = alias_to_canon.get(n)
         if canon:
-            base = data["advisors"][index_by_canon[canon]]
-            merged = dict(base)
-            for key, value in adv.items():
-                if key == "name":
-                    continue
-                if key == "deny_env":
-                    merged["deny_env"] = _merge_deny_env(base.get("deny_env"), value)
-                elif key == "role_overrides":
-                    merged["role_overrides"] = _merge_role_overrides(base.get("role_overrides"), value)
-                else:
-                    merged[key] = value
-            merged["name"] = base.get("name")
-            data["advisors"][index_by_canon[canon]] = merged
+            data["advisors"][index_by_canon[canon]] = _merge_existing_advisor(data["advisors"][index_by_canon[canon]], adv)
             continue
         data["advisors"].append(adv)
         alias_to_canon[n] = n

@@ -293,27 +293,7 @@ def _audit_single_advisor_zero_payg(
         result["strict_violations"].append(msg)
 
 
-def _collect_zero_payg_section(
-    advisors: List[Dict[str, Any]],
-    enforce_missing_billing: Optional[bool] = None,
-) -> Dict[str, Any]:
-    enforce_missing = is_missing_billing_enforced() if enforce_missing_billing is None else enforce_missing_billing
-    result: Dict[str, Any] = {
-        "strict_ok": True,
-        "missing_billing": [],
-        "unknown_billing": {},
-        "metered_models": [],
-        "config_metered_env": {},
-        "leaked_child_env": {},
-        "host_metered_env": [],
-        "global_config_recommendations": [],
-        "warnings": [],
-        "strict_violations": [],
-    }
-    for adv in advisors:
-        if adv.get("enabled", True):
-            _audit_single_advisor_zero_payg(adv, enforce_missing, result)
-
+def _check_host_and_runtime_zero_payg(advisors: List[Dict[str, Any]], result: Dict[str, Any]) -> None:
     deny_upper = {k.upper() for k in GLOBAL_DENY_ENV}
     host_hits = sorted(k for k, v in os.environ.items() if k.upper() in deny_upper and str(v or "").strip())
     if host_hits:
@@ -341,6 +321,29 @@ def _collect_zero_payg_section(
             result["warnings"].append(msg)
             result["strict_violations"].append(msg)
 
+
+def _collect_zero_payg_section(
+    advisors: List[Dict[str, Any]],
+    enforce_missing_billing: Optional[bool] = None,
+) -> Dict[str, Any]:
+    enforce_missing = is_missing_billing_enforced() if enforce_missing_billing is None else enforce_missing_billing
+    result: Dict[str, Any] = {
+        "strict_ok": True,
+        "missing_billing": [],
+        "unknown_billing": {},
+        "metered_models": [],
+        "config_metered_env": {},
+        "leaked_child_env": {},
+        "host_metered_env": [],
+        "global_config_recommendations": [],
+        "warnings": [],
+        "strict_violations": [],
+    }
+    for adv in advisors:
+        if adv.get("enabled", True):
+            _audit_single_advisor_zero_payg(adv, enforce_missing, result)
+
+    _check_host_and_runtime_zero_payg(advisors, result)
     result["strict_ok"] = len(result["strict_violations"]) == 0
     return result
 
@@ -515,6 +518,23 @@ def _subsystem_state_label(key: str, online: bool) -> str:
     return "ONLINE" if online else "OFFLINE"
 
 
+def _render_zero_payg_and_profiles(zp: Dict[str, Any], prof: Dict[str, Any]) -> None:
+    if not (zp or prof):
+        return
+    print("\n[7] Zero-PAYG Guard & Triad-Owned Profiles")
+    if zp:
+        guard_label = "PASS" if zp.get("strict_ok", True) else "VIOLATION"
+        print(f"    - Guard:        {guard_label}")
+        if zp.get("host_metered_env"):
+            print(f"    - Host Env:     {', '.join(zp['host_metered_env'])} (stripped from child processes)")
+        for rec in zp.get("global_config_recommendations") or []:
+            print(f"    - Recommend:    {rec}")
+    if prof:
+        p_status = str(prof.get("status") or "unknown").upper()
+        note = " (run 'triad profiles --apply' to sync)" if prof.get("has_drift") else ""
+        print(f"    - Profiles:     {p_status}{note}")
+
+
 def _render_doctor_report(report: Dict[str, Any]) -> None:
     print("================================================================================")
     print("           AUTONOMOUS MULTI-AGENT TRIAD: SYSTEM HEALTH & COST AUDIT              ")
@@ -555,19 +575,7 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
 
     zp = report.get("zero_payg") or {}
     prof = report.get("profiles") or {}
-    if zp or prof:
-        print("\n[7] Zero-PAYG Guard & Triad-Owned Profiles")
-        if zp:
-            guard_label = "PASS" if zp.get("strict_ok", True) else "VIOLATION"
-            print(f"    - Guard:        {guard_label}")
-            if zp.get("host_metered_env"):
-                print(f"    - Host Env:     {', '.join(zp['host_metered_env'])} (stripped from child processes)")
-            for rec in zp.get("global_config_recommendations") or []:
-                print(f"    - Recommend:    {rec}")
-        if prof:
-            p_status = str(prof.get("status") or "unknown").upper()
-            note = " (run 'triad profiles --apply' to sync)" if prof.get("has_drift") else ""
-            print(f"    - Profiles:     {p_status}{note}")
+    _render_zero_payg_and_profiles(zp, prof)
 
     print("\n================================================================================")
     if report.get("strict") and not report.get("strict_ok", True):

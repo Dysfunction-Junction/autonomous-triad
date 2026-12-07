@@ -198,6 +198,25 @@ def _is_test_entry(advisor: Mapping[str, Any]) -> bool:
     return name == "mock" or role in ("test", "mock")
 
 
+def _check_missing_billing(
+    advisor: Mapping[str, Any],
+    msg: Optional[str],
+    enforce_missing_billing: Optional[bool],
+    warn_stream: Any,
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    if _is_test_entry(advisor) and enforce_missing_billing is not True:
+        return (True, None, None)
+    enforce = is_missing_billing_enforced() if enforce_missing_billing is None else enforce_missing_billing
+    if enforce:
+        return (False, msg, None)
+    adv_name = str(advisor.get("name") or "unknown").lower()
+    if adv_name not in _MISSING_BILLING_WARNED:
+        _MISSING_BILLING_WARNED.add(adv_name)
+        stream = sys.stderr if warn_stream is None else warn_stream
+        print(f"[Triad Guard] {msg}", file=stream)
+    return (True, None, msg)
+
+
 def check_advisor_zero_payg(
     advisor: Mapping[str, Any],
     *,
@@ -219,17 +238,7 @@ def check_advisor_zero_payg(
     if status == "unknown":
         return (False, msg, None)
     if status == "missing":
-        if _is_test_entry(advisor) and enforce_missing_billing is not True:
-            return (True, None, None)
-        enforce = is_missing_billing_enforced() if enforce_missing_billing is None else enforce_missing_billing
-        if enforce:
-            return (False, msg, None)
-        adv_name = str(advisor.get("name") or "unknown").lower()
-        if adv_name not in _MISSING_BILLING_WARNED:
-            _MISSING_BILLING_WARNED.add(adv_name)
-            stream = sys.stderr if warn_stream is None else warn_stream
-            print(f"[Triad Guard] {msg}", file=stream)
-        return (True, None, msg)
+        return _check_missing_billing(advisor, msg, enforce_missing_billing, warn_stream)
     return (True, None, None)
 
 
