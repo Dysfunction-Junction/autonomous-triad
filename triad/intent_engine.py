@@ -631,7 +631,13 @@ def _exec_device_intent(triad_engine: Any, raw_prompt: str) -> int:
     hermes_prompt = sanitize_egress(raw_prompt)
     print(f"Forwarding device task to Hermes: {hermes_prompt}")
     if triad_engine.HERMES_PATH.exists():
-        res = subprocess.run([str(triad_engine.HERMES_PATH), "-z", hermes_prompt])
+        import os as _os
+        try:
+            from triad.guard import strip_metered_env
+        except ImportError:
+            from guard import strip_metered_env
+        hermes_env = strip_metered_env(_os.environ.copy(), {"name": "hermes"})
+        res = subprocess.run([str(triad_engine.HERMES_PATH), "-z", hermes_prompt], env=hermes_env)
         return res.returncode
     print(f"Hermes binary not found at {triad_engine.HERMES_PATH}")
     return 1

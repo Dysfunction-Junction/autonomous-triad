@@ -41,6 +41,7 @@ try:
         is_circuit_open, circuit_remaining, circuit_reason,
         record_success, record_failure,
     )
+    from triad.guard import check_advisor_zero_payg, strip_metered_env
 except ImportError:  # flat install (~/.agents/triad) without the package prefix
     from procutil import (
         kill_process_tree, is_failed_advisor_response, classify_advisor_response,
@@ -55,6 +56,7 @@ except ImportError:  # flat install (~/.agents/triad) without the package prefix
         is_circuit_open, circuit_remaining, circuit_reason,
         record_success, record_failure,
     )
+    from guard import check_advisor_zero_payg, strip_metered_env
 
 # Ensure UTF-8 console output
 if hasattr(sys.stdout, "reconfigure"):
@@ -165,11 +167,31 @@ def advisor_can_judge(advisor: Dict[str, Any]) -> bool:
     return str(advisor.get("transport") or "subprocess") != "openai_http"
 
 
-def effective_advisor(advisor: Dict[str, Any]) -> Dict[str, Any]:
-    """Apply ``backend_overrides[local_backend()]`` before readiness, ranking, and execution.
+def _apply_role_override(advisor: Dict[str, Any], role: Optional[str]) -> Dict[str, Any]:
+    if not role:
+        return advisor
+    role_overrides = advisor.get("role_overrides")
+    if not isinstance(role_overrides, dict):
+        return advisor
+    block = role_overrides.get(role.strip().lower())
+    if not isinstance(block, dict):
+        return advisor
+    merged = dict(advisor)
+    if isinstance(block.get("env"), dict):
+        merged_env = dict(advisor.get("env") or {})
+        merged_env.update(block["env"])
+        merged["env"] = merged_env
+    if isinstance(block.get("deny_env"), list):
+        merged["deny_env"] = _merge_deny_env(advisor.get("deny_env"), block["deny_env"])
+    for k, v in block.items():
+        if k not in ("name", "env", "deny_env"):
+            merged[k] = v
+    merged["name"] = advisor.get("name")
+    return merged
 
-    A legacy ``ollama_override`` block is read as ``backend_overrides.ollama``.
-    """
+
+def effective_advisor(advisor: Dict[str, Any], role: Optional[str] = None) -> Dict[str, Any]:
+    """Apply ``backend_overrides[local_backend()]`` and optional ``role_overrides[role]``."""
     overrides = advisor.get("backend_overrides")
     if not isinstance(overrides, dict):
         overrides = {}
@@ -180,14 +202,14 @@ def effective_advisor(advisor: Dict[str, Any]) -> Dict[str, Any]:
         overrides["ollama"] = legacy
     block = overrides.get(local_backend())
     if not isinstance(block, dict):
-        return advisor
+        return _apply_role_override(advisor, role)
     merged = {
         k: v for k, v in advisor.items()
         if k not in ("transport", "model", "ollama_override", "backend_overrides")
     }
     merged.update(block)
     merged["name"] = advisor.get("name")
-    return merged
+    return _apply_role_override(merged, role)
 
 
 def _resolve_readiness_port(advisor: Dict[str, Any]) -> Optional[int]:
@@ -343,6 +365,48 @@ def _adv_name(a: Any) -> str:
     return str(a.get("name") or "").lower() if isinstance(a, dict) else ""
 
 
+def _merge_deny_env(base_list: Any, overlay_list: Any) -> List[str]:
+    merged: List[str] = []
+    seen: set[str] = set()
+    for src in (base_list, overlay_list):
+        if not isinstance(src, list):
+            continue
+        for item in src:
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()
+            upper = cleaned.upper()
+            if cleaned and upper not in seen:
+                seen.add(upper)
+                merged.append(cleaned)
+    return merged
+
+
+def _merge_role_overrides(base_ro: Any, overlay_ro: Any) -> Dict[str, Any]:
+    merged: Dict[str, Any] = copy.deepcopy(base_ro) if isinstance(base_ro, dict) else {}
+    if not isinstance(overlay_ro, dict):
+        return merged
+    for role_name, block in overlay_ro.items():
+        if not isinstance(block, dict):
+            continue
+        existing = merged.get(role_name)
+        if not isinstance(existing, dict):
+            merged[role_name] = copy.deepcopy(block)
+            continue
+        combined = dict(existing)
+        if isinstance(block.get("env"), dict):
+            c_env = dict(existing.get("env") or {})
+            c_env.update(block["env"])
+            combined["env"] = c_env
+        if isinstance(block.get("deny_env"), list):
+            combined["deny_env"] = _merge_deny_env(existing.get("deny_env"), block["deny_env"])
+        for k, v in block.items():
+            if k not in ("env", "deny_env"):
+                combined[k] = copy.deepcopy(v)
+        merged[role_name] = combined
+    return merged
+
+
 def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Dict[str, str], index_by_canon: Dict[str, int]) -> None:
     for adv in _adv_list(o_data):
         if not isinstance(adv, dict):
@@ -355,7 +419,13 @@ def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Di
             base = data["advisors"][index_by_canon[canon]]
             merged = dict(base)
             for key, value in adv.items():
-                if key != "name":
+                if key == "name":
+                    continue
+                if key == "deny_env":
+                    merged["deny_env"] = _merge_deny_env(base.get("deny_env"), value)
+                elif key == "role_overrides":
+                    merged["role_overrides"] = _merge_role_overrides(base.get("role_overrides"), value)
+                else:
                     merged[key] = value
             merged["name"] = base.get("name")
             data["advisors"][index_by_canon[canon]] = merged
@@ -631,6 +701,9 @@ def _execute_openai_http_advisor(
     timeout: int,
 ) -> str:
     """Query llama-server over /v1/chat/completions. Loopback only, no system proxy."""
+    allowed, guard_err, _ = check_advisor_zero_payg(advisor)
+    if not allowed:
+        return f"[Error: {guard_err}]"
     advisor_name = advisor.get("name", "unknown")
     display_name = advisor.get("display_name", advisor_name)
     full_prompt = build_advisor_prompt(prompt, context=context, diff=diff, mode=mode)
@@ -796,11 +869,7 @@ def _build_advisor_env(advisor: Dict[str, Any], task: Optional[str]) -> Dict[str
         env.pop("TRIAD_TASK", None)
     for k, v in advisor.get("env", {}).items():
         env[k] = expand_env_value(str(k), str(v))
-    if str(advisor.get("name") or "").lower() == "grok":
-        allow = os.environ.get("TRIAD_GROK_ALLOW_API_KEY", "").strip().lower()
-        if allow not in ("1", "true", "yes", "on"):
-            env.pop("XAI_API_KEY", None)
-    return env
+    return strip_metered_env(env, advisor)
 
 
 def _read_advisor_output(output_mode: str, temp_out_path: Optional[str], stdout: str) -> str:
@@ -927,9 +996,14 @@ def _execute_single_advisor_raw(
     timeout: int = 120,
     *,
     task: Optional[str] = None,
+    role: Optional[str] = None,
+    worktree_dir: Optional[Union[str, Path]] = None,
 ) -> str:
     """Execute a single advisor using its declared configuration."""
-    advisor = effective_advisor(advisor)
+    advisor = effective_advisor(advisor, role=role)
+    allowed, guard_err, _ = check_advisor_zero_payg(advisor)
+    if not allowed:
+        return f"[Error: {guard_err}]"
     if advisor.get("transport") == "openai_http":
         return _execute_openai_http_advisor(advisor, prompt, context, diff, mode, timeout)
     fallback_bin = advisor.get("fallback_binary")
@@ -951,7 +1025,11 @@ def _execute_single_advisor_raw(
         os.close(temp_fd)
 
     base_flags = [
-        f.replace("{empty_mcp}", str(DEFAULT_EMPTY_MCP)).replace("{triad_dir}", str(TRIAD_DIR))
+        (
+            f.replace("{empty_mcp}", str(DEFAULT_EMPTY_MCP))
+            .replace("{triad_dir}", str(TRIAD_DIR))
+            .replace("{worktree_dir}", str(worktree_dir) if worktree_dir else "{worktree_dir}")
+        )
         for f in advisor.get("execution_flags", [])
     ]
     resolved_bin = shutil.which(bin_path) or bin_path
@@ -1274,6 +1352,11 @@ def _preflight_auto_advisor(
     if not dispatch_allowed(adv):
         skipped.append(f"{name}: dispatch disabled")
         print(f"[Triad] Skipping {name} (dispatch disabled)", file=sys.stderr)
+        return False
+    allowed, guard_err, _ = check_advisor_zero_payg(adv)
+    if not allowed:
+        skipped.append(f"{name}: {guard_err}")
+        print(f"[Triad Guard] Skipping {name} ({guard_err})", file=sys.stderr)
         return False
     if is_circuit_open(name):
         rem = int(circuit_remaining(name))

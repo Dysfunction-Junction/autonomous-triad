@@ -1,8 +1,13 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "advisors": [
     {
       "name": "claude",
+      "vendor": "anthropic",
+      "billing": "subscription",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": ["ANTHROPIC_API_KEY"],
       "display_name": "Claude Code (Claude Subscription)",
       "role": "production",
       "binary_path": "~/.local/bin/claude.exe",
@@ -38,6 +43,23 @@
     },
     {
       "name": "codex",
+      "vendor": "openai",
+      "billing": "subscription",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+      "role_overrides": {
+        "builder": {
+          "execution_flags": [
+            "exec",
+            "--ephemeral",
+            "-s",
+            "workspace-write",
+            "-C",
+            "{worktree_dir}"
+          ]
+        }
+      },
       "display_name": "OpenAI Codex (ChatGPT Subscription)",
       "role": "production",
       "binary_path": "{localappdata}/Programs/OpenAI/Codex/bin/codex.exe",
@@ -108,6 +130,11 @@
     },
     {
       "name": "antigravity",
+      "vendor": "google",
+      "billing": "subscription",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_API_KEY"],
       "display_name": "Google Antigravity (CLI)",
       "role": "production",
       "binary_path": "{localappdata}/agy/bin/agy.exe",
@@ -142,6 +169,11 @@
     },
     {
       "name": "nous",
+      "vendor": "nous",
+      "billing": "free_tier",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": ["OPENROUTER_API_KEY", "FEATHERLESS_API_KEY"],
       "display_name": "Nous Research (Hermes Portal)",
       "role": "production",
       "binary_path": "python",
@@ -171,6 +203,11 @@
     {
       "name": "llama",
       "aliases": ["ollama", "local"],
+      "vendor": "local",
+      "billing": "local",
+      "roles": ["advisor"],
+      "lazy_load": true,
+      "deny_env": [],
       "display_name": "Local llama.cpp (llama-server)",
       "role": "production",
       "priority": 5,
@@ -207,6 +244,11 @@
     },
     {
       "name": "oz",
+      "vendor": "warp",
+      "billing": "subscription",
+      "roles": ["advisor"],
+      "lazy_load": true,
+      "deny_env": [],
       "display_name": "Warp / Oz (Interactive Council Member)",
       "role": "interactive",
       "priority": 6,
@@ -218,6 +260,11 @@
     },
     {
       "name": "grok",
+      "vendor": "xai",
+      "billing": "subscription",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": ["XAI_API_KEY"],
       "display_name": "Grok (xAI subscription CLI)",
       "role": "production",
       "binary_path": "{home}/.grok/bin/grok.exe",
@@ -266,6 +313,11 @@
     },
     {
       "name": "mock",
+      "vendor": "mock",
+      "billing": "local",
+      "roles": ["advisor", "reviewer"],
+      "lazy_load": true,
+      "deny_env": [],
       "display_name": "Mock Test Advisor",
       "role": "test",
       "binary_path": "python",

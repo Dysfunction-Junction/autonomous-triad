@@ -791,6 +791,7 @@ def run_full_sync(
     include_launchers: bool = True,
     include_skills: bool = True,
     include_hooks: bool = False,
+    include_profiles: bool = False,
     repos: Optional[List[Path]] = None
 ) -> Dict[str, Any]:
     """
@@ -805,9 +806,17 @@ def run_full_sync(
     launchers_res = sync_launchers(root / "bin", home / ".local" / "bin", dry_run=dry_run) if (do_all or include_launchers) else _skipped_component("launchers")
     skills_res = sync_skills(root / "skills" / "claude-advisor", home / ".agents" / "skills" / "claude-advisor", dry_run=dry_run) if (do_all or include_skills) else _skipped_component("skills")
     hooks_res = sync_hooks(target_repos, install_missing=(sync_all or include_hooks), dry_run=dry_run) if (sync_all or include_hooks or do_all) else []
+    if sync_all or include_profiles:
+        try:
+            from triad.profiles import sync_profiles
+        except ImportError:
+            from profiles import sync_profiles
+        profiles_res = sync_profiles(dry_run=dry_run)
+    else:
+        profiles_res = _skipped_component("profiles")
 
     has_error = (
-        any(res.get("status") in ("error", "failed") for res in (engine_res, launchers_res, skills_res) if res.get("status") != "skipped")
+        any(res.get("status") in ("error", "failed") for res in (engine_res, launchers_res, skills_res, profiles_res) if res.get("status") != "skipped")
         or any(_hook_entry_has_error(h) for h in hooks_res)
     )
 
@@ -816,6 +825,7 @@ def run_full_sync(
         "launchers": launchers_res,
         "skills": skills_res,
         "hooks": hooks_res,
+        "profiles": profiles_res,
         "dry_run": dry_run,
         "has_error": has_error,
         "repo_root": str(root)

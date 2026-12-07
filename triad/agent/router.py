@@ -43,8 +43,16 @@ NOUS_MODEL_CASCADE = list(dict.fromkeys([
 
 
 def validate_free_nous_slug(model: str) -> str:
-    """Refuse non-``:free`` Nous slugs unless NOUS_ALLOW_PAID=1."""
+    """Refuse metered provider prefixes and non-``:free`` Nous slugs unless NOUS_ALLOW_PAID=1."""
     cleaned = str(model or "").strip()
+    if cleaned:
+        try:
+            from triad.guard import validate_model_slug
+        except ImportError:
+            from guard import validate_model_slug
+        metered_err = validate_model_slug(cleaned)
+        if metered_err:
+            raise ValueError(metered_err)
     allow_paid = os.environ.get("NOUS_ALLOW_PAID", "").strip().lower() in ("1", "true", "yes", "on")
     if cleaned and not cleaned.endswith(":free") and not allow_paid:
         raise ValueError(f"Refusing non-free Nous model {cleaned!r}; set NOUS_ALLOW_PAID=1 to override")
