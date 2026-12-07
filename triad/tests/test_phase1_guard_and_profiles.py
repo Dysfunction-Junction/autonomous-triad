@@ -187,6 +187,17 @@ class TestZeroPaygGuard(unittest.TestCase):
         for api_var in GLOBAL_DENY_API_KEYS:
             self.assertNotIn(api_var, with_url)
 
+    def test_unscoped_advisor_allow_api_key_exempts_nothing(self):
+        base_env = {k: f"val-{k}" for k in GLOBAL_DENY_ENV}
+        for adv_name in ("oz", "hermes"):
+            stripped = strip_metered_env(
+                base_env,
+                {"name": adv_name, "deny_env": []},
+                host_environ={f"TRIAD_{adv_name.upper()}_ALLOW_API_KEY": "1"},
+            )
+            for k in GLOBAL_DENY_ENV:
+                self.assertNotIn(k, stripped, f"{adv_name} leaked {k}")
+
     def test_metered_model_slugs_refused_everywhere(self):
         for slug in ("openrouter/anthropic/claude-3.7-sonnet", "featherless/qwen-72b:free"):
             allowed, err, _ = check_advisor_zero_payg({"name": "nous", "billing": "free_tier"}, model=slug)
@@ -297,6 +308,41 @@ class TestDoctorStrict(unittest.TestCase):
             env={"TRIAD_STRICT_BILLING_ENFORCE": "1"},
         )
         self.assertFalse(fail_report["strict_ok"])
+
+    def test_doctor_strict_host_env_recommendation_nous_paid_and_metered_slug(self):
+        clean_cfg = {
+            "schema_version": 3,
+            "advisors": [
+                {"name": "claude", "billing": "subscription", "enabled": True, "binary_path": sys.executable},
+                {"name": "nous", "billing": "free_tier", "enabled": True, "binary_path": sys.executable},
+            ],
+        }
+        host_report = self._run_doctor_with_config(
+            clean_cfg,
+            strict=True,
+            env={"OPENAI_API_KEY": "sk-host", "OPENAI_BASE_URL": "https://proxy.example"},
+        )
+        self.assertTrue(host_report["strict_ok"])
+        self.assertIn("OPENAI_API_KEY", host_report["zero_payg"]["host_metered_env"])
+        self.assertIn("OPENAI_BASE_URL", host_report["zero_payg"]["host_metered_env"])
+        self.assertEqual(host_report["zero_payg"]["leaked_child_env"], {})
+        self.assertTrue(host_report["zero_payg"]["global_config_recommendations"])
+
+        nous_paid_report = self._run_doctor_with_config(
+            clean_cfg,
+            strict=True,
+            env={"NOUS_ALLOW_PAID": "1"},
+        )
+        self.assertFalse(nous_paid_report["strict_ok"])
+
+        metered_cfg = {
+            "schema_version": 3,
+            "advisors": [
+                {"name": "bad_slug", "billing": "free_tier", "model": "openrouter/foo", "enabled": True, "binary_path": sys.executable},
+            ],
+        }
+        metered_report = self._run_doctor_with_config(metered_cfg, strict=True)
+        self.assertFalse(metered_report["strict_ok"])
 
     def test_cmd_doctor_strict_exits_1_on_violation(self):
         fake_report = {
@@ -410,6 +456,50 @@ class TestTriadOwnedProfiles(unittest.TestCase):
                 repos=[],
             )
             self.assertEqual(synced["profiles"]["component"], "profiles")
+
+    def test_profiles_symlink_fail_closed_advisor_scoping_and_check_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "profiles"
+            kimi_dir = root / "kimi"
+            claude_mcp = root / "claude" / "empty-mcp.json"
+
+            orig_is_symlink = Path.is_symlink
+
+            def fake_symlink_dir(p: Path) -> bool:
+                return True if p == kimi_dir else orig_is_symlink(p)
+
+            with patch.object(Path, "is_symlink", fake_symlink_dir):
+                res_dir = sync_profiles(dry_run=True, root=root)
+            self.assertTrue(res_dir["has_error"])
+            self.assertEqual(res_dir["status"], "error")
+
+            def fake_symlink_file(p: Path) -> bool:
+                return True if p == claude_mcp else orig_is_symlink(p)
+
+            with patch.object(Path, "is_symlink", fake_symlink_file):
+                res_file = sync_profiles(dry_run=False, root=root)
+            self.assertTrue(res_file["has_error"])
+            self.assertEqual(res_file["status"], "error")
+
+            scoped = sync_profiles(dry_run=False, advisors=["kimi"], root=root)
+            self.assertEqual(scoped["status"], "synchronized")
+            self.assertTrue((root / "kimi" / "kimi-fast.yaml").exists())
+            self.assertFalse((root / "claude").exists())
+
+            state = Path(td) / "state_json"
+            buf = io.StringIO()
+            with patch.dict(os.environ, {"TRIAD_STATE_DIR": str(state)}), \
+                 redirect_stdout(buf), \
+                 self.assertRaises(SystemExit) as ctx:
+                cmd_profiles(SimpleNamespace(apply=False, check=True, dry_run=False, json=True, advisor=None))
+            self.assertEqual(ctx.exception.code, 2)
+            parsed = json.loads(buf.getvalue())
+            self.assertTrue(parsed["has_drift"])
+
+    def test_guard_is_sh0_protected(self):
+        protected = Path(__file__).resolve().parents[1] / "protected_paths.txt"
+        lines = [line.strip() for line in protected.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
+        self.assertIn("triad/guard.py", lines)
 
 
 if __name__ == "__main__":

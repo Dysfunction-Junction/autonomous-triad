@@ -46,7 +46,6 @@ GLOBAL_DENY_BASE_URLS: Tuple[str, ...] = (
 
 GLOBAL_DENY_ENV: Tuple[str, ...] = GLOBAL_DENY_API_KEYS + GLOBAL_DENY_BASE_URLS
 _BASE_URL_UPPER: FrozenSet[str] = frozenset(k.upper() for k in GLOBAL_DENY_BASE_URLS)
-_GLOBAL_API_KEYS_UPPER: FrozenSet[str] = frozenset(k.upper() for k in GLOBAL_DENY_API_KEYS)
 
 METERED_MODEL_PREFIXES: Tuple[str, ...] = ("openrouter/", "featherless/")
 _TRUTHY: FrozenSet[str] = frozenset({"1", "true", "yes", "on"})
@@ -257,7 +256,7 @@ def _exempt_api_keys(advisor: Mapping[str, Any], source_env: Mapping[str, str]) 
             return own_keys
     if name in _DEFAULT_ADVISOR_API_KEYS:
         return set(_DEFAULT_ADVISOR_API_KEYS[name])
-    return set(_GLOBAL_API_KEYS_UPPER)
+    return set()
 
 
 def strip_metered_env(

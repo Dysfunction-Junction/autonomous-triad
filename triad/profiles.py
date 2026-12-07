@@ -249,7 +249,16 @@ def _inspect_advisor_profile(
     spec: Dict[str, Any],
     target_root: Path,
 ) -> Dict[str, Any]:
-    adv_dir = profile_path(adv, root=target_root)
+    try:
+        adv_dir = profile_path(adv, root=target_root)
+    except ValueError as exc:
+        return {
+            "advisor": adv,
+            "dir": str(target_root / adv),
+            "drifted": [],
+            "conflicts": [str(exc)],
+            "backup_sources": [],
+        }
     drifted: List[Dict[str, str]] = []
     conflicts: List[str] = []
     backup_sources: List[Path] = []
@@ -281,7 +290,7 @@ def _apply_advisor_profile(adv: str, spec: Dict[str, Any], target_root: Path) ->
         try:
             target_dir = profile_path(adv, rel_dir, root=target_root)
             target_dir.mkdir(parents=True, exist_ok=True)
-            for child in list(target_dir.iterdir()):
+            for child in sorted(target_dir.iterdir()):
                 if child.is_dir() and not child.is_symlink():
                     shutil.rmtree(str(child))
                 else:
