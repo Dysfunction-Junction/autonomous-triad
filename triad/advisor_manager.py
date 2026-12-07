@@ -12,6 +12,7 @@ Config-driven management and dynamic query routing for advisory models:
 # Links: triad/advisors.json, triad/circuit.py, triad/triad_engine.py
 # Queries: "which advisor runs for this task", "how does the cascade order work", "what happens when an advisor is unhealthy", "how is a free tier preferred"
 
+import copy
 import sys
 import os
 import re
@@ -32,8 +33,8 @@ try:
         is_port_open, strip_diff_bloat, is_approved_verdict,
     )
     from triad.paths import (
-        expand_path, PORT_OLLAMA, CLAUDE_PATH, CODEX_PATH, HERMES_PATH, OLLAMA_PATH,
-        AGY_PATH, LLAMA_SERVER_PATH, local_backend, local_llm_port, llama_cpp_url,
+        expand_path, PORT_OLLAMA, get_connector_path,
+        local_backend, local_llm_port, llama_cpp_url,
         exceeds_context_budget, state_dir, write_state_file,
     )
     from triad.circuit import (
@@ -46,8 +47,8 @@ except ImportError:  # flat install (~/.agents/triad) without the package prefix
         is_port_open, strip_diff_bloat, is_approved_verdict,
     )
     from paths import (
-        expand_path, PORT_OLLAMA, CLAUDE_PATH, CODEX_PATH, HERMES_PATH, OLLAMA_PATH,
-        AGY_PATH, LLAMA_SERVER_PATH, local_backend, local_llm_port, llama_cpp_url,
+        expand_path, PORT_OLLAMA, get_connector_path,
+        local_backend, local_llm_port, llama_cpp_url,
         exceeds_context_budget, state_dir, write_state_file,
     )
     from circuit import (
@@ -210,9 +211,11 @@ def _resolve_readiness_port(advisor: Dict[str, Any]) -> Optional[int]:
 
 def advisor_is_ready(advisor: Dict[str, Any]) -> Tuple[bool, str]:
     """
-    Cheap preflight: skip advisors whose local daemon is down or whose binary
-    cannot be resolved,     instead of burning the full subprocess timeout.
+    Cheap preflight: skip disabled advisors or those whose local daemon is down
+    or whose binary cannot be resolved, instead of burning the full subprocess timeout.
     """
+    if not advisor.get("enabled", True):
+        return False, "disabled"
     advisor = effective_advisor(advisor)
     port = _resolve_readiness_port(advisor)
     if port is not None and not is_port_open("127.0.0.1", port, timeout=0.2):
@@ -376,9 +379,38 @@ def _index_base_advisors(advisors: List[Any]) -> Tuple[Dict[str, str], Dict[str,
     return alias_to_canon, index_by_canon
 
 
+_CONFIG_CACHE: Dict[Any, Dict[str, Any]] = {}
+
+
+def clear_config_cache() -> None:
+    """Clear the mtime-keyed advisor config cache."""
+    _CONFIG_CACHE.clear()
+
+
+def _stat_sig(p: Path) -> Optional[Tuple[str, int, int]]:
+    try:
+        st = p.stat()
+        return (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay: bool = True) -> Dict[str, Any]:
-    """Load advisor configuration JSON from disk, merging local overlay if present."""
+    """Load advisor configuration JSON from disk with mtime/size-keyed lazy caching."""
     path = Path(config_path).resolve() if config_path else DEFAULT_CONFIG_PATH
+    no_overlay = os.environ.get("TRIAD_NO_OVERLAY", "")
+    use_overlay = include_overlay and no_overlay != "1"
+    overlay_candidates = [
+        state_dir() / _ADVISORS_LOCAL_FILENAME,
+        Path.home() / _AGENTS_DIRNAME / "triad" / _ADVISORS_LOCAL_FILENAME,
+        Path.home() / _AGENTS_DIRNAME / _ADVISORS_LOCAL_FILENAME,
+    ] if use_overlay else []
+    overlay_sigs = tuple(_stat_sig(c) for c in overlay_candidates)
+    cache_key = (str(path), _stat_sig(path), use_overlay, str(state_dir()) if use_overlay else "", overlay_sigs)
+    cached = _CONFIG_CACHE.get(cache_key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+
     if not path.exists():
         data: Dict[str, Any] = {"advisors": []}
     else:
@@ -389,14 +421,10 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
         raise ValueError(f"Invalid advisor configuration JSON in {path}: expected root object")
     data["advisors"] = _adv_list(data)
 
-    if not include_overlay or os.environ.get("TRIAD_NO_OVERLAY") == "1":
+    if not use_overlay:
+        _CONFIG_CACHE[cache_key] = copy.deepcopy(data)
         return data
 
-    overlay_candidates = [
-        state_dir() / _ADVISORS_LOCAL_FILENAME,
-        Path.home() / _AGENTS_DIRNAME / "triad" / _ADVISORS_LOCAL_FILENAME,
-        Path.home() / _AGENTS_DIRNAME / _ADVISORS_LOCAL_FILENAME,
-    ]
     alias_to_canon, index_by_canon = _index_base_advisors(data["advisors"])
 
     for o in dict.fromkeys(c.resolve() for c in overlay_candidates if c.exists()):
@@ -407,6 +435,7 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
         except (OSError, ValueError):
             continue
         _merge_overlay_entries(data, o_data, alias_to_canon, index_by_canon)
+    _CONFIG_CACHE[cache_key] = copy.deepcopy(data)
     return data
 
 
@@ -416,6 +445,7 @@ def save_config(config_data: Dict[str, Any], config_path: Optional[Union[str, Pa
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(config_data, f, indent=2)
+    clear_config_cache()
 
 
 def get_advisors(
@@ -526,14 +556,14 @@ def resolve_binary(binary_path: str, fallback_binary: Optional[str] = None, advi
       4. fallback_binary
     """
     name = (advisor_name or "").lower()
-    canonical_map = {
-        "claude": CLAUDE_PATH,
-        "codex": CODEX_PATH,
-        "ollama": OLLAMA_PATH,
-        "llama": LLAMA_SERVER_PATH,
-        "llama-server": LLAMA_SERVER_PATH,
-        "antigravity": AGY_PATH,
-        "hermes": HERMES_PATH,
+    canonical_key_map = {
+        "claude": "CLAUDE_PATH",
+        "codex": "CODEX_PATH",
+        "ollama": "OLLAMA_PATH",
+        "llama": "LLAMA_SERVER_PATH",
+        "llama-server": "LLAMA_SERVER_PATH",
+        "antigravity": "AGY_PATH",
+        "hermes": "HERMES_PATH",
     }
 
     res_env = _resolve_env_binary_override(name)
@@ -543,10 +573,11 @@ def resolve_binary(binary_path: str, fallback_binary: Optional[str] = None, advi
         res_cfg = _resolve_one(binary_path)
         if res_cfg:
             return res_cfg
-    if name in canonical_map:
+    if name in canonical_key_map:
         try:
-            if canonical_map[name].exists():
-                return str(canonical_map[name])
+            p = get_connector_path(canonical_key_map[name])
+            if p.exists():
+                return str(p)
         except OSError:
             pass
     if fallback_binary:

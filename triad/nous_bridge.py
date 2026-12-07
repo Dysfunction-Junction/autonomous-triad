@@ -206,17 +206,37 @@ def partition_by_cooldown(models: List[str]) -> Tuple[List[str], List[str]]:
     return fresh, cooling
 
 
+def is_free_nous_model(model: str) -> bool:
+    """Return True if *model* is an explicit ``:free`` Nous Portal slug."""
+    return bool(model) and str(model).strip().endswith(":free")
+
+
+def nous_paid_allowed() -> bool:
+    """Return True only when the owner explicitly sets NOUS_ALLOW_PAID=1."""
+    return os.environ.get("NOUS_ALLOW_PAID", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def validate_nous_model_pin(model: str) -> str:
+    """Refuse non-``:free`` Nous model pins unless NOUS_ALLOW_PAID=1."""
+    cleaned = str(model or "").strip()
+    if cleaned and not is_free_nous_model(cleaned) and not nous_paid_allowed():
+        raise ValueError(f"Refusing non-free Nous model pin {cleaned!r}; set NOUS_ALLOW_PAID=1 to override")
+    return cleaned
+
+
 def _select_nous_models(model: Optional[str], task_category: str) -> List[str]:
     cascade = TASK_MODEL_CASCADES.get(task_category, TASK_MODEL_CASCADES["general"])
     models_to_try: List[str] = []
     pinned: List[str] = []
     if model:
-        models_to_try.append(model)
-        pinned.append(model)
+        validated = validate_nous_model_pin(model)
+        models_to_try.append(validated)
+        pinned.append(validated)
     env_model = os.environ.get("NOUS_MODEL")
     if env_model and env_model not in models_to_try:
-        models_to_try.append(env_model)
-        pinned.append(env_model)
+        validated_env = validate_nous_model_pin(env_model)
+        models_to_try.append(validated_env)
+        pinned.append(validated_env)
     for m in cascade:
         if m not in models_to_try:
             models_to_try.append(m)
@@ -360,7 +380,10 @@ def query_nous(
     prompt = sanitize_egress(prompt)
 
     task_category = detect_task_category(prompt, mode=mode, task=task)
-    models_to_try = _select_nous_models(model, task_category)
+    try:
+        models_to_try = _select_nous_models(model, task_category)
+    except ValueError as exc:
+        return False, f"Error: {exc}", model or os.environ.get("NOUS_MODEL") or "", False
 
     last_error = ""
     attempted_count = 0

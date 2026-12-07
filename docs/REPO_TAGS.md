@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `docs/zero-payg-router-proposal` · commit `97627d8` · 114 tracked files.
+> Source: `git ls-files` · branch `phase0/repo-health-and-lazy-connectors` · commit `5c7c4a7` · 114 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 108 / 114 files carry a tag header (94.7%). 6 untagged.
+**Coverage:** 110 / 114 files carry a tag header (96.5%). 4 untagged.
 
 ## How to read this
 
@@ -36,6 +36,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `bin/triad.ps1` | `cli`<br>`engine`<br>`ops-runbook` | `triad/triad_engine.py`<br>`triad/paths.py` |
 | `docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/repo-tags.mjs` |
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `triad/triad_engine.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
+| `docs/archive/GC_F9_RETIRED_METRICS.md` | `ops-runbook`<br>`tooling` | `triad/cli/doctor.py` |
 | `docs/BLUEPRINT.md` | `advisor`<br>`review`<br>`failover`<br>`cost` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` |
 | `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `verification`<br>`triage` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` |
@@ -89,6 +90,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/decision_log.py` | `ledger`<br>`ops-runbook` | `AGENTS.md`<br>`triad/claims.py` |
 | `triad/docker_runner.py` | `docker`<br>`verification` | `triad/morphogenetic.py`<br>`triad/bench/docker_harness.py` |
 | `triad/egress.py` | `egress`<br>`protocol-contract` | `triad/advisor_manager.py`<br>`triad/nous_bridge.py` |
+| `triad/gc.py` | `worktree`<br>`tooling` | `triad/worktree.py` |
 | `triad/intent_engine.py` | `intent`<br>`routing`<br>`review` | `triad/cli/review.py`<br>`triad/triad_engine.py`<br>`docs/ARCHITECTURE.md` |
 | `triad/morpho.py` | `morphogenetic`<br>`patching`<br>`verification` | `triad/morphogenetic.py`<br>`triad/docker_runner.py` |
 | `triad/morphogenetic.py` | `morphogenetic`<br>`patching`<br>`verification` | `triad/docker_runner.py`<br>`triad/worktree.py` |
@@ -157,7 +159,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `morphogenetic` | 6 | [tags/morphogenetic.md](tags/morphogenetic.md) |
 | `notify` | 3 | [tags/notify.md](tags/notify.md) |
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
-| `ops-runbook` | 30 | [tags/ops-runbook.md](tags/ops-runbook.md) |
+| `ops-runbook` | 31 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 6 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 15 | [tags/review.md](tags/review.md) |
@@ -166,10 +168,10 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 9 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 26 | [tags/test-fixture.md](tags/test-fixture.md) |
-| `tooling` | 18 | [tags/tooling.md](tags/tooling.md) |
+| `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
 | `verification` | 27 | [tags/verification.md](tags/verification.md) |
-| `worktree` | 6 | [tags/worktree.md](tags/worktree.md) |
+| `worktree` | 7 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog
 
@@ -179,6 +181,4 @@ Untagged files per area, largest first. Tag the areas you actually query.
 | --- | --- |
 | `triad/tests` | 2 |
 | `docs` | 1 |
-| `triad/gc.py` | 1 |
-| `triad/metrics.py` | 1 |
 | `triad/protected_paths.txt` | 1 |

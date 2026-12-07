@@ -13,7 +13,7 @@ from typing import Any, Dict, List
 
 try:
     from triad.paths import (
-        CLAUDE_PATH, CODEX_PATH, AGY_PATH, HERMES_PATH, CODEX_AUTH,
+        get_connector_path,
         PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
         PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
         PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
@@ -23,7 +23,7 @@ try:
     from triad.advisor_manager import query_configured_advisor, get_advisors, advisor_is_ready
 except ImportError:
     from paths import (
-        CLAUDE_PATH, CODEX_PATH, AGY_PATH, HERMES_PATH, CODEX_AUTH,
+        get_connector_path,
         PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
         PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
         PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
@@ -106,11 +106,13 @@ def _decode_codex_auth(auth_path: Path) -> Dict[str, Any]:
 
 def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claude_probe_timeout: int) -> Dict[str, Any]:
     claude_cfg = by_name.get("claude", {})
-    claude_ready, _ = advisor_is_ready(claude_cfg) if claude_cfg else (False, "")
+    claude_enabled = bool(claude_cfg.get("enabled", False))
+    claude_path = get_connector_path("CLAUDE_PATH")
+    claude_ready, _ = advisor_is_ready(claude_cfg) if (claude_cfg and claude_enabled) else (False, "")
     claude = {
-        "binary": str(claude_cfg.get("binary_path") or CLAUDE_PATH),
-        "present": claude_ready or CLAUDE_PATH.exists(),
-        "enabled": bool(claude_cfg.get("enabled", False)),
+        "binary": str(claude_cfg.get("binary_path") or claude_path),
+        "present": claude_ready or claude_path.exists(),
+        "enabled": claude_enabled,
         "probe": "skipped",
         "probe_detail": "",
     }
@@ -131,14 +133,20 @@ def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claud
 
 def _collect_codex_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
     codex_cfg = by_name.get("codex", {})
-    codex_ready, _ = advisor_is_ready(codex_cfg) if codex_cfg else (False, "")
+    codex_enabled = bool(codex_cfg.get("enabled", False))
+    codex_path = get_connector_path("CODEX_PATH")
+    codex_auth = get_connector_path("CODEX_AUTH")
+    codex_ready, _ = advisor_is_ready(codex_cfg) if (codex_cfg and codex_enabled) else (False, "")
     codex = {
-        "binary": str(codex_cfg.get("binary_path") or CODEX_PATH),
-        "present": codex_ready or CODEX_PATH.exists(),
-        "enabled": bool(codex_cfg.get("enabled", False)),
-        "auth_file": str(CODEX_AUTH),
+        "binary": str(codex_cfg.get("binary_path") or codex_path),
+        "present": codex_ready or codex_path.exists(),
+        "enabled": codex_enabled,
+        "auth_file": str(codex_auth),
     }
-    codex.update(_decode_codex_auth(CODEX_AUTH))
+    if codex_enabled:
+        codex.update(_decode_codex_auth(codex_auth))
+    else:
+        codex.update({"status": "disabled", "plan": None, "active_until": None, "refreshable": False, "has_refresh_token": False})
     codex["has_api_key"] = bool(
         os.environ.get("OPENAI_API_KEY", "").strip()
         or os.environ.get("CODEX_API_KEY", "").strip()
@@ -149,24 +157,27 @@ def _collect_codex_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _collect_hermes_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
+    nous_cfg = by_name.get("nous", {})
+    nous_enabled = bool(nous_cfg.get("enabled", False))
     nous_authed = False
     general_cascade: List[str] = []
     nous_error = ""
-    try:
+    if nous_enabled:
         try:
-            from triad.nous_bridge import get_nous_token, TASK_MODEL_CASCADES
-        except ImportError:
-            from nous_bridge import get_nous_token, TASK_MODEL_CASCADES
-        nous_authed = bool(get_nous_token())
-        general_cascade = list(TASK_MODEL_CASCADES.get("general", []))
-    except Exception as e:
-        nous_error = str(e)
-    nous_cfg = by_name.get("nous", {})
+            try:
+                from triad.nous_bridge import get_nous_token, TASK_MODEL_CASCADES
+            except ImportError:
+                from nous_bridge import get_nous_token, TASK_MODEL_CASCADES
+            nous_authed = bool(get_nous_token())
+            general_cascade = list(TASK_MODEL_CASCADES.get("general", []))
+        except Exception as e:
+            nous_error = str(e)
+    hermes_path = get_connector_path("HERMES_PATH")
     return {
-        "binary": str(HERMES_PATH),
-        "present": HERMES_PATH.exists(),
+        "binary": str(hermes_path),
+        "present": hermes_path.exists(),
         "nous_authed": nous_authed,
-        "nous_enabled": bool(nous_cfg.get("enabled", False)),
+        "nous_enabled": nous_enabled,
         "nous_priority": nous_cfg.get("priority"),
         "nous_lead_model": general_cascade[0] if general_cascade else None,
         "nous_error": nous_error,
@@ -184,7 +195,7 @@ def _advisor_is_usable(adv: Dict[str, Any], open_circuits: set, claude: Dict[str
         return False
     if name == "claude" and claude["probe"] in ("error", "limit", "missing"):
         return False
-    if name == "codex" and codex["status"] in ("expired", "missing") and not codex["has_api_key"]:
+    if name == "codex" and codex["status"] in ("expired", "missing", "disabled"):
         return False
     if name == "nous" and not hermes["nous_authed"]:
         return False
@@ -193,15 +204,20 @@ def _advisor_is_usable(adv: Dict[str, Any], open_circuits: set, claude: Dict[str
 
 def _collect_codex_warnings(codex: Dict[str, Any]) -> List[str]:
     """Collect Codex authentication/subscription warnings."""
-    if not (codex["enabled"] and not codex["has_api_key"]):
+    if not codex["enabled"]:
         return []
+    warnings: List[str] = []
+    if codex.get("has_api_key"):
+        warnings.append(
+            "Metered OPENAI_API_KEY or CODEX_API_KEY is set; unset it so Codex uses your $0 ChatGPT subscription instead of pay-as-you-go billing."
+        )
     if codex["status"] == "expired":
-        return [f"Codex ChatGPT subscription appears expired (active until {codex['active_until']})."]
-    if codex["status"] == "missing":
-        return [f"Codex auth cache not found at {CODEX_AUTH}; run 'codex login' or set OPENAI_API_KEY."]
-    if codex["status"] == "unknown":
-        return ["Codex authentication is unverified; operating with session cache."]
-    return []
+        warnings.append(f"Codex ChatGPT subscription appears expired (active until {codex['active_until']}).")
+    elif codex["status"] == "missing":
+        warnings.append(f"Codex auth cache not found at {codex['auth_file']}; run 'codex login'.")
+    elif codex["status"] == "unknown":
+        warnings.append("Codex authentication is unverified; operating with session cache.")
+    return warnings
 
 
 def _collect_doctor_warnings(claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any], circuits: Dict[str, Any]) -> List[str]:
@@ -228,7 +244,8 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
     """
     advisors = get_advisors()
     by_name = {a.get("name"): a for a in advisors}
-    agy = {"binary": str(AGY_PATH), "present": AGY_PATH.exists()}
+    agy_path = get_connector_path("AGY_PATH")
+    agy = {"binary": str(agy_path), "present": agy_path.exists()}
     claude = _collect_claude_section(by_name, probe_advisors, claude_probe_timeout)
     codex = _collect_codex_section(by_name)
     hermes = _collect_hermes_section(by_name)
@@ -291,7 +308,10 @@ def _render_codex_section(x: Dict[str, Any]) -> None:
     else:
         print(f"    - Plan:         ChatGPT {plan} (active until {until})")
     print("    - Mode:         chatgpt OAuth via WebSockets")
-    print("    - Billing:      $0 extra (Included in ChatGPT subscription)")
+    if x.get("has_api_key"):
+        print("    - Billing:      WARNING — metered API key present (OPENAI_API_KEY/CODEX_API_KEY); unset for $0 ChatGPT subscription")
+    else:
+        print("    - Billing:      $0 extra (Included in ChatGPT subscription)")
     status_label = "REFRESH TOKEN PRESENT (unverified session)" if x["status"] == "refreshable" else x["status"].upper()
     print(f"    - Status:       {status_label} | advisors.json enabled={x['enabled']}")
 

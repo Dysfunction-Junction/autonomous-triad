@@ -7,8 +7,9 @@
 # Matching is case-insensitive (fail closed on Windows case variants).
 # This file lives under packages/triad/triad/, so it protects itself.
 
-# The engine itself and its guardrails.
+# The engine itself and its guardrails (both vendored and standalone layouts).
 packages/triad/triad/
+triad/
 packages/allowlist/
 
 # Safety code: approval, attestation, capabilities, shadow, executors, proposals.

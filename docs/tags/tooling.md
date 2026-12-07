@@ -1,10 +1,11 @@
 # Tag: `tooling`
 
-[← index](../REPO_TAGS.md) · 18 files
+[← index](../REPO_TAGS.md) · 20 files
 
 | File | Links | Queries |
 | --- | --- | --- |
 | `docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/repo-tags.mjs` | `why did we choose this repository indexing stack` |
+| `docs/archive/GC_F9_RETIRED_METRICS.md` | `triad/cli/doctor.py` | `what was GC-F9 retired metrics`<br>`why was triad/metrics.py archived` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` | `what is running for automatic repository indexing` |
 | `docs/REPO_KNOWLEDGE.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `how do I search code by meaning`<br>`how are tags and embeddings updated automatically` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` | `how do repos stay tagged and embedded as I edit` |
@@ -20,5 +21,6 @@
 | `scripts/verify.ps1` | `scripts/install.ps1`<br>`triad/cli/doctor.py` | `how do I check the install is healthy`<br>`what does verify run` |
 | `scripts/watch-repo-knowledge.ps1` | `triad/repo_index.py`<br>`scripts/start-repo-embedding.ps1` | `what runs automatic repository indexing at logon` |
 | `triad/bench/__init__.py` | `triad/bench/run_bench.py` | `what is in the benchmark package` |
+| `triad/gc.py` | `triad/worktree.py` | `how are stale temp artifacts cleaned`<br>`how are dead worktrees pruned` |
 | `triad/repo_index.py` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/setup-repo-knowledge.ps1` | `how do repository edits update local embeddings`<br>`how do I search one repo` |
 | `triad/tests/test_repo_index.py` | `triad/repo_index.py` | `what verifies incremental repository indexing` |

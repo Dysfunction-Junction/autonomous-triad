@@ -14,6 +14,8 @@ For each prompt, pick the agent, the model, and the reasoning effort, using only
 - **Let a builder write code safely.** Builders work in an isolated worktree. A patch is merged only after it passes the gate and a review by a different vendor.
 - **Stop early.** After two real failures on the same task, stop instead of spending more quota.
 - **Measure.** Log every call, with token counts where the CLI reports them.
+- **Specialist cognitive-level routing & Claude quota preservation (owner directive 2026-12-07).** Route every task to the specialist best suited at the right cognitive level; on failure, default off to the next most capable specialist. Do NOT over-favor Claude — preserve Claude's subscription quota by routing routine, mechanical, standard, and large-context work to other capable specialists and reserving Claude for high-value architecture, hard invariants, deep/risky work, and critical reviews.
+- **Lazy-loaded connectors & resource conservation.** Never eagerly probe binaries, read unused auth files, open sockets, parse unused overlays/profiles, or import unused subcommands/integrations at startup.
 
 This document rewrites the 2026-12-06 "Zero-PAYG Multi-Subscription Router & Kimi Optimization" plan and its revised version. The goals are the same. The mechanics change wherever the plan:
 
@@ -34,13 +36,13 @@ This document rewrites the 2026-12-06 "Zero-PAYG Multi-Subscription Router & Kim
 | Two-strike rule | **Keep.** Count task failures only. | The circuit breaker already handles quota and timeout failures (`triad/circuit.py:94-107`). Counting them again would penalize the same failure twice. |
 | Blind cross-vendor review | **Keep.** Build on the existing judging code. | Competition mode already picks a judge from outside the competing pair (`triad/competition.py:204-209`). The bench stops Codex grading its own patch, but by design it lets Claude judge Claude (`triad/bench/run_bench.py:51-59`). |
 | Compact brief (`AGENTS.md`, the last 20 ledger entries, and paths) | **Keep.** Extend `prompt_rewriter`. | `rewrite_prompt` exists but reads no repository files (`triad/prompt_rewriter.py:404`). |
-| A `LEDGER.md` committed to each repo | **Change:** an append-only JSONL file under the state dir. | `advisor_calls.jsonl` already exists, but has no token fields (`advisor_manager.py:262`). A committed ledger causes merge conflicts and puts prompt metadata into git history. |
+| A `LEDGER.md` committed to each repo | **Change:** an append-only JSONL file under the state dir, plus optional `triad ledger export`. | `advisor_calls.jsonl` already exists, but has no token fields (`advisor_manager.py:262`). A committed ledger causes merge conflicts. Sibling repos (`bear-house-classic`, `hermes-api`, `cafeteria-menu-manager`) currently require `LEDGER.md` entries in `AGENTS.md`, so Phase 4 adds an opt-in `triad ledger export` formatter. |
 | `triad dispatch` and `triad efficiency` | **Keep.** Dispatch must go through the worktree, the gate, and `--apply-verified`. | Unverified builder output must never touch the main tree. |
-| Statusline | **Optional.** Last phase. | Cosmetic and tool-specific. |
-| Copilot CLI with `--yolo` | **Change:** no auto-approve flags. Add Copilot only after its overage budget is set to $0. | Since 2026-06-01, Copilot bills CLI use in token-based AI Credits ([§5.10](#510-onboarding-new-clis)). |
+| Statusline | **Drop.** | Skipped per owner decision (2026-12-07). |
+| Copilot CLI with `--yolo` | **Drop.** | Dropped completely per owner decision (2026-12-07): since 2026-06-01, Copilot bills CLI use in token-based AI Credits ([§5.10](#510-onboarding-new-clis)). |
 | Muse `--disable-reminders` | **Keep**, gated on the capability probe. | The "38.8% reminder tax" figure is unmeasured ([§8](#8-unverified-claims-register)). |
 | FreeTheAI provider | **Drop** from the defaults. | The operator and terms are unknown. Even sanitized code would still leave the machine. |
-| Abliterated model lane and Kaggle/Colab GPU tunnel | **Drop.** The revised plan already removed it. | A remote tunnel breaks the loopback-only rule for local model URLs (`triad/paths.py:169-179`). It also depends on third-party notebook terms. |
+| Abliterated model lane and Kaggle/Colab GPU tunnel | **Drop.** | Remote tunnels break the loopback-only rule (`triad/paths.py:169-179`); both remote tunnels and the local 8B abliterated lane are out of Triad router scope for now (owner decision 2026-12-07). |
 | Disable the global Vercel plugin, lower Claude's `autoCompactWindow`, change Muse's default effort | **Drop.** | These are the owner's global preferences, not router behavior. |
 | "$0.00 forever" and the cache-hit percentages | **Drop.** | Free tiers and plans change, and Copilot's billing did on 2026-06-01. The percentages can't be reproduced from this repo. |
 
@@ -103,12 +105,18 @@ Each advisor gets new optional fields. Existing v2 files keep working.
 {
   "name": "codex",
   "vendor": "openai",                   // model provider, used for blind review
-  "billing": "subscription",            // subscription | allowance_metered | free_tier | local
+  "billing": "subscription",            // subscription | free_tier | local
   "roles": ["advisor", "reviewer"],     // add "builder" only after the Phase 3 checks pass
+  "lazy_load": true,                    // default: do not resolve binaries/auth/probes until selected
   "deny_env": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  "role_overrides": {
+    "builder": {
+      "execution_flags": ["exec", "--ephemeral", "-s", "workspace-write", "-C", "{worktree_dir}"]
+    }
+  },
   "lanes": {
-    "standard": { "model": null, "effort": "medium" },
-    "hard":     { "model": null, "effort": "high" }
+    "coding":    { "model": null, "effort": "medium" },
+    "reasoning": { "model": null, "effort": "high" }
   },
   "capability_probe": { "args": ["--help"], "ttl_hours": 24 }
 }
@@ -117,12 +125,13 @@ Each advisor gets new optional fields. Existing v2 files keep working.
 | Field | Meaning |
 | :--- | :--- |
 | `vendor` | Who serves the model. A reviewer's vendor must differ from the builder's. |
-| `billing` | One of:<br>• `subscription`: a flat-rate plan with usage limits.<br>• `allowance_metered`: an included allowance, then pay per use (Copilot).<br>• `free_tier`: free models only (Nous `:free`).<br>• `local`: llama.cpp or Ollama.<br>An advisor with any other value, or none, is never dispatched as a builder or reviewer. |
-| `roles` | • `advisor`: today's behavior.<br>• `builder`: may write inside a worktree.<br>• `reviewer`: read-only. |
-| `lanes` | Model and effort per lane. `model: null` means the CLI's own default. A slug is used only after the probe confirms it. |
+| `billing` | One of:<br>• `subscription`: a flat-rate plan with usage limits (`claude`, `codex`, `antigravity`, `grok`).<br>• `free_tier`: free models only (`nous`).<br>• `local`: llama.cpp or Ollama (`llama`).<br>Missing or unknown `billing` **warns for one release, then fails closed** (owner decision 2026-12-07). |
+| `roles` | • `advisor`: today's behavior.<br>• `builder`: may write inside a worktree (requires `role_overrides.builder` or explicit builder flags, because existing `execution_flags` are hardcoded read-only/toolless).<br>• `reviewer`: read-only. |
+| `lazy_load` | Default `true`. Disabled or unselected connectors never resolve binaries, parse auth files, open sockets, or run probes. |
+| `role_overrides` | Per-role overrides (e.g. `builder.execution_flags` with `{worktree_dir}`), keeping advisor defaults read-only (`claude --tools=`, `codex -s read-only -C {triad_dir}`, `grok --permission-mode plan`). |
+| `lanes` | Model and effort per canonical lane. `model: null` means the CLI's own default. A slug is used only after the probe confirms it. |
 | `deny_env` | Extra variables to remove before spawning, on top of the global list in §5.2. |
 | `capability_probe` | How to confirm that the CLI accepts the flags Triad will pass. Results are cached in the state dir. |
-| `zero_payg_attested` | For `allowance_metered` advisors only. The date the owner confirmed that the overage budget is $0. |
 
 The tracked defaults stay generic. The plan's per-lane slugs go in the owner's `advisors.local.json`.
 
@@ -130,23 +139,21 @@ The tracked defaults stay generic. The plan's per-lane slugs go in the owner's `
 
 These rules are enforced in `_build_advisor_env` (`advisor_manager.py:759-773`) and when a route is selected:
 
-1. **Strip metered keys by default.** Remove these from every child process, plus each advisor's `deny_env`:
-   - `OPENAI_API_KEY`
-   - `CODEX_API_KEY`
+1. **Strip metered keys and base-URL overrides by default.** Remove these from every child process, plus each advisor's `deny_env`:
+   - `OPENAI_API_KEY`, `CODEX_API_KEY`
    - `ANTHROPIC_API_KEY`
    - `XAI_API_KEY`
-   - `OPENROUTER_API_KEY`
-   - `FEATHERLESS_API_KEY`
-   - `GEMINI_API_KEY`
-   - `GOOGLE_API_KEY`
+   - `OPENROUTER_API_KEY`, `FEATHERLESS_API_KEY`
+   - `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_API_KEY`
+   - `MOONSHOT_API_KEY`, `KIMI_API_KEY`, `MUSE_API_KEY`
+   - Base-URL overrides: `OPENAI_BASE_URL`, `OPENAI_API_BASE`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL` (prevents silent redirection of subscription CLIs to metered proxies even when keys are stripped).
 
    This extends the existing Grok rule, and its owner override `TRIAD_GROK_ALLOW_API_KEY`, to every advisor. Whether a CLI prefers an inherited key over its subscription login depends on the CLI. Stripping the keys makes that irrelevant. Keys that a $0 route needs stay. For example, Nous free models use `NOUS_API_KEY` (`nous_bridge.py:159`).
 2. **Refuse metered providers in routes.**
    - Reject model slugs that start with `openrouter/` or `featherless/`.
-   - Reject any builder or reviewer whose `billing` is missing or unknown.
-3. **Free means `:free`.** Nous dispatch accepts only `:free` slugs unless the owner overrides it (fix 0.9).
-4. **Allowance-metered advisors need an attestation.** Copilot-style advisors stay disabled until `zero_payg_attested` is set. `doctor` warns when the attestation is more than 30 days old.
-5. **`triad doctor --strict`.** It exits non-zero if any enabled advisor has unknown billing, if a metered key would reach a child process, or if an attestation is missing.
+   - Missing or unknown `billing` on a builder or reviewer **warns for one release, then fails closed** in the following release (owner decision 2026-12-07).
+3. **Free means `:free`.** Nous dispatch accepts only `:free` slugs unless the owner overrides it (fix 0.9, implemented in Phase 0).
+4. **`triad doctor --strict`.** Exits non-zero if any enabled advisor has unknown billing (after the one-release warning window) or if a metered key or base-URL override would reach a child process.
 
 ### 5.3 Triad-owned profiles
 
@@ -157,18 +164,25 @@ These rules are enforced in `_build_advisor_env` (`advisor_manager.py:759-773`) 
 
 This covers the plan's `kimi-fast`, `kimi-1m-builder`, and `kimi-reviewer` profiles and its empty skills directory, provided the probe confirms `--agent-file` and `--skills-dir`.
 
-### 5.4 Routing: lane, model, effort
+### 5.4 Routing: canonical lanes, specialist preservation, & transport limits
 
-The revised plan's six lanes, mapped onto what exists today:
+Canonical lane names match `advisors.json` (aliases `standard` → `coding`, `hard_reasoning` → `reasoning`, `large_context` → `long_context` are normalized before lookup so `advisors.json` never splits scores):
 
-| Lane | Signals | Today |
+| Canonical lane | Signals | Today |
 | :--- | :--- | :--- |
-| micro | Formatting, commit messages, docstrings | The `micro` task: local llama first, then Nous free |
-| mechanical | Renames, boilerplate, simple tests | No equivalent. Falls into `general`. |
-| standard | Features, bug fixes with a repro | The `coding` lane |
-| hard reasoning | Race conditions, state machines, a second attempt after a failure | The `reasoning` lane |
-| large context | Estimated input above a set share of the smallest candidate's context window | • `long_context` lane strengths<br>• Competition-mode condensing (`competition.py:53-76`)<br>• The local context-budget check (`paths.py:231`) |
-| deep / risky | Auth, crypto, RLS, migrations, payments | High-stakes keywords force competition mode (`intent_engine.py:66-73`) |
+| `micro` | Formatting, commit messages, docstrings | The `micro` task: local llama first, then Nous free |
+| `mechanical` | Renames, boilerplate, simple tests | No equivalent. Falls into `general`. |
+| `coding` *(alias `standard`)* | Features, bug fixes with a repro | The `coding` lane |
+| `reasoning` *(alias `hard_reasoning`)* | Race conditions, state machines, a second attempt after a failure | The `reasoning` lane |
+| `long_context` *(alias `large_context`)* | Estimated input above a set share of the smallest candidate's context window | • `long_context` lane strengths<br>• Competition-mode condensing (`competition.py:53-76`)<br>• The local context-budget check (`paths.py:231`) |
+| `deep_risky` | Auth, crypto, RLS, migrations, payments | High-stakes keywords force competition mode (`intent_engine.py:66-73`) |
+
+**Specialist preservation & Claude quota rule (owner directive 2026-12-07):**
+- Every specialist handles what it is best at at the appropriate cognitive level; errors default off to the next most capable specialist.
+- Do **not** route `micro`, `mechanical`, `coding`, or `long_context` to Claude by default when capable specialists (`codex`, `antigravity`, `kimi`, `opencode`, `muse`, `llama`, `nous`) are available. Reserve Claude for `deep_risky`, high-stakes `architecture`, hard invariants, and critical reviews.
+
+**Prerequisite transport blocker (`antigravity` on Windows):**
+- `triad/advisors.json:125` currently invokes `antigravity` with `"input_mode": "arg"` (`-p "{prompt}"`), which `advisor_manager.py:741` caps at **30,000 characters (~8.5k tokens)** on Windows. Routing `long_context` (>150k tokens) to `antigravity` requires switching its transport off argv (`stdin` or `--prompt-file`) first.
 
 How today's classifier handles the plan's own test prompts (run on 2026-12-06):
 
@@ -198,10 +212,10 @@ How a route is selected:
 ### 5.5 `triad dispatch`
 
 - Dispatch always runs in an isolated worktree, using the existing `--worktree` path.
-- The builder's output is treated as a patch. It must pass `gate`, and only `--apply-verified` merges it.
-- Builders can write only inside the worktree. Reviewers are read-only, as Codex is today (`-s read-only`).
+- **Windows containment:** A git worktree is **not** a filesystem sandbox on Windows. Builders must run inside Docker isolation (`docker_runner.py`) or CLI-enforced workspace-write sandboxing (`-s workspace-write`, scoped `--allowedTools`) with bounded non-interactive write flags verified by the capability probe. Unrestricted `--yolo` remains banned.
+- **Diff extraction:** Builders edit files inside the isolated worktree; Triad extracts `git diff` from the worktree (rather than expecting raw unified-diff stdout via `apply_patch_text`), runs `gate`, and merges only via `--apply-verified`.
+- Reviewers are read-only, as Codex is today (`-s read-only`).
 - The two-session cap applies to builders too.
-- No auto-approve flags such as `--yolo`. The worktree is the sandbox.
 
 ### 5.6 Two-strike rule
 
@@ -218,7 +232,7 @@ Strikes count task failures, not advisor failures:
 - **Strike 1:** Retry once with higher effort or the next advisor. Include a failure summary of at most 120 lines.
 - **Strike 2:** Stop and spend no more quota. Write a `failed` decision-log entry marked as needing a human.
 - Store strikes in the state dir, keyed by repository and task fingerprint.
-- Share the retry budget with `gate --max-retries` rather than adding a second counter.
+- Keep `gate`'s intra-attempt self-heal (`--max-retries`, default 1) separate from task-level builder strikes so one trivial lint/typecheck self-heal inside `gate` does not consume Strike 1 before the builder retries.
 
 ### 5.7 Blind cross-vendor review
 
@@ -250,44 +264,46 @@ All of it passes through egress sanitization (`egress.py:138`). Log the brief's 
   - `not_metered`.
 - The plan named several token sources. Use each one only after the probe confirms its format:
   - Codex and Claude session JSONL
-  - Copilot usage output
   - Kimi wire logs
   - OpenCode's database
   - Muse `--json`
 - `TRIAD_TELEMETRY=0` still turns logging off.
 - `triad efficiency` summarizes calls, success rate, strikes, cache hits, and tokens, grouped by advisor and lane. It shows money only for `reported` tokens with a known rate.
+- Optional `triad ledger export` formats state-dir JSONL entries for sibling repos (`bear-house-classic`, `hermes-api`, `cafeteria-menu-manager`) whose `AGENTS.md` requires committed `LEDGER.md` entries.
 
 ### 5.10 Onboarding new CLIs
 
-Kimi, OpenCode, Copilot, and Muse join the way `oz` did (`advisors.json:209-217`): registered but disabled, with a `dispatch_status` that names what's missing. Enable one only when all of these are true:
+Kimi, OpenCode, and Muse join the way `oz` did (`advisors.json:209-217`): registered but disabled, starting as read-only reviewers and promoted to builders only after Phase 3 gate/sandbox checks pass. GitHub Copilot CLI is **dropped completely** (token-metered AI Credits since 2026-06-01; owner decision 2026-12-07). Enable a new CLI only when all of these are true:
 
-1. Its binary resolves through `resolve_binary_path`, with a `TRIAD_<NAME>_PATH` override (`paths.py:62`).
+1. Its binary resolves lazily through `resolve_binary_path`, with a `TRIAD_<NAME>_PATH` override (`paths.py:62`).
 2. A bounded, non-interactive invocation has been verified.
-3. Its billing class is recorded. For `allowance_metered`, the owner has capped overage at $0.
+3. Its billing class is recorded (`subscription`, `free_tier`, or `local`).
 4. The capability probe passes, and the slugs and flags are recorded in the overlay.
 5. Its quota and limit messages are captured and added to limit detection.
 6. Unit tests cover it with a fake binary, like the existing advisor tests.
 
-**Copilot billing.** According to GitHub's documentation, read on 2026-12-06:
+### 5.11 Statusline (dropped)
 
-- **Monthly plans.** Since 2026-06-01, monthly Copilot Pro and Pro+ plans bill Copilot CLI usage in GitHub AI Credits. Credits are computed from input, output, and cached tokens. Each plan includes a monthly allowance, and you can pay for more usage.
-- **Annual plans.** Annual Pro and Pro+ plans keep premium-request billing until they expire. GitHub's guidance for these plans is to set premium-request budgets to $0 and enable "Stop usage when budget limit is reached".
+Skipped per owner decision (2026-12-07).
 
-So Copilot is `allowance_metered`, never free. Before enabling it, confirm that the account's additional-usage budget is $0. Check the billing pages again at that point too, because they change.
+### 5.12 Lazy-loaded connectors & resource conservation
 
-### 5.11 Statusline
+All connectors and integrations (`advisors.json` entries, local overlays, binary/file path resolution, auth-cache reads, port/socket probes, capability probes, CLI subcommands, and external bridges) must follow strict lazy loading:
 
-The statusline is optional and comes only after the ledger exists. It reads the ledger and never affects routing.
+1. **Zero eager startup probing:** Importing `triad.paths` or `triad.triad_engine` must perform **0** `shutil.which` calls, **0** `.exists()` checks, **0** socket probes, and **0** eager subcommand imports (`cli.gate`, `cli.doctor`, `cli.hook`, `cli.mesh`, `patching`, `competition`).
+2. **Mtime-cached config:** `load_config()` caches merged `advisors.json` + overlays keyed on `(path, mtime_ns, size)` and returns isolated copies.
+3. **Disabled = untouched:** Connectors with `enabled: false` (or unselected for the current route) never resolve binaries, parse auth files, or probe ports.
+4. **TTL-cached capability probes:** Probe results are cached in `$TRIAD_STATE_DIR` with `ttl_hours` so repeated dispatches do not re-spawn subprocesses.
 
 ## 6. Rollout
 
 | Phase | Scope | Done when |
 | :--- | :--- | :--- |
-| **0. Repo health** | Everything in §4. | • CI is re-enabled and green.<br>• The wheel smoke test passes. |
-| **1. Guard and profiles** | • Schema v3 fields `vendor`, `billing`, and `deny_env`.<br>• Global key stripping.<br>• The Nous `:free` check.<br>• `doctor --strict`.<br>• Profiles with the sync lifecycle. | Tests show that:<br>• No listed key reaches a child process. This extends the Grok test at `triad/tests/test_advisor_manager.py:606-645`.<br>• A paid Nous pin is refused.<br>• `doctor` never suggests an API key.<br>• `profiles --check` exits 2 on drift. |
-| **2. Routing preview** | • The six lanes.<br>• The capability probe and its cache.<br>• `triad dispatch --dry-run`.<br>• New CLIs registered as disabled. | • The §5.4 prompts land in the expected lanes.<br>• When the probe fails, Triad falls back to the CLI default and logs it.<br>• Disabled CLIs are never selected. |
-| **3. Builder dispatch** | • Worktree dispatch.<br>• The gate.<br>• Blind review.<br>• Strikes. | • An unverified patch never reaches the main tree.<br>• A reviewer never shares the builder's vendor.<br>• Strike 2 stops the task and writes a decision-log entry. |
-| **4. Measurement** | • Ledger fields.<br>• `triad efficiency`.<br>• Optional statusline. | • `efficiency` totals match the ledger.<br>• Every token count is labeled with its source. |
+| **0. Repo health** | Everything in §4 (including `0.8` `doctor`/installer zero-PAYG, `0.9` Nous `:free` guard, and lazy connector loading). | • CI is re-enabled and green.<br>• The wheel smoke test passes.<br>• Zero eager connector probing at import time. |
+| **1. Guard and profiles** | • Schema v3 fields `vendor`, `billing`, `role_overrides`, `lazy_load`, and `deny_env`.<br>• Global key + base-URL stripping.<br>• `doctor --strict` (warn-one-release for missing `billing`).<br>• Profiles with the sync lifecycle. | Tests show that:<br>• No listed key or base-URL override reaches a child process.<br>• `doctor --strict` flags unknown `billing`.<br>• `profiles --check` exits 2 on drift. |
+| **2. Routing preview** | • Canonical lanes (`micro`, `mechanical`, `coding`, `reasoning`, `long_context`, `deep_risky`).<br>• Specialist preservation (avoid defaulting routine work to Claude).<br>• Capability probe + cache.<br>• `triad dispatch --dry-run`.<br>• New CLIs (`kimi`, `opencode`, `muse`) registered as disabled. | • The §5.4 prompts land in the expected canonical lanes.<br>• When the probe fails, Triad falls back to the CLI default and logs it.<br>• Disabled CLIs are never selected. |
+| **3. Builder dispatch** | • Worktree dispatch + Windows containment (`docker_runner` or scoped CLI write sandbox).<br>• `git diff` extraction -> `gate` -> `--apply-verified`.<br>• Blind cross-vendor review.<br>• Separate task strikes. | • An unverified patch never reaches the main tree.<br>• A reviewer never shares the builder's vendor.<br>• Strike 2 stops the task and writes a decision-log entry. |
+| **4. Measurement** | • Ledger fields.<br>• `triad efficiency`.<br>• Optional `triad ledger export` for sibling repos. | • `efficiency` totals match the ledger.<br>• Every token count is labeled with its source. |
 
 Each phase lands as its own PR. Before merging, these must all pass:
 
@@ -297,18 +313,19 @@ Each phase lands as its own PR. Before merging, these must all pass:
 - the test suite
 - the tag gate
 
-## 7. Open questions for the owner
+## 7. Ratified Decisions (2026-12-07)
 
-1. Should new CLIs start as reviewers only, or as builders too?
-2. Which billing class should each current advisor get? The proposal:
-   - Claude, Codex, Antigravity, and Grok: `subscription`.
-   - Nous: `free_tier`.
-   - llama: `local`.
-3. Should a missing `billing` field block dispatch immediately, or only warn for one release?
-4. Is Copilot worth including now that its CLI usage is token-metered?
-5. Should `triad/gc.py` and `triad/metrics.py` be kept or deleted?
-6. In the standalone layout, should all of `triad/` be protected from self-healing, or only named files?
-7. Is a statusline wanted at all?
+| # | Question | Ratified Decision |
+| :--- | :--- | :--- |
+| Q1 | New CLI starting role | Start `kimi`, `opencode`, `muse` as read-only reviewers; promote to builders only after Phase 3 gate/sandbox checks. **Standing order:** route each task to the best-suited specialist at the right cognitive level, fail over to the next most capable specialist, and preserve Claude's quota. |
+| Q2 | Existing advisor billing classes | `claude`, `codex`, `antigravity`, `grok` = `subscription`; `nous` = `free_tier`; `llama` = `local`. |
+| Q3 | Missing/unknown `billing` field | Warn for one release, then fail closed in the following release. |
+| Q4 | GitHub Copilot CLI | **Dropped completely** (token-metered AI Credits since 2026-06-01). |
+| Q5 | `triad/gc.py` and `triad/metrics.py` | Archive `triad/metrics.py` to `docs/archive/GC_F9_RETIRED_METRICS.md`; keep and clean `triad/gc.py`. |
+| Q6 | Standalone `protected_paths.txt` scope | Protect all of `triad/` (matching vendored `packages/triad/triad/`). |
+| Q7 | Optional statusline | **Skipped / dropped** from scope. |
+| Q8 | Local-only 8B abliterated lane | Out of Triad router scope for now (standard local `llama-server` lane only). |
+| Q9 | `LEDGER.md` vs state-dir JSONL | State-dir JSONL is authoritative + add optional `triad ledger export` in Phase 4 for sibling repos requiring `LEDGER.md`. |
 
 ## 8. Unverified claims register
 
@@ -319,8 +336,8 @@ These claims come from the plan and weren't reproduced here. Don't treat them as
 | Model slugs:<br>`gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6-luna`,<br>`kimi-code/kimi-for-coding(-highspeed)`, `kimi-code/k3-256k`, `kimi-code/k3.1-pro`,<br>`muse-spark-1.3`, `muse-wonder-1.0`,<br>`gemini-4-{hydrogen,carbon,neon}-*`,<br>`opencode/*-free`, `grok-4.7-build-fast` | The plan's author reports probing them on 2026-12-06. | Capability probe |
 | Flags:<br>`--effort`, `-c model_reasoning_effort=…`, `--agent-file`, `--skills-dir`,<br>`--disable-reminders`, `--contributor-mode`, `--usage-output-file` | The plan's author reports probing them on 2026-12-06. | Capability probe |
 | Nous models `upstage/solar-mini-4-5:free` and `stealth/tinsel-alpha` | • Neither is in the repo's cascade.<br>• The cascade uses `upstage/solar-mini4:free`, `meituan/longcat-2.5:free`, `tencent/hy4-flash:free`, and `stepfun/step-3.7-flash:free` (`nous_bridge.py:43-46`).<br>• `stealth/tinsel-alpha` has no `:free` suffix, so the guard in §5.2 would refuse it. | Query the Nous model list |
-| "38.8% reminder-agent token tax" (Muse) | Unmeasured | Compare reported tokens with and without `--disable-reminders` |
-| "98.9% cache" (Antigravity) and "97.97% cache hit" (OpenCode) | Unmeasured | The share of `cached_tokens` in the ledger |
+| "38.8% reminder-agent token tax" (Muse) | Measured in local CLI logs (396/1,021 calls in 2026-12-06 audit); unreproduced in-repo | Compare reported tokens with and without `--disable-reminders` |
+| "98.9% cache" (Antigravity) and "97.97% cache hit" (OpenCode) | Measured in local CLI logs (98.92% / 97.77% in 2026-12-06 audit); unreproduced in-repo | The share of `cached_tokens` in the ledger |
 | "$0.00 forever" | Can't be guaranteed. Plans change, as Copilot's did on 2026-06-01. | `doctor --strict`, plus re-attesting periodically |
 | MCP stripping cuts a query from ~304k to ~500 tokens | A design estimate repeated in `docs/ARCHITECTURE.md` and `docs/BLUEPRINT.md`. The repo has no measurement. | Measure with a CLI that reports tokens |
 | Bench: 87.5% defect catch, 12.5% false positives | Earlier versions of the README stated this. The repo has no results file. | Re-run `triad bench --suite cases` and commit the results |

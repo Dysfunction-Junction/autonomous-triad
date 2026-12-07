@@ -90,43 +90,76 @@ def resolve_file_path(env_var: str, default: Path) -> Path:
     return default
 
 
-# --- Advisory council binaries ------------------------------------------------
+# --- Advisory council binaries & connector paths (lazy-loaded) ----------------
 _LOCAL_BIN_DIR = HOME / ".local" / "bin"
-CLAUDE_PATH: Path = resolve_binary_path(
-    "TRIAD_CLAUDE_PATH", "claude",
-    _LOCAL_BIN_DIR / "claude.exe",
-    _LOCAL_BIN_DIR / "claude",
-)
-CODEX_PATH: Path = resolve_binary_path(
-    "TRIAD_CODEX_PATH", "codex",
-    LOCAL_APPDATA / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe",
-    _LOCAL_BIN_DIR / "codex",
-)
-AGY_PATH: Path = resolve_binary_path(
-    "TRIAD_AGY_PATH", "agy",
-    LOCAL_APPDATA / "agy" / "bin" / "agy.exe",
-    _LOCAL_BIN_DIR / "agy",
-)
-HERMES_PATH: Path = resolve_binary_path(
-    "TRIAD_HERMES_PATH", "hermes",
-    LOCAL_APPDATA / "hermes" / "bin" / "hermes.exe",
-    _LOCAL_BIN_DIR / "hermes",
-)
-LLAMA_SERVER_PATH: Path = resolve_binary_path(
-    "TRIAD_LLAMA_SERVER_PATH", "llama-server",
-    LOCAL_APPDATA / "llama.cpp" / "llama-server.exe",
-    Path("/usr/local/bin/llama-server"),
-)
-OLLAMA_PATH: Path = resolve_binary_path(
-    "TRIAD_OLLAMA_PATH", "ollama",
-    LOCAL_APPDATA / "Programs" / "Ollama" / "ollama.exe",
-    Path("/usr/local/bin/ollama"),
-)
+_PATH_CACHE: dict[str, Path] = {}
 
-# --- Credentials & helper scripts --------------------------------------------
-CODEX_AUTH: Path = resolve_file_path("TRIAD_CODEX_AUTH", HOME / ".codex" / "auth.json")
-MEM0_SCRIPT: Path = resolve_file_path("TRIAD_MEM0_SCRIPT", HOME / ".agents" / "skills" / "mem0" / "mem0.js")
-ANDROID_RELAY_ENV: Path = resolve_file_path("TRIAD_ANDROID_RELAY_ENV", HOME / "android-relay-env")
+_LAZY_CONNECTOR_RESOLVERS = {
+    "CLAUDE_PATH": lambda: resolve_binary_path(
+        "TRIAD_CLAUDE_PATH", "claude",
+        _LOCAL_BIN_DIR / "claude.exe",
+        _LOCAL_BIN_DIR / "claude",
+    ),
+    "CODEX_PATH": lambda: resolve_binary_path(
+        "TRIAD_CODEX_PATH", "codex",
+        LOCAL_APPDATA / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe",
+        _LOCAL_BIN_DIR / "codex",
+    ),
+    "AGY_PATH": lambda: resolve_binary_path(
+        "TRIAD_AGY_PATH", "agy",
+        LOCAL_APPDATA / "agy" / "bin" / "agy.exe",
+        _LOCAL_BIN_DIR / "agy",
+    ),
+    "HERMES_PATH": lambda: resolve_binary_path(
+        "TRIAD_HERMES_PATH", "hermes",
+        LOCAL_APPDATA / "hermes" / "bin" / "hermes.exe",
+        _LOCAL_BIN_DIR / "hermes",
+    ),
+    "LLAMA_SERVER_PATH": lambda: resolve_binary_path(
+        "TRIAD_LLAMA_SERVER_PATH", "llama-server",
+        LOCAL_APPDATA / "llama.cpp" / "llama-server.exe",
+        Path("/usr/local/bin/llama-server"),
+    ),
+    "OLLAMA_PATH": lambda: resolve_binary_path(
+        "TRIAD_OLLAMA_PATH", "ollama",
+        LOCAL_APPDATA / "Programs" / "Ollama" / "ollama.exe",
+        Path("/usr/local/bin/ollama"),
+    ),
+    "CODEX_AUTH": lambda: resolve_file_path("TRIAD_CODEX_AUTH", HOME / ".codex" / "auth.json"),
+    "MEM0_SCRIPT": lambda: resolve_file_path("TRIAD_MEM0_SCRIPT", HOME / ".agents" / "skills" / "mem0" / "mem0.js"),
+    "ANDROID_RELAY_ENV": lambda: resolve_file_path("TRIAD_ANDROID_RELAY_ENV", HOME / "android-relay-env"),
+    "AGENT_MESH_DIR": lambda: resolve_file_path("TRIAD_AGENT_MESH_DIR", HOME / "projects" / "agent-mesh-mcp"),
+    "AGENT_MESH_SERVER": lambda: resolve_file_path(
+        "TRIAD_AGENT_MESH_SERVER", get_connector_path("AGENT_MESH_DIR") / "dist" / "server.js"
+    ),
+}
+
+
+def get_connector_path(name: str) -> Path:
+    """Lazily resolve and cache a single connector binary or file path by name."""
+    if name in _PATH_CACHE:
+        return _PATH_CACHE[name]
+    resolver = _LAZY_CONNECTOR_RESOLVERS.get(name)
+    if resolver is None:
+        raise KeyError(f"Unknown connector path: {name!r}")
+    resolved = resolver()
+    _PATH_CACHE[name] = resolved
+    return resolved
+
+
+def clear_path_cache() -> None:
+    """Clear the lazy connector path cache (mainly for tests)."""
+    _PATH_CACHE.clear()
+
+
+def __getattr__(name: str) -> Path:
+    if name in _LAZY_CONNECTOR_RESOLVERS:
+        return get_connector_path(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_CONNECTOR_RESOLVERS))
 
 def _safe_int_env(var: str, default: int) -> int:
     try:
@@ -276,15 +309,14 @@ def write_state_file(relative: str) -> Path:
     path = state_dir() / relative
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
-# --- Agent Mesh MCP -----------------------------------------------------------
-AGENT_MESH_DIR: Path = resolve_file_path("TRIAD_AGENT_MESH_DIR", HOME / "projects" / "agent-mesh-mcp")
-AGENT_MESH_SERVER: Path = resolve_file_path("TRIAD_AGENT_MESH_SERVER", AGENT_MESH_DIR / "dist" / "server.js")
+# --- Agent Mesh MCP (lazy-loaded above) ---------------------------------------
 
 __all__ = [
     "HOME", "LOCAL_APPDATA", "TRIAD_DIR", "expand_path", "resolve_binary_path", "resolve_file_path",
-    "CLAUDE_PATH", "CODEX_PATH", "AGY_PATH", "HERMES_PATH", "LLAMA_SERVER_PATH", "OLLAMA_PATH",
-    "CODEX_AUTH", "MEM0_SCRIPT", "ANDROID_RELAY_ENV",
-    "AGENT_MESH_DIR", "AGENT_MESH_SERVER",
+    "get_connector_path", "clear_path_cache",
+    "CLAUDE_PATH", "CODEX_PATH", "AGY_PATH", "HERMES_PATH", "LLAMA_SERVER_PATH", "OLLAMA_PATH",  # noqa: F822
+    "CODEX_AUTH", "MEM0_SCRIPT", "ANDROID_RELAY_ENV",  # noqa: F822
+    "AGENT_MESH_DIR", "AGENT_MESH_SERVER",  # noqa: F822
     "PORT_HERMES_RELAY", "PORT_PIECES_PROXY", "PORT_EXOCORTEX_DAEMON", "PORT_TRIAD_SERVER",
     "PORT_PIECES_OS", "PORT_PIECES_FOR_ALL", "PORT_AGENT_MESH_MCP", "PORT_NEO4J_BOLT",
     "PORT_LLAMA_SERVER", "PORT_OLLAMA",

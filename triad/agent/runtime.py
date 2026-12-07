@@ -227,14 +227,22 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
 
     def _nous_candidate_models(self, decision: RoutingDecision) -> List[str]:
         """Return ordered list of Nous model IDs to attempt for this turn."""
+        try:
+            from triad.agent.router import validate_free_nous_slug
+        except ImportError:
+            from agent.router import validate_free_nous_slug
         if self.model_override:
-            return [self.model_override]
+            return [validate_free_nous_slug(self.model_override)]
+        env_pin = os.environ.get("TRIAD_NOUS_MODEL", "").strip()
+        if env_pin:
+            validate_free_nous_slug(env_pin)
         lead = (
             decision.model_name
             if decision.selected_tier == ModelTier.TIER_2_CLOUD_FREE and decision.model_name
             else DEFAULT_NOUS_MODEL
         )
-        return list(dict.fromkeys([lead] + list(NOUS_MODEL_CASCADE)))
+        candidates = list(dict.fromkeys(([env_pin] if env_pin else []) + [lead] + list(NOUS_MODEL_CASCADE)))
+        return [validate_free_nous_slug(m) for m in candidates]
 
     def _call_tier_cloud_free(
         self,
@@ -257,8 +265,9 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
                     timeout=90,
                 )
                 ptok, ctok = getattr(self, "_last_usage", (0, 0))
+                provider_label = "nous_free" if nous_model.endswith(":free") else "nous_paid_override"
                 self.tracker.record_request(
-                    provider="nous_free",
+                    provider=provider_label,
                     model=nous_model,
                     prompt_tokens=ptok,
                     completion_tokens=ctok,
