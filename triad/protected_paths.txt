@@ -7,8 +7,13 @@
 # Matching is case-insensitive (fail closed on Windows case variants).
 # This file lives under packages/triad/triad/, so it protects itself.
 
-# The engine itself and its guardrails.
+# The engine itself and its guardrails (both vendored and standalone layouts).
 packages/triad/triad/
+triad/triad_engine.py
+triad/morphogenetic.py
+triad/advisor_manager.py
+triad/protected_paths.txt
+triad/ts_verify/
 packages/allowlist/
 
 # Safety code: approval, attestation, capabilities, shadow, executors, proposals.

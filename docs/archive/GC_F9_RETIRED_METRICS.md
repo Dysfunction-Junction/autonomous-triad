@@ -1,4 +1,7 @@
 # GC-F9: Retired metrics
+**Tags:** ops-runbook, tooling
+**Links:** triad/cli/doctor.py
+**Queries:** "what was GC-F9 retired metrics", "why was triad/metrics.py archived"
 
 Purpose: Mark metrics that are no longer tracked and exclude them from reports.
 

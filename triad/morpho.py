@@ -494,8 +494,9 @@ def insert_mutation_row(db_path: Union[str, Path], row: Dict[str, Any]) -> None:
     try:
         conn = sqlite3.connect(str(db_path))
         try:
+            # Column names are static tuple constants; all values are bound with ?
             conn.execute(
-                f"INSERT INTO mutations ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                f"INSERT INTO mutations ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",  # nosec B608
                 [row[c] for c in cols],
             )
             conn.commit()

@@ -14,13 +14,11 @@ Triad is a Python command-line orchestrator for coding work. It sends design que
 
 The goal is zero incremental cost. Triad uses subscriptions, free tiers, and local compute instead of metered API calls.
 
-> **Status, checked 2026-12-06 against `master` @ `97627d8`**
-> - **Version:** `pyproject.toml` says 3.3.0. `triad.__version__`, which `/health` reports, says 3.2.0.
-> - **Tests:** 690 collected.
->   - As a non-root user with Docker available, 689 pass and 1 is skipped. The skipped test needs a signed-in Claude CLI.
->   - As root, 22 tests fail by design, because the Docker sandbox refuses to run as root.
-> - **CI is disabled,** and `ruff`, `bandit`, and `compileall` currently fail. See [Known issues](#known-issues).
-> - **Proposed, not built:** a zero-PAYG multi-subscription router. See [docs/ZERO_PAYG_ROUTER_PROPOSAL.md](docs/ZERO_PAYG_ROUTER_PROPOSAL.md).
+> **Status (Phase 0 complete)**
+> - **Version:** `3.3.0` (unified across `pyproject.toml`, `triad.__version__`, and `/health`).
+> - **CI & Gates:** GitHub Actions CI enabled (`ruff`, `bandit`, `compileall`, wheel build + `triad --help` smoke test, `pytest`, and tag-header gate).
+> - **Lazy-loaded connectors:** `triad.paths` and `triad.triad_engine` defer binary/auth/module resolution until selected; `load_config()` caches by `(path, mtime_ns, size)`.
+> - **Proposed next:** Zero-PAYG multi-subscription router (ratified 2026-12-07). See [docs/ZERO_PAYG_ROUTER_PROPOSAL.md](docs/ZERO_PAYG_ROUTER_PROPOSAL.md).
 
 ## How it works
 

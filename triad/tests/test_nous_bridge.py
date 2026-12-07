@@ -232,6 +232,21 @@ class TestNousBridge(unittest.TestCase):
 
     @patch("triad.nous_bridge.urllib.request.urlopen")
     @patch("triad.nous_bridge.get_nous_token", return_value="dummy_token")
+    def test_paid_model_pin_refused_unless_override_set(self, mock_get_token, mock_urlopen):
+        from triad.nous_bridge import _select_nous_models, query_nous
+        with self.assertRaises(ValueError):
+            _select_nous_models("openai/gpt-4o", "general")
+        ok, msg, _, _ = query_nous("hello", model="openai/gpt-4o")
+        self.assertFalse(ok)
+        self.assertIn("Refusing non-free", msg)
+        mock_urlopen.assert_not_called()
+
+        with patch.dict(os.environ, {"NOUS_ALLOW_PAID": "1"}):
+            models = _select_nous_models("openai/gpt-4o", "general")
+            self.assertEqual(models[0], "openai/gpt-4o")
+
+    @patch("triad.nous_bridge.urllib.request.urlopen")
+    @patch("triad.nous_bridge.get_nous_token", return_value="dummy_token")
     def test_429_sets_retry_after_cooldown(self, mock_get_token, mock_urlopen):
         import triad.nous_bridge as nb
         headers = MagicMock()

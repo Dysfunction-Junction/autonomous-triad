@@ -75,12 +75,13 @@ class TestMorphogeneticEngine(unittest.TestCase):
 
     def test_forbidden_token_apoptosis(self):
         # A candidate mutation containing forbidden architectural tokens MUST be rejected immediately
+        original = (self.repo_root / "README.md").read_text(encoding="utf-8")
         candidate = MutationCandidate(
             candidate_id="bad_mut",
             description="Attempt to reintroduce banned dependency",
             target_file="README.md",
-            original_code="{}",
-            mutated_code='{"dependency": "deprecated_root_api"}',
+            original_code=original,
+            mutated_code=original + '\n{"dependency": "deprecated_root_api"}\n',
         )
 
         survived = self.engine.evaluate_mutation_in_sandbox(

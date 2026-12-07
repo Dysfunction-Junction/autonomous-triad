@@ -5,7 +5,6 @@ Provides high-availability, zero-token-rent HTTP daemon for:
 - /health: Subsystem status and advisor health checks
 - /telemetry: Real-time Council session metrics & adjudication history
 - /auto: Remote intent classification and autonomous routing
-- /gate: Pre-commit ground-truth gate verification
 - /review: Dual-advisor diff review & consensus synthesis
 """
 
@@ -55,7 +54,7 @@ try:
     from triad.intent_engine import classify_intent
     from triad.procutil import is_port_open, clean_git_env
     from triad.paths import (
-        MEM0_SCRIPT, PORT_HERMES_RELAY, PORT_PIECES_PROXY, PORT_PIECES_OS, local_llm_port, PORT_TRIAD_SERVER,
+        get_connector_path, PORT_HERMES_RELAY, PORT_PIECES_PROXY, PORT_PIECES_OS, local_llm_port, PORT_TRIAD_SERVER,
         read_state_file, write_state_file, TRIAD_DIR, HOME,
     )
     from triad.circuit import snapshot_circuits
@@ -65,7 +64,7 @@ except ImportError:
     from intent_engine import classify_intent
     from procutil import is_port_open, clean_git_env
     from paths import (
-        MEM0_SCRIPT, PORT_HERMES_RELAY, PORT_PIECES_PROXY, PORT_PIECES_OS, local_llm_port, PORT_TRIAD_SERVER,
+        get_connector_path, PORT_HERMES_RELAY, PORT_PIECES_PROXY, PORT_PIECES_OS, local_llm_port, PORT_TRIAD_SERVER,
         read_state_file, write_state_file, TRIAD_DIR, HOME,
     )
     from circuit import snapshot_circuits
@@ -1348,6 +1347,12 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             return
 
         result = self._execute_remote_intent(classification, prompt, context, diff)
+        if isinstance(result, dict) and result.get("_http_status") == 501:
+            self._send_json(501, {
+                "error": result["error"],
+                "intent": classification.intent,
+            })
+            return
 
         self._send_json(200, {
             "status": "success",
@@ -1360,17 +1365,17 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "result": result,
         })
 
-    def _execute_advisor_query(self, engine: str, prompt: str, context: str, diff: str, mode: str) -> Dict[str, Any]:
+    def _execute_advisor_query(self, engine: str, prompt: str, context: str, diff: str, mode: str, *, task: Optional[str] = None) -> Dict[str, Any]:
         """Run either competition council or single advisor query for remote intents."""
         if engine == "competition":
-            session = query_competition_council(prompt, context=context, diff=diff, mode=mode)
+            session = query_competition_council(prompt, context=context, diff=diff, mode=mode, task=task)
             return {"synthesis": session["synthesis"], "advisors": session["advisors"]}
-        resp = query_configured_advisor("auto", prompt, context=context, diff=diff, mode=mode)
+        resp = query_configured_advisor("auto", prompt, context=context, diff=diff, mode=mode, task=task)
         return {"response": resp}
 
     @staticmethod
     def _execute_status_intent(intent: str, prompt: str) -> Dict[str, Any]:
-        """Handle DOCTOR, DEVICE, MEMORY, and fallback intents."""
+        """Handle DOCTOR, DEVICE, MEMORY, and unsupported HTTP intents."""
         if intent == "DOCTOR":
             status = _subsystem_status()
             status["advisors"] = _public_advisors()
@@ -1386,10 +1391,13 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         if intent == "MEMORY":
             return {
                 "pieces_os_online": is_port_open("127.0.0.1", PORT_PIECES_OS, timeout=0.5),
-                "mem0_configured": MEM0_SCRIPT.exists(),
+                "mem0_configured": get_connector_path("MEM0_SCRIPT").exists(),
                 "query": prompt,
             }
-        return {"message": f"Intent {intent} received"}
+        return {
+            "_http_status": 501,
+            "error": f"Intent {intent} is not available over HTTP. Run it locally via the triad CLI.",
+        }
 
     def _execute_remote_intent(self, classification, prompt: str, context: str, diff: str) -> Any:
         intent = classification.intent
@@ -1402,6 +1410,10 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             if use_local and is_port_open("127.0.0.1", local_llm_port(), timeout=0.3):
                 return {"response": query_configured_advisor("llama", prompt, context=context, mode="general")}
             return self._execute_advisor_query(engine, prompt, context, "", "architect")
+        if intent == "REASONING":
+            return self._execute_advisor_query(engine, prompt, context, "", "architect", task="reasoning")
+        if intent == "SCRAPE":
+            return self._execute_advisor_query(engine, prompt, context, "", "general", task="scraping")
         if intent == "DEBUG":
             return self._execute_advisor_query(engine, prompt, context, "", "debug")
         return self._execute_status_intent(intent, prompt)

@@ -155,6 +155,33 @@ class TestTriadServer(unittest.TestCase):
         self.assertIn("result", body)
         self.assertIn("pieces_os_online", body["result"])
 
+    def test_auto_reasoning_and_scrape_route_with_task(self):
+        from unittest.mock import patch
+        with patch("triad.server.query_competition_council", return_value={"synthesis": "ok", "advisors": {}}) as mock_comp, \
+             patch("triad.server.query_configured_advisor", return_value="Mock ok") as mock_q:
+            status, _, body = self._post("/auto", {"prompt": "prove this state machine has no deadlock"})
+            self.assertEqual(status, 200)
+            self.assertEqual(body.get("intent"), "REASONING")
+            self.assertEqual(mock_comp.call_args.kwargs.get("task"), "reasoning")
+
+            status2, _, body2 = self._post("/auto", {"prompt": "scrape the pricing table from example.com"})
+            self.assertEqual(status2, 200)
+            self.assertEqual(body2.get("intent"), "SCRAPE")
+            self.assertEqual(mock_q.call_args.kwargs.get("task"), "scraping")
+
+    def test_auto_local_only_intent_returns_501(self):
+        url = f"{self.base_url}/auto"
+        body = json.dumps({"prompt": "run gate before commit"}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            urllib.request.urlopen(req, timeout=10.0)
+            self.fail("GATE over HTTP should return 501")
+        except urllib.error.HTTPError as exc:
+            payload = json.loads(exc.read().decode("utf-8"))
+            exc.close()
+            self.assertEqual(exc.code, 501)
+            self.assertEqual(payload.get("intent"), "GATE")
+
     def test_auto_worktree_is_not_implemented(self):
         url = f"{self.base_url}/auto"
         body = json.dumps({"prompt": "triad doctor system health", "worktree": True}).encode("utf-8")

@@ -13,6 +13,7 @@ Unified Executive Orchestrator & Advisory Bridge:
 # Links: triad/advisor_manager.py, triad/intent_engine.py, bin/triad
 # Queries: "where is the command surface defined", "how does review dispatch to advisors", "what does the engine do with a gate result"
 
+import importlib
 import sys
 import os
 import re
@@ -40,41 +41,177 @@ if hasattr(sys.stderr, "reconfigure"):
 TRIAD_DIR = Path(__file__).resolve().parent
 EMPTY_MCP = TRIAD_DIR / "empty-mcp.json"
 
+_LAZY_EXPORT_MODULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("competition", ("query_competition_council",)),
+    ("paths", (
+        "CLAUDE_PATH",
+        "CODEX_PATH",
+        "AGY_PATH",
+        "HERMES_PATH",
+        "CODEX_AUTH",
+        "PORT_HERMES_RELAY",
+        "PORT_PIECES_OS",
+        "PORT_TRIAD_SERVER",
+        "local_llm_port",
+        "PORT_EXOCORTEX_DAEMON",
+        "PORT_PIECES_PROXY",
+        "PORT_PIECES_FOR_ALL",
+        "PORT_AGENT_MESH_MCP",
+        "PORT_NEO4J_BOLT",
+        "AGENT_MESH_DIR",
+        "AGENT_MESH_SERVER",
+    )),
+    ("procutil", (
+        "kill_process_tree",
+        "is_port_open",
+        "classify_advisor_response",
+        "strip_diff_bloat",
+        "is_doc_or_asset_file",
+        "is_trivial_diff",
+        "extract_diff_file_paths",
+    )),
+    ("circuit", (
+        "snapshot_circuits",
+        "is_circuit_open",
+        "reset_circuit",
+    )),
+    ("advisor_manager", (
+        "get_advisors",
+        "advisor_is_ready",
+    )),
+    ("worktree", (
+        "create_worktree",
+        "remove_worktree",
+        "isolated_worktree",
+        "list_worktrees",
+        "prune_worktrees",
+        "get_repo_root",
+        "clean_git_env",
+        "provision_worktree_dependencies",
+        "capture_directory_snapshot",
+        "get_provisioned_manifest_entries",
+        "is_reparse_or_link",
+    )),
+    ("cli.doctor", (
+        "CODEX_MAX_REFRESH_AGE",
+        "_decode_codex_auth",
+        "collect_doctor_report",
+        "_render_doctor_report",
+        "cmd_doctor",
+    )),
+    ("cli.review", (
+        "_handle_adversarial_session_result",
+        "_triage_enabled",
+        "_classify_diff_with_llama",
+        "_resolve_triage_route",
+        "cmd_review",
+        "cmd_consult",
+        "cmd_debug",
+    )),
+    ("cli.gate", (
+        "cmd_gate",
+        "_render_unittest_suite_runner",
+        "_build_python_isolation_script",
+        "_build_python_multi_pattern_script",
+        "IGNORED_SOURCE_DEPENDENCY_DIR_NAMES",
+        "SOURCE_DEPENDENCY_EXTENSIONS",
+        "_check_no_uncommitted_source_dependencies",
+        "_clean_worktree_retry_artifacts",
+        "_verify_checkout_representation",
+        "PROPOSED_FIX_PATCH_NAME",
+        "write_proposed_fix_patch",
+        "_handle_validation_failure",
+        "_affects_typescript",
+        "_affects_code",
+        "CORE_MODULE_NAMES",
+        "BUILD_MANIFEST_NAMES",
+        "SKIP_IMPORT_INDEX_DIRS",
+        "_FILE_IMPORT_CACHE",
+        "_MAX_FILE_IMPORT_CACHE_ENTRIES",
+        "_clear_import_index_caches",
+        "_import_index",
+        "_has_importers",
+        "_resolve_targeted_test_pattern",
+        "_resolve_gate_python",
+        "_resolve_pytest_xdist_cmd",
+        "_run_gate",
+        "_run_gate_impl",
+        "_gate_signoff_prompt",
+    )),
+    ("cli.hook", (
+        "_verify_destination_unmodified",
+        "_allocate_exclusive_backup",
+        "cmd_hook",
+    )),
+    ("cli.mesh", (
+        "_mesh_list_tools",
+        "cmd_mesh",
+    )),
+    ("patching", (
+        "apply_patch_text",
+        "_modes_match",
+        "acquire_repo_mutation_lock",
+        "_is_symlink_or_reparse",
+        "_validate_and_resolve_contained_path",
+        "parse_diff_tree_records",
+        "get_tree_entries",
+        "_content_matches",
+        "_restore_entry",
+        "_rollback",
+        "apply_verified_patch_to_workspace",
+        "_exec_subprocess_tree_safe",
+        "run_subprocess_tree_safe_bytes",
+        "run_subprocess_tree_safe",
+        "get_empty_tree_oid",
+        "query_gate_fix",
+        "snapshot_worktree_tree",
+        "_stage_candidate_worktree_changes",
+        "compute_working_tree_fingerprint",
+        "fingerprints_match",
+        "capture_parent_state",
+        "capture_candidate_tree",
+        "get_recovery_patch_path",
+        "write_atomic_patch",
+        "sanitize_worktree_env",
+        "_notice_recovery_patch",
+    )),
+)
+
+_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    name: (rel_mod, name)
+    for rel_mod, names in _LAZY_EXPORT_MODULES
+    for name in names
+}
+
+
+def _resolve_module(rel_mod: str):
+    try:
+        return importlib.import_module(f"triad.{rel_mod}")
+    except ImportError:
+        return importlib.import_module(rel_mod)
+
+
+def _lazy(name: str):
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    val = getattr(_resolve_module(mod_name), attr_name)
+    globals()[name] = val
+    return val
+
+
 try:
-    from triad.paths import (
-        CLAUDE_PATH, CODEX_PATH, AGY_PATH, HERMES_PATH, CODEX_AUTH,
-        PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
-        PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
-        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
-        AGENT_MESH_DIR, AGENT_MESH_SERVER,
-    )
-    from triad.procutil import (
-        kill_process_tree, is_port_open, classify_advisor_response,
-        strip_diff_bloat, is_doc_or_asset_file,
-        is_trivial_diff, extract_diff_file_paths,
-    )
-    from triad.circuit import snapshot_circuits, is_circuit_open, reset_circuit
-    from triad.advisor_manager import query_configured_advisor, get_advisors, advisor_is_ready
-    from triad.worktree import create_worktree, remove_worktree, isolated_worktree, list_worktrees, prune_worktrees, get_repo_root, clean_git_env, provision_worktree_dependencies, capture_directory_snapshot, get_provisioned_manifest_entries, is_reparse_or_link
-    from triad.competition import query_competition_council
+    from triad.advisor_manager import query_configured_advisor
     from triad.intent_engine import classify_intent, execute_intent
 except ImportError:
-    from paths import (
-        CLAUDE_PATH, CODEX_PATH, AGY_PATH, HERMES_PATH, CODEX_AUTH,
-        PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
-        PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
-        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
-        AGENT_MESH_DIR, AGENT_MESH_SERVER,
-    )
-    from procutil import (
-        kill_process_tree, is_port_open, classify_advisor_response,
-        strip_diff_bloat, is_doc_or_asset_file,
-        is_trivial_diff, extract_diff_file_paths,
-    )
-    from circuit import snapshot_circuits, is_circuit_open, reset_circuit
-    from advisor_manager import query_configured_advisor, get_advisors, advisor_is_ready
-    from worktree import create_worktree, remove_worktree, isolated_worktree, list_worktrees, prune_worktrees, get_repo_root, clean_git_env, provision_worktree_dependencies, capture_directory_snapshot, get_provisioned_manifest_entries, is_reparse_or_link
-    from competition import query_competition_council
+    from advisor_manager import query_configured_advisor
     from intent_engine import classify_intent, execute_intent
 
 try:
@@ -155,104 +292,8 @@ def get_git_diff(cached: bool = False, head: bool = False, env: Optional[Dict[st
         raise RuntimeError(f"git diff failed (exit code {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
     return res.stdout.strip()
 
-try:
-    from triad.cli.doctor import (
-        CODEX_MAX_REFRESH_AGE,
-        _decode_codex_auth,
-        collect_doctor_report,
-        _render_doctor_report,
-        cmd_doctor,
-    )
-except ImportError:
-    from cli.doctor import (
-        CODEX_MAX_REFRESH_AGE,
-        _decode_codex_auth,
-        collect_doctor_report,
-        _render_doctor_report,
-        cmd_doctor,
-    )
-
-
-try:
-    from triad.cli.review import (
-        _handle_adversarial_session_result,
-        _triage_enabled,
-        _classify_diff_with_llama,
-        _resolve_triage_route,
-        cmd_review,
-        cmd_consult,
-        cmd_debug,
-    )
-except ImportError:
-    from cli.review import (
-        _handle_adversarial_session_result,
-        _triage_enabled,
-        _classify_diff_with_llama,
-        _resolve_triage_route,
-        cmd_review,
-        cmd_consult,
-        cmd_debug,
-    )
-
-
-try:
-    from triad.patching import (
-        apply_patch_text,
-        _modes_match,
-        acquire_repo_mutation_lock,
-        _is_symlink_or_reparse,
-        _validate_and_resolve_contained_path,
-        parse_diff_tree_records,
-        get_tree_entries,
-        _content_matches,
-        _restore_entry,
-        _rollback,
-        apply_verified_patch_to_workspace,
-        _exec_subprocess_tree_safe,
-        run_subprocess_tree_safe_bytes,
-        run_subprocess_tree_safe,
-        get_empty_tree_oid,
-        query_gate_fix,
-        snapshot_worktree_tree,
-        _stage_candidate_worktree_changes,
-        compute_working_tree_fingerprint,
-        fingerprints_match,
-        capture_parent_state,
-        capture_candidate_tree,
-        get_recovery_patch_path,
-        write_atomic_patch,
-        sanitize_worktree_env,
-        _notice_recovery_patch,
-    )
-except ImportError:
-    from patching import (
-        apply_patch_text,
-        _modes_match,
-        acquire_repo_mutation_lock,
-        _is_symlink_or_reparse,
-        _validate_and_resolve_contained_path,
-        parse_diff_tree_records,
-        get_tree_entries,
-        _content_matches,
-        _restore_entry,
-        _rollback,
-        apply_verified_patch_to_workspace,
-        _exec_subprocess_tree_safe,
-        run_subprocess_tree_safe_bytes,
-        run_subprocess_tree_safe,
-        get_empty_tree_oid,
-        query_gate_fix,
-        snapshot_worktree_tree,
-        _stage_candidate_worktree_changes,
-        compute_working_tree_fingerprint,
-        fingerprints_match,
-        capture_parent_state,
-        capture_candidate_tree,
-        get_recovery_patch_path,
-        write_atomic_patch,
-        sanitize_worktree_env,
-        _notice_recovery_patch,
-    )
+# Lazy re-exports for cli.doctor, cli.review, patching, cli.gate, cli.hook, cli.mesh
+# are resolved on demand via _LAZY_EXPORTS + __getattr__ above.
 
 
 def _is_ci(env: Optional[Dict[str, str]] = None) -> bool:
@@ -318,9 +359,9 @@ def _resolve_worktree_review_and_anchor(
     is_explicit_ref: bool,
 ) -> Tuple[str, str]:
     """Compute (review_base, ref_to_use) for worktree creation and diffing."""
-    empty_tree_oid = get_empty_tree_oid(Path(repo_root))
+    empty_tree_oid = _lazy("get_empty_tree_oid")(Path(repo_root))
     if parent_state["is_unborn"]:
-        ret, temp_commit, err = run_subprocess_tree_safe(
+        ret, temp_commit, err = _lazy("run_subprocess_tree_safe")(
             ["git", "commit-tree", parent_state["candidate_tree"], "-m", "triad-temp-unborn-init"],
             cwd=repo_root, env=isolated_env,
         )
@@ -329,7 +370,7 @@ def _resolve_worktree_review_and_anchor(
             sys.exit(1)
         return empty_tree_oid, temp_commit.strip()
     if is_explicit_ref and not parent_state["has_changes"]:
-        ret_base, base_rev_tree, _ = run_subprocess_tree_safe(["git", "rev-parse", f"{ref}~1^{{tree}}"], cwd=repo_root, env=isolated_env)
+        ret_base, base_rev_tree, _ = _lazy("run_subprocess_tree_safe")(["git", "rev-parse", f"{ref}~1^{{tree}}"], cwd=repo_root, env=isolated_env)
         review_base = base_rev_tree.strip() if ret_base == 0 and base_rev_tree.strip() else empty_tree_oid
         return review_base, ref
     return (parent_state.get("head_tree") or ref), ref
@@ -349,7 +390,7 @@ def _resolve_isolated_worktree_plan(
         print(f"\n❌ [Triad Worktree Error] Invalid --ref {ref!r}: a ref must not start with '-'.", file=sys.stderr)
         sys.exit(1)
     try:
-        parent_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
+        parent_state = _lazy("capture_parent_state")(repo_root, env=base_env, require_index=require_index)
     except Exception as e:
         print(f"\n❌ [Triad Worktree Error] Failed to capture candidate parent state: {e}", file=sys.stderr)
         sys.exit(1)
@@ -375,15 +416,15 @@ def _materialize_candidate_in_worktree(wt: Path, candidate_tree: str, isolated_e
     """Materialize candidate_tree into wt when needed and return base_tree."""
     if transfer_local_changes and not is_unborn:
         print(f"[Triad Worktree] Materializing candidate tree snapshot ({candidate_tree[:10]}) into isolated worktree...")
-        ret, _, err = run_subprocess_tree_safe(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=wt, env=isolated_env)
+        ret, _, err = _lazy("run_subprocess_tree_safe")(["git", "read-tree", "-u", "--reset", candidate_tree], cwd=wt, env=isolated_env)
         if ret != 0:
             print(f"\n❌ [Triad Worktree Error] Failed to materialize candidate tree in isolated worktree: {err}", file=sys.stderr)
             sys.exit(1)
-        ret, wt_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
+        ret, wt_tree, err = _lazy("run_subprocess_tree_safe")(["git", "write-tree"], cwd=wt, env=isolated_env)
         if ret != 0 or wt_tree.strip() != candidate_tree:
             print(f"\n❌ [Triad Worktree Error] Worktree tree mismatch (expected {candidate_tree}, got {wt_tree.strip()}): {err}", file=sys.stderr)
             sys.exit(1)
-    ret, base_tree, err = run_subprocess_tree_safe(["git", "write-tree"], cwd=wt, env=isolated_env)
+    ret, base_tree, err = _lazy("run_subprocess_tree_safe")(["git", "write-tree"], cwd=wt, env=isolated_env)
     if ret != 0 or not base_tree.strip():
         print(f"\n❌ [Triad Worktree Error] Failed to capture worktree base tree: {err}", file=sys.stderr)
         sys.exit(1)
@@ -400,15 +441,15 @@ def _extract_worktree_recovery_patch(wt: Path, repo_root: Union[str, Path], isol
         "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
         base_tree, validated_tree, "--",
     ]
-    ret, final_diff, err = run_subprocess_tree_safe_bytes(diff_cmd, cwd=wt, env=isolated_env)
+    ret, final_diff, err = _lazy("run_subprocess_tree_safe_bytes")(diff_cmd, cwd=wt, env=isolated_env)
     if ret != 0 or not final_diff.strip():
         err_msg = err.decode("utf-8", errors="replace") if isinstance(err, bytes) else str(err)
         print(f"\n❌ [Triad Worktree Error] Failed to extract verified patch delta from baseline: {err_msg}", file=sys.stderr)
         sys.exit(1)
     verified_patch = final_diff if final_diff.endswith(b"\n") else final_diff + b"\n"
-    recovery_path = get_recovery_patch_path(Path(repo_root), unique=True)
+    recovery_path = _lazy("get_recovery_patch_path")(Path(repo_root), unique=True)
     try:
-        write_atomic_patch(recovery_path, verified_patch)
+        _lazy("write_atomic_patch")(recovery_path, verified_patch)
     except Exception as e:
         print(f"\n❌ [Triad Worktree Error] Failed to persist verified recovery patch before teardown: {e}", file=sys.stderr)
         sys.exit(1)
@@ -429,24 +470,24 @@ def _verify_parent_unchanged(
     initial_index_tree = parent_state["index_tree"]
     initial_wt_tree = parent_state["wt_tree"]
     try:
-        current_state = capture_parent_state(repo_root, env=base_env, require_index=require_index)
+        current_state = _lazy("capture_parent_state")(repo_root, env=base_env, require_index=require_index)
         if current_state.get("head_commit") != initial_head_commit:
-            _notice_recovery_patch(recovery_path)
+            _lazy("_notice_recovery_patch")(recovery_path)
             print(f"\n❌ [{error_label}] Concurrent modification detected: parent git HEAD changed during {phase_label} (expected {initial_head_commit[:10]}, current {current_state.get('head_commit', '')[:10]}).", file=sys.stderr)
             sys.exit(1)
         if current_state["index_tree"] != initial_index_tree:
-            _notice_recovery_patch(recovery_path)
+            _lazy("_notice_recovery_patch")(recovery_path)
             print(f"\n❌ [{error_label}] Concurrent modification detected: parent git index changed during {phase_label} (expected {initial_index_tree[:10]}, current {current_state['index_tree'][:10]}).", file=sys.stderr)
             sys.exit(1)
         if current_state["wt_tree"] != initial_wt_tree:
-            _notice_recovery_patch(recovery_path)
+            _lazy("_notice_recovery_patch")(recovery_path)
             print(f"\n❌ [{error_label}] Concurrent modification detected: parent working tree modified during {phase_label}.", file=sys.stderr)
             sys.exit(1)
         return current_state
     except SystemExit:
         raise
     except Exception as e:
-        _notice_recovery_patch(recovery_path)
+        _lazy("_notice_recovery_patch")(recovery_path)
         print(f"\n❌ [{error_label}] Failed concurrency re-verification of parent state: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -467,7 +508,7 @@ def _apply_verified_worktree_patch(
 ) -> None:
     """Apply verified self-healing patch to parent workspace when --apply-verified is active."""
     if current_wt_tree != base_tree:
-        _notice_recovery_patch(recovery_path)
+        _lazy("_notice_recovery_patch")(recovery_path)
         print(f"\n❌ [{error_label}] Workspace working tree baseline differs from verified worktree baseline (expected {base_tree[:10]}, current {current_wt_tree[:10]}).", file=sys.stderr)
         sys.exit(1)
 
@@ -481,7 +522,7 @@ def _apply_verified_worktree_patch(
         sys.exit(1)
 
     print(f"\n[Triad Closed Loop] Applying verified self-healing patch to main working tree ({line_count} lines)...")
-    if not apply_verified_patch_to_workspace(patch_bytes, cwd=Path(repo_root), expected_baseline_tree=base_tree, expected_target_tree=validated_tree):
+    if not _lazy("apply_verified_patch_to_workspace")(patch_bytes, cwd=Path(repo_root), expected_baseline_tree=base_tree, expected_target_tree=validated_tree):
         print("! Error: Could not cleanly merge verified patch back to main working tree.")
         if recovery_path and recovery_path.exists():
             print(f"[Triad Notice] Preserved verified recovery patch at {recovery_path}")
@@ -489,7 +530,7 @@ def _apply_verified_worktree_patch(
         sys.exit(1)
 
     try:
-        post_apply_state = capture_parent_state(repo_root, env=base_env, require_index=False)
+        post_apply_state = _lazy("capture_parent_state")(repo_root, env=base_env, require_index=False)
         if post_apply_state["index_tree"] != initial_index_tree:
             print("\n❌ [Triad Closed Loop Error] Git index unexpectedly modified during patch application.", file=sys.stderr)
             sys.exit(1)
@@ -543,7 +584,7 @@ def _run_in_isolated_worktree(
     base_env = env if env is not None else os.environ
     _check_apply_verified_safety(args, base_env)
     apply_verified = getattr(args, "apply_verified", False)
-    isolated_env = sanitize_worktree_env(clean_git_env(base_env=env), repo_root)
+    isolated_env = _lazy("sanitize_worktree_env")(_lazy("clean_git_env")(base_env=env), repo_root)
     parent_state, review_base, ref_to_use, transfer_local_changes, _ = _resolve_isolated_worktree_plan(
         args, repo_root, base_env, isolated_env, require_index, enforce_clean_explicit_ref,
     )
@@ -554,16 +595,16 @@ def _run_in_isolated_worktree(
     validated_tree: Optional[str] = None
     base_tree = ""
 
-    with isolated_worktree(repo_root, branch_or_commit=ref_to_use, prefix=prefix, cd=True, env=isolated_env) as wt:
+    with _lazy("isolated_worktree")(repo_root, branch_or_commit=ref_to_use, prefix=prefix, cd=True, env=isolated_env) as wt:
         print(f"[Triad Worktree] Active in: {wt}")
-        isolated_env = sanitize_worktree_env(isolated_env, repo_root, wt)
+        isolated_env = _lazy("sanitize_worktree_env")(isolated_env, repo_root, wt)
         base_tree = _materialize_candidate_in_worktree(
             wt, parent_state["candidate_tree"], isolated_env, transfer_local_changes, parent_state["is_unborn"],
         )
         isolated_env["NODE_PRESERVE_SYMLINKS"] = "1"
         parent_nm = Path(repo_root) / "node_modules"
-        parent_nm_snapshot = capture_directory_snapshot(parent_nm)
-        prov = provision_worktree_dependencies(repo_root, wt)
+        parent_nm_snapshot = _lazy("capture_directory_snapshot")(parent_nm)
+        prov = _lazy("provision_worktree_dependencies")(repo_root, wt)
         if prov:
             print(f"[Triad Worktree] Provisioned dependencies: {', '.join(prov)}")
 
@@ -580,7 +621,7 @@ def _run_in_isolated_worktree(
         finally:
             if hasattr(isolated_args, "_active_test_pattern"):
                 setattr(args, "_active_test_pattern", getattr(isolated_args, "_active_test_pattern"))
-            if parent_nm_snapshot is not None and capture_directory_snapshot(parent_nm) != parent_nm_snapshot:
+            if parent_nm_snapshot is not None and _lazy("capture_directory_snapshot")(parent_nm) != parent_nm_snapshot:
                 print(f"\n❌ [Triad Worktree Error] Parent node_modules was mutated or deleted during {nm_phase_label} in isolated worktree.", file=sys.stderr)
                 sys.exit(1)
 
@@ -603,68 +644,7 @@ def _run_in_isolated_worktree(
     )
 
 
-try:
-    from triad.cli.gate import (
-        cmd_gate,
-        _render_unittest_suite_runner,
-        _build_python_isolation_script,
-        _build_python_multi_pattern_script,
-        IGNORED_SOURCE_DEPENDENCY_DIR_NAMES,
-        SOURCE_DEPENDENCY_EXTENSIONS,
-        _check_no_uncommitted_source_dependencies,
-        _clean_worktree_retry_artifacts,
-        _verify_checkout_representation,
-        PROPOSED_FIX_PATCH_NAME,
-        write_proposed_fix_patch,
-        _handle_validation_failure,
-        _affects_typescript,
-        _affects_code,
-        CORE_MODULE_NAMES,
-        BUILD_MANIFEST_NAMES,
-        SKIP_IMPORT_INDEX_DIRS,
-        _FILE_IMPORT_CACHE,
-        _MAX_FILE_IMPORT_CACHE_ENTRIES,
-        _clear_import_index_caches,
-        _import_index,
-        _has_importers,
-        _resolve_targeted_test_pattern,
-        _resolve_gate_python,
-        _resolve_pytest_xdist_cmd,
-        _run_gate,
-        _run_gate_impl,
-        _gate_signoff_prompt,
-    )
-except ImportError:
-    from cli.gate import (
-        cmd_gate,
-        _render_unittest_suite_runner,
-        _build_python_isolation_script,
-        _build_python_multi_pattern_script,
-        IGNORED_SOURCE_DEPENDENCY_DIR_NAMES,
-        SOURCE_DEPENDENCY_EXTENSIONS,
-        _check_no_uncommitted_source_dependencies,
-        _clean_worktree_retry_artifacts,
-        _verify_checkout_representation,
-        PROPOSED_FIX_PATCH_NAME,
-        write_proposed_fix_patch,
-        _handle_validation_failure,
-        _affects_typescript,
-        _affects_code,
-        CORE_MODULE_NAMES,
-        BUILD_MANIFEST_NAMES,
-        SKIP_IMPORT_INDEX_DIRS,
-        _FILE_IMPORT_CACHE,
-        _MAX_FILE_IMPORT_CACHE_ENTRIES,
-        _clear_import_index_caches,
-        _import_index,
-        _has_importers,
-        _resolve_targeted_test_pattern,
-        _resolve_gate_python,
-        _resolve_pytest_xdist_cmd,
-        _run_gate,
-        _run_gate_impl,
-        _gate_signoff_prompt,
-    )
+# cli.gate re-exports resolved lazily via _LAZY_EXPORTS.
 
 
 def cmd_bench(args):
@@ -705,7 +685,7 @@ def cmd_bench(args):
 
 def _print_worktree_list() -> None:
     """Print registered git worktrees."""
-    wts = list_worktrees()
+    wts = _lazy("list_worktrees")()
     print(f"Active Git Worktrees ({len(wts)}):")
     for wt in wts:
         det = " (detached)" if wt.get("detached") else ""
@@ -719,13 +699,13 @@ def cmd_worktree(args):
     if action == "list" or not action:
         _print_worktree_list()
     elif action == "create":
-        wt_path = create_worktree(".", branch_or_commit=args.ref, prefix=args.prefix)
+        wt_path = _lazy("create_worktree")(".", branch_or_commit=args.ref, prefix=args.prefix)
         print(f"Created isolated worktree at: {wt_path}")
     elif action == "remove":
-        removed = remove_worktree(args.path, force=args.force)
+        removed = _lazy("remove_worktree")(args.path, force=args.force)
         print(f"{'Removed' if removed else 'Failed to remove'} worktree at: {args.path}")
     elif action == "prune":
-        prune_worktrees(".")
+        _lazy("prune_worktrees")(".")
         print("Pruned stale worktree metadata.")
 
 def cmd_auto(args, env: Optional[Dict[str, str]] = None):
@@ -741,7 +721,7 @@ def cmd_auto(args, env: Optional[Dict[str, str]] = None):
 
     if getattr(args, "worktree", False):
         try:
-            repo_root = get_repo_root(".", env=env)
+            repo_root = _lazy("get_repo_root")(".", env=env)
         except Exception as e:
             print(f"[Triad Worktree Error] Not inside a git repository: {e}", file=sys.stderr)
             sys.exit(1)
@@ -1259,13 +1239,13 @@ TRIAD_HOOK_TEMPLATE = _render_hook_template("none")
 
 def get_git_common_dir(repo_path: Union[str, Path] = ".") -> Path:
     """Resolve the common git directory for a repo or linked worktree."""
-    ret_c, out_c, _ = run_subprocess_tree_safe(["git", "rev-parse", "--git-common-dir"], cwd=repo_path)
+    ret_c, out_c, _ = _lazy("run_subprocess_tree_safe")(["git", "rev-parse", "--git-common-dir"], cwd=repo_path)
     if ret_c == 0 and out_c.strip():
         p = Path(out_c.strip())
         if not p.is_absolute():
             p = (Path(repo_path) / p).resolve()
         return p
-    ret_g, out_g, _ = run_subprocess_tree_safe(["git", "rev-parse", "--git-dir"], cwd=repo_path)
+    ret_g, out_g, _ = _lazy("run_subprocess_tree_safe")(["git", "rev-parse", "--git-dir"], cwd=repo_path)
     if ret_g == 0 and out_g.strip():
         p = Path(out_g.strip())
         if not p.is_absolute():
@@ -1276,7 +1256,7 @@ def get_git_common_dir(repo_path: Union[str, Path] = ".") -> Path:
 
 def get_git_hooks_dir(repo_path: str = ".") -> Path:
     """Resolve the git hooks directory for a repo or worktree."""
-    ret, out, _ = run_subprocess_tree_safe(["git", "rev-parse", "--git-path", "hooks"], cwd=repo_path)
+    ret, out, _ = _lazy("run_subprocess_tree_safe")(["git", "rev-parse", "--git-path", "hooks"], cwd=repo_path)
     if ret == 0 and out.strip():
         p = Path(out.strip())
         if not p.is_absolute():
@@ -1617,23 +1597,7 @@ class _HookLock:
             self.fd = None
 
 
-try:
-    from triad.cli.hook import (
-        _verify_destination_unmodified,
-        _allocate_exclusive_backup,
-        cmd_hook,
-    )
-except ImportError:
-    from cli.hook import (
-        _verify_destination_unmodified,
-        _allocate_exclusive_backup,
-        cmd_hook,
-    )
-
-try:
-    from triad.cli.mesh import _mesh_list_tools, cmd_mesh
-except ImportError:
-    from cli.mesh import _mesh_list_tools, cmd_mesh
+# cli.hook and cli.mesh re-exports resolved lazily via _LAZY_EXPORTS.
 
 
 def is_plausible_natural_language(first_arg: str, total_args: int, known_commands: set) -> bool:
@@ -1923,7 +1887,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("--json", action="store_true", help="Emit structured JSON instead of markdown")
     p_rw.add_argument("--plain", action="store_true", help="Omit the meta banner; print only the brief")
     p_rw.add_argument("-o", "--output", default="", help="Write result to a file instead of stdout")
-    p_rw.add_argument("--llm", action="store_true", help="Optional paid polish pass via advisory council")
+    p_rw.add_argument("--llm", action="store_true", help="Optional polish pass via advisory council (task=micro)")
     p_rw.add_argument("--engine", default="auto", help="Engine for --llm polish (default auto)")
 
     # agent
@@ -1931,7 +1895,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("-p", "--print", "--prompt", dest="prompt", type=str, default="", help="Run a single prompt non-interactively")
     p_agent.add_argument("-c", "--continue", dest="resume", action="store_true", help="Resume most recent conversation session")
     p_agent.add_argument("-y", "--auto", "--dangerously-skip-permissions", dest="auto_approve", action="store_true", help="Auto-approve tool modifications")
-    p_agent.add_argument("--heavy", "--pro", dest="force_heavy", action="store_true", help="Force high-tier primary model (Claude 3.7 Sonnet / Codex)")
+    p_agent.add_argument("--heavy", "--pro", dest="force_heavy", action="store_true", help="Force high-tier primary model (primary Claude / Codex subscription advisor)")
     p_agent.add_argument("--free", "--nous", dest="force_free", action="store_true", help="Force Nous Research cloud tier")
     p_agent.add_argument("--local", "--fast", dest="force_local", action="store_true", help="Force local llama-server (:8080)")
     p_agent.add_argument("--model", dest="model", type=str, default=None, help="Override Nous cloud model ID")
@@ -1981,18 +1945,18 @@ def main():
         "auto": cmd_auto,
         "intent": cmd_auto,
         "run": cmd_auto,
-        "doctor": cmd_doctor,
-        "review": cmd_review,
-        "consult": cmd_consult,
-        "debug": cmd_debug,
-        "gate": cmd_gate,
+        "doctor": lambda a: _lazy("cmd_doctor")(a),
+        "review": lambda a: _lazy("cmd_review")(a),
+        "consult": lambda a: _lazy("cmd_consult")(a),
+        "debug": lambda a: _lazy("cmd_debug")(a),
+        "gate": lambda a: _lazy("cmd_gate")(a),
         "bench": cmd_bench,
         "worktree": cmd_worktree,
-        "hook": cmd_hook,
+        "hook": lambda a: _lazy("cmd_hook")(a),
         "listen": cmd_listen,
         "serve": cmd_listen,
-        "mesh": cmd_mesh,
-        "swarm": cmd_mesh,
+        "mesh": lambda a: _lazy("cmd_mesh")(a),
+        "swarm": lambda a: _lazy("cmd_mesh")(a),
         "sync": cmd_sync,
         "agent": cmd_agent,
         "rewrite": cmd_rewrite,

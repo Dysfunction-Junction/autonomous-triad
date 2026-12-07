@@ -84,6 +84,6 @@ if (-not ($env:Path -split ";" | Where-Object { $_ -eq $localBin })) {
 Write-Host "Installation successful! Verifying triad health (quick mode, no live advisor probe)..." -ForegroundColor Cyan
 & python "$triadDir\triad_engine.py" doctor --quick
 if ($LASTEXITCODE -ne 0) {
-    Write-Warning "Triad installed successfully, but no enabled advisor is currently authenticated. Run 'codex login', configure API keys, or enable local Ollama to complete setup."
+    Write-Warning "Triad installed successfully, but no enabled advisor is currently authenticated. Run 'codex login' or enable local llama-server/Ollama to complete setup."
 }
 exit 0

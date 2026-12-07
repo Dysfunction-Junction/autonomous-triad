@@ -107,6 +107,11 @@ class TestProtectedPathsFile(unittest.TestCase):
             "packages/triad/triad/morphogenetic.py",
             "packages/triad/triad/protected_paths.txt",
             "packages/triad/triad/ts_verify/__init__.py",
+            "triad/triad_engine.py",
+            "triad/morphogenetic.py",
+            "triad/advisor_manager.py",
+            "triad/protected_paths.txt",
+            "triad/ts_verify/verify-ts",
             "packages/allowlist/src/index.ts",
             "apps/daemon/src/approval-attestation.ts",
             "apps/daemon/src/key-attestation.ts",
@@ -120,6 +125,9 @@ class TestProtectedPathsFile(unittest.TestCase):
         ]:
             with self.subTest(rel=rel):
                 self.assertTrue(self._protected(rel), rel)
+
+    def test_unrelated_triad_component_is_not_protected(self):
+        self.assertFalse(self._protected("services/triad/feature.py"))
 
     def test_event_log_and_migrations_are_protected(self):
         for rel in [

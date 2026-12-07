@@ -1,6 +1,6 @@
 # Tag: `ops-runbook`
 
-[← index](../REPO_TAGS.md) · 30 files
+[← index](../REPO_TAGS.md) · 31 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -13,6 +13,7 @@
 | `bin/triad.cmd` | `bin/triad.ps1`<br>`bin/triad` | `how does the batch launcher find the engine`<br>`what happens if TRIAD_ROOT is unset` |
 | `bin/triad.ps1` | `triad/triad_engine.py`<br>`triad/paths.py` | `how does the powershell launcher resolve the root`<br>`what is the search order` |
 | `docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/repo-tags.mjs` | `why did we choose this repository indexing stack` |
+| `docs/archive/GC_F9_RETIRED_METRICS.md` | `triad/cli/doctor.py` | `what was GC-F9 retired metrics`<br>`why was triad/metrics.py archived` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` | `what is running for automatic repository indexing` |
 | `docs/REPO_KNOWLEDGE.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `how do I search code by meaning`<br>`how are tags and embeddings updated automatically` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` | `how do repos stay tagged and embedded as I edit` |

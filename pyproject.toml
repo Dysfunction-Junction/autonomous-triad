@@ -53,10 +53,10 @@ triad = "triad.triad_engine:main"
 triad-agent = "triad.agent.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Papa-Bear4216/autonomous-triad"
+Homepage = "https://github.com/Dysfunction-Junction/autonomous-triad"
 
 [tool.setuptools]
-packages = ["triad", "triad.bench", "triad.agent"]
+packages = ["triad", "triad.bench", "triad.agent", "triad.cli"]
 include-package-data = true
 
 [tool.setuptools.package-data]

@@ -3,7 +3,7 @@
   "advisors": [
     {
       "name": "claude",
-      "display_name": "Claude 3.7 Sonnet (Claude Pro)",
+      "display_name": "Claude Code (Claude Subscription)",
       "role": "production",
       "binary_path": "~/.local/bin/claude.exe",
       "fallback_binary": "claude",
@@ -38,7 +38,7 @@
     },
     {
       "name": "codex",
-      "display_name": "OpenAI Codex (gpt-6-astra via ChatGPT Plus)",
+      "display_name": "OpenAI Codex (ChatGPT Subscription)",
       "role": "production",
       "binary_path": "{localappdata}/Programs/OpenAI/Codex/bin/codex.exe",
       "fallback_binary": "codex",
@@ -108,7 +108,7 @@
     },
     {
       "name": "antigravity",
-      "display_name": "Google Antigravity (Gemini 2.5 Pro / 2M Context)",
+      "display_name": "Google Antigravity (CLI)",
       "role": "production",
       "binary_path": "{localappdata}/agy/bin/agy.exe",
       "fallback_binary": "agy",

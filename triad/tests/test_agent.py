@@ -270,7 +270,7 @@ def test_runtime_model_override_and_usage_recording(monkeypatch):
         runtime = rt.AgentRuntime(
             workspace_root=Path(tmpdir),
             router=ZeroCostRouter(tracker=tracker),
-            model_override="deepseek/deepseek-v4-pro",
+            model_override="deepseek/deepseek-v4-pro:free",
         )
         monkeypatch.setattr(runtime, "_get_nous_api_key", lambda: "sk-test")
 
@@ -284,7 +284,7 @@ def test_runtime_model_override_and_usage_recording(monkeypatch):
         monkeypatch.setattr(runtime, "_call_http_openai_compatible", fake_http)
         reply = runtime.run_turn("ping", force_tier="nous")
         assert reply == "OK"
-        assert seen["model"] == "deepseek/deepseek-v4-pro"
+        assert seen["model"] == "deepseek/deepseek-v4-pro:free"
         stats = tracker.get_window_stats(provider="nous_free")
         assert stats["total_turns"] == 1
         assert stats["total_tokens"] == 150
@@ -320,6 +320,28 @@ def test_nous_cascade_on_429_and_concise_prompt(monkeypatch):
         assert len(tried) == 2
         assert tried[0] == NOUS_MODEL_CASCADE[0]
         assert tried[1] == NOUS_MODEL_CASCADE[1]
+
+
+def test_agent_refuses_paid_nous_pin_unless_override_set(monkeypatch):
+    import pytest
+    from triad.agent.router import ModelTier, RoutingDecision
+    from triad.agent.runtime import AgentRuntime
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        runtime = AgentRuntime(workspace_root=Path(tmpdir), model_override="openai/gpt-4o")
+        monkeypatch.setattr(runtime, "_get_nous_api_key", lambda: "fake-key")
+        monkeypatch.delenv("NOUS_ALLOW_PAID", raising=False)
+        with pytest.raises(ValueError, match="Refusing non-free"):
+            runtime._nous_candidate_models(
+                RoutingDecision(ModelTier.TIER_2_CLOUD_FREE, "upstage/solar-mini4:free", 0.5, 0.5, "", [])
+            )
+
+        monkeypatch.setenv("NOUS_ALLOW_PAID", "1")
+        monkeypatch.setattr(runtime, "_call_http_openai_compatible", lambda **k: "PAID_OK")
+        recorded = []
+        monkeypatch.setattr(runtime.tracker, "record_request", lambda **k: recorded.append(k))
+        assert runtime.run_turn("hello", force_tier="nous") == "PAID_OK"
+        assert recorded[0]["provider"] == "nous_paid_override"
 
 
 def test_compact_history_reduces_size():

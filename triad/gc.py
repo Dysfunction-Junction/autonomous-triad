@@ -7,12 +7,16 @@ Exported entry points:
 - gc_cleanup() — remove triad-owned artifacts from %TEMP%
 - gc_prune_worktrees(repo) — prune worktrees with dead owner PIDs
 """
+
+# Tags: worktree, tooling
+# Links: triad/worktree.py
+# Queries: "how are stale temp artifacts cleaned", "how are dead worktrees pruned"
+
 import atexit
 import os
 import shutil
-import time
+import tempfile
 from pathlib import Path
-from typing import Optional
 
 # ---------------------------------------------------------------------------
 # Module-level state so the atexit hook has something to work with.
@@ -37,7 +41,7 @@ def gc_cleanup() -> None:
       - %TEMP%\\triad-real-repo-*
       - %TEMP%\\triad-grok-smoke-*
     """
-    temp = Path(os.environ.get("TEMP", "C:/Users/micha/AppData/Local/Temp"))
+    temp = Path(os.environ.get("TEMP") or tempfile.gettempdir())
     patterns = [
         "triad-gate-*",
         "triad-test-warm-*",
