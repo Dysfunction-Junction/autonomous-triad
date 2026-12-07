@@ -9,28 +9,42 @@ import os
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Union
 
 try:
     from triad.paths import (
         get_connector_path,
         PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
         PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
-        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
+        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT, local_backend, llama_cpp_url,
     )
     from triad.procutil import is_port_open, classify_advisor_response
     from triad.circuit import snapshot_circuits, is_circuit_open, reset_circuit
-    from triad.advisor_manager import query_configured_advisor, get_advisors, advisor_is_ready
+    from triad.advisor_manager import (
+        query_configured_advisor, get_advisors, advisor_is_ready,
+        _build_advisor_env, effective_advisor, is_test_advisor,
+    )
+    from triad.guard import (
+        GLOBAL_DENY_ENV, extract_advisor_models, find_present_denied_env,
+        is_metered_model_slug, is_missing_billing_enforced, validate_billing,
+    )
 except ImportError:
     from paths import (
         get_connector_path,
         PORT_HERMES_RELAY, PORT_PIECES_OS, PORT_TRIAD_SERVER, local_llm_port,
         PORT_EXOCORTEX_DAEMON, PORT_PIECES_PROXY, PORT_PIECES_FOR_ALL,
-        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT,
+        PORT_AGENT_MESH_MCP, PORT_NEO4J_BOLT, local_backend, llama_cpp_url,
     )
     from procutil import is_port_open, classify_advisor_response
     from circuit import snapshot_circuits, is_circuit_open, reset_circuit
-    from advisor_manager import query_configured_advisor, get_advisors, advisor_is_ready
+    from advisor_manager import (
+        query_configured_advisor, get_advisors, advisor_is_ready,
+        _build_advisor_env, effective_advisor, is_test_advisor,
+    )
+    from guard import (
+        GLOBAL_DENY_ENV, extract_advisor_models, find_present_denied_env,
+        is_metered_model_slug, is_missing_billing_enforced, validate_billing,
+    )
 
 CODEX_MAX_REFRESH_AGE = timedelta(days=30)
 
@@ -235,14 +249,131 @@ def _collect_doctor_warnings(claude: Dict[str, Any], codex: Dict[str, Any], herm
     return warnings
 
 
-def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int = 15) -> Dict[str, Any]:
+def _audit_advisor_billing(
+    eff: Dict[str, Any], name: str, enforce_missing: bool, result: Dict[str, Any]
+) -> None:
+    status, msg = validate_billing(eff)
+    if status == "missing":
+        if is_test_advisor(eff) and not enforce_missing:
+            return
+        result["missing_billing"].append(name)
+        result["warnings"].append(msg)
+        if enforce_missing:
+            result["strict_violations"].append(msg)
+    elif status == "unknown":
+        result["unknown_billing"][name] = eff.get("billing")
+        result["warnings"].append(msg)
+        result["strict_violations"].append(msg)
+
+
+def _audit_single_advisor_zero_payg(
+    adv: Dict[str, Any], enforce_missing: bool, result: Dict[str, Any]
+) -> None:
+    eff = effective_advisor(adv)
+    name = str(eff.get("name") or "unknown")
+    _audit_advisor_billing(eff, name, enforce_missing, result)
+    for model_slug in extract_advisor_models(eff):
+        if is_metered_model_slug(model_slug):
+            msg = f"Advisor '{name}' configures metered model slug {model_slug!r}."
+            result["metered_models"].append({"advisor": name, "model": model_slug})
+            result["warnings"].append(msg)
+            result["strict_violations"].append(msg)
+    if eff.get("transport") == "openai_http":
+        return
+    cfg_hits = find_present_denied_env(eff.get("env") or {}, eff)
+    if cfg_hits:
+        result["config_metered_env"][name] = cfg_hits
+        result["warnings"].append(f"Advisor '{name}' config env sets denied key(s): {', '.join(cfg_hits)} (stripped at spawn).")
+    child_env = _build_advisor_env(eff, task=None)
+    leaked = find_present_denied_env(child_env, eff)
+    if leaked:
+        result["leaked_child_env"][name] = leaked
+        msg = f"Metered env var(s) {', '.join(leaked)} would reach advisor '{name}' child process."
+        result["warnings"].append(msg)
+        result["strict_violations"].append(msg)
+
+
+def _check_host_and_runtime_zero_payg(advisors: List[Dict[str, Any]], result: Dict[str, Any]) -> None:
+    deny_upper = {k.upper() for k in GLOBAL_DENY_ENV}
+    host_hits = sorted(k for k, v in os.environ.items() if k.upper() in deny_upper and str(v or "").strip())
+    if host_hits:
+        result["host_metered_env"] = host_hits
+        result["warnings"].append(
+            f"Host environment has metered key/base-URL var(s) set ({', '.join(host_hits)}); Triad strips them from child processes."
+        )
+        result["global_config_recommendations"].append(
+            f"Unset {', '.join(host_hits)} in your shell profile (Triad never edits external configs)."
+        )
+
+    by_name = {str(a.get("name") or "").lower(): a for a in advisors}
+    nous_cfg = by_name.get("nous") or {}
+    if nous_cfg.get("enabled", True) and os.environ.get("NOUS_ALLOW_PAID", "").strip().lower() in ("1", "true", "yes", "on"):
+        msg = "NOUS_ALLOW_PAID is enabled while 'nous' advisor is active."
+        result["warnings"].append(msg)
+        result["strict_violations"].append(msg)
+
+    llama_cfg = by_name.get("llama") or {}
+    if llama_cfg.get("enabled", True) and local_backend() != "ollama":
+        try:
+            llama_cpp_url()
+        except ValueError as exc:
+            msg = f"Local llama.cpp URL violates loopback-only rule: {exc}"
+            result["warnings"].append(msg)
+            result["strict_violations"].append(msg)
+
+
+def _collect_zero_payg_section(
+    advisors: List[Dict[str, Any]],
+    enforce_missing_billing: Optional[bool] = None,
+) -> Dict[str, Any]:
+    enforce_missing = is_missing_billing_enforced() if enforce_missing_billing is None else enforce_missing_billing
+    result: Dict[str, Any] = {
+        "strict_ok": True,
+        "missing_billing": [],
+        "unknown_billing": {},
+        "metered_models": [],
+        "config_metered_env": {},
+        "leaked_child_env": {},
+        "host_metered_env": [],
+        "global_config_recommendations": [],
+        "warnings": [],
+        "strict_violations": [],
+    }
+    for adv in advisors:
+        if adv.get("enabled", True):
+            _audit_single_advisor_zero_payg(adv, enforce_missing, result)
+
+    _check_host_and_runtime_zero_payg(advisors, result)
+    result["strict_ok"] = len(result["strict_violations"]) == 0
+    return result
+
+
+def _collect_profiles_section() -> Dict[str, Any]:
+    try:
+        try:
+            from triad.profiles import sync_profiles
+        except ImportError:
+            from profiles import sync_profiles
+        return sync_profiles(dry_run=True)
+    except Exception as exc:
+        return {"component": "profiles", "status": "error", "has_drift": False, "has_error": True, "detail": str(exc)}
+
+
+def collect_doctor_report(
+    probe_advisors: bool = True,
+    claude_probe_timeout: int = 15,
+    *,
+    strict: bool = False,
+    enforce_missing_billing: Optional[bool] = None,
+    config_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
     """
     Gather the health of every Triad layer as structured data (no printing).
 
     ``probe_advisors=False`` skips the live Claude round-trip, which otherwise spends a
     Claude Pro turn on every ``triad doctor`` run.
     """
-    advisors = get_advisors()
+    advisors = get_advisors(config_path=config_path)
     by_name = {a.get("name"): a for a in advisors}
     agy_path = get_connector_path("AGY_PATH")
     agy = {"binary": str(agy_path), "present": agy_path.exists()}
@@ -273,13 +404,20 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
     }
     usable = [
         str(adv.get("name") or "")
-        for adv in get_advisors(enabled_only=True, production_only=True)
+        for adv in get_advisors(config_path=config_path, enabled_only=True, production_only=True)
         if _advisor_is_usable(adv, open_circuits, claude, codex, hermes)
     ]
     warnings = _collect_doctor_warnings(claude, codex, hermes, circuits)
+    zero_payg = _collect_zero_payg_section(advisors, enforce_missing_billing=enforce_missing_billing)
+    for w in zero_payg["warnings"]:
+        if w not in warnings:
+            warnings.append(w)
+    profiles = _collect_profiles_section()
 
     return {
         "healthy": bool(usable),
+        "strict": strict,
+        "strict_ok": zero_payg["strict_ok"],
         "usable_advisors": usable,
         "warnings": warnings,
         "antigravity": agy,
@@ -288,6 +426,8 @@ def collect_doctor_report(probe_advisors: bool = True, claude_probe_timeout: int
         "hermes": hermes,
         "local": local,
         "circuits": circuits,
+        "zero_payg": zero_payg,
+        "profiles": profiles,
     }
 
 
@@ -378,6 +518,23 @@ def _subsystem_state_label(key: str, online: bool) -> str:
     return "ONLINE" if online else "OFFLINE"
 
 
+def _render_zero_payg_and_profiles(zp: Dict[str, Any], prof: Dict[str, Any]) -> None:
+    if not (zp or prof):
+        return
+    print("\n[7] Zero-PAYG Guard & Triad-Owned Profiles")
+    if zp:
+        guard_label = "PASS" if zp.get("strict_ok", True) else "VIOLATION"
+        print(f"    - Guard:        {guard_label}")
+        if zp.get("host_metered_env"):
+            print(f"    - Host Env:     {', '.join(zp['host_metered_env'])} (stripped from child processes)")
+        for rec in zp.get("global_config_recommendations") or []:
+            print(f"    - Recommend:    {rec}")
+    if prof:
+        p_status = str(prof.get("status") or "unknown").upper()
+        note = " (run 'triad profiles --apply' to sync)" if prof.get("has_drift") else ""
+        print(f"    - Profiles:     {p_status}{note}")
+
+
 def _render_doctor_report(report: Dict[str, Any]) -> None:
     print("================================================================================")
     print("           AUTONOMOUS MULTI-AGENT TRIAD: SYSTEM HEALTH & COST AUDIT              ")
@@ -416,8 +573,16 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
 
     _render_circuits_section(report.get("circuits") or {})
 
+    zp = report.get("zero_payg") or {}
+    prof = report.get("profiles") or {}
+    _render_zero_payg_and_profiles(zp, prof)
+
     print("\n================================================================================")
-    if report["healthy"]:
+    if report.get("strict") and not report.get("strict_ok", True):
+        print("TRIAD AUDIT SUMMARY: FAILED (--strict zero-PAYG policy violation).")
+        for v in (zp.get("strict_violations") or []):
+            print(f"  x {v}")
+    elif report["healthy"]:
         print(f"TRIAD AUDIT SUMMARY: HEALTHY. Usable advisors: {', '.join(report['usable_advisors'])}.")
     else:
         print("TRIAD AUDIT SUMMARY: DEGRADED. No enabled advisor is currently usable.")
@@ -445,10 +610,11 @@ def cmd_doctor(args):
         removed = clear_cache()
         print(f"[Triad] Cleared {removed} cached advisor response(s).")
     quick = bool(getattr(args, "quick", False))
-    report = collect_doctor_report(probe_advisors=not quick)
+    strict = bool(getattr(args, "strict", False))
+    report = collect_doctor_report(probe_advisors=not quick, strict=strict)
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2, default=str))
     else:
         _render_doctor_report(report)
-    if not report["healthy"]:
+    if not report["healthy"] or (strict and not report.get("strict_ok", True)):
         sys.exit(1)

@@ -46,11 +46,17 @@ def _print_sync_report(report: dict, dry_run: bool) -> None:
             print(f"    - {h['repo']:<22} {status_tag:<16} {h['detail']}{action_note}")
         print()
 
+    p = report.get("profiles") or {}
+    if p and p.get("status") != "skipped":
+        print(f"[5] Triad-Owned Profiles: {p['status'].upper()}")
+        print(f"    - Root:    {p.get('root', '')}")
+        print(f"    - Details: {p.get('detail', '')}\n")
+
     print(_SECTION_RULE)
 
 
 def _print_sync_outcome(report: dict, dry_run: bool, check_mode: bool) -> None:
-    statuses = [report[k]["status"] for k in ("engine", "launchers", "skills") if report.get(k)]
+    statuses = [report[k]["status"] for k in ("engine", "launchers", "skills", "profiles") if report.get(k)]
     hook_actions = [h.get("action_taken") for h in report.get("hooks", [])]
     has_drift = (
         any(st in ("drift_detected", "warning", "degraded") for st in statuses)
@@ -97,6 +103,7 @@ def cmd_sync(args):
         "launchers": getattr(args, "launchers", False),
         "skills": getattr(args, "skills", False),
         "hooks": getattr(args, "hooks", False),
+        "profiles": getattr(args, "profiles", False),
     }
     comp = getattr(args, "component", None)
     if comp in flags:
@@ -114,6 +121,7 @@ def cmd_sync(args):
         include_launchers=flags["launchers"],
         include_skills=flags["skills"],
         include_hooks=flags["hooks"],
+        include_profiles=flags["profiles"],
     )
 
     if is_json:

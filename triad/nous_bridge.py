@@ -217,8 +217,16 @@ def nous_paid_allowed() -> bool:
 
 
 def validate_nous_model_pin(model: str) -> str:
-    """Refuse non-``:free`` Nous model pins unless NOUS_ALLOW_PAID=1."""
+    """Refuse metered provider prefixes and non-``:free`` Nous model pins unless NOUS_ALLOW_PAID=1."""
     cleaned = str(model or "").strip()
+    if cleaned:
+        try:
+            from triad.guard import validate_model_slug
+        except ImportError:
+            from guard import validate_model_slug
+        metered_err = validate_model_slug(cleaned)
+        if metered_err:
+            raise ValueError(metered_err)
     if cleaned and not is_free_nous_model(cleaned) and not nous_paid_allowed():
         raise ValueError(f"Refusing non-free Nous model pin {cleaned!r}; set NOUS_ALLOW_PAID=1 to override")
     return cleaned

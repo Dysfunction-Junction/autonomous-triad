@@ -147,6 +147,9 @@ _LAZY_EXPORT_MODULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
         "_mesh_list_tools",
         "cmd_mesh",
     )),
+    ("cli.profiles", (
+        "cmd_profiles",
+    )),
     ("patching", (
         "apply_patch_text",
         "_modes_match",
@@ -1762,6 +1765,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = subparsers.add_parser("doctor", help="Run comprehensive health and billing audit across all platforms (exit 1 if no advisor is usable)")
     p_doc.add_argument("--quick", action="store_true", help="Skip the live Claude probe (saves a Claude Pro turn)")
     p_doc.add_argument("--json", action="store_true", help="Emit the structured report as JSON")
+    p_doc.add_argument("--strict", action="store_true", help="Fail if any enabled advisor has unknown billing or would receive a metered key/base-URL override")
     p_doc.add_argument("--reset-circuits", action="store_true", help="Clear advisor circuit-breaker cooldowns before the audit")
     p_doc.add_argument("--clear-cache", action="store_true", help="Clear cached advisor responses before the audit")
 
@@ -1856,16 +1860,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     # sync
     p_sync = subparsers.add_parser("sync", help="Synchronize runtime engine, launchers, skills, and multi-repo git hooks")
-    p_sync.add_argument("component", nargs="?", default=None, choices=["engine", "launchers", "skills", "hooks", "all"], help="Optional single component to synchronize")
+    p_sync.add_argument("component", nargs="?", default=None, choices=["engine", "launchers", "skills", "hooks", "profiles", "all"], help="Optional single component to synchronize")
     p_sync.add_argument("--all", "-a", action="store_true", help="Synchronize all components (engine, launchers, skills, and install missing repo hooks)")
     p_sync.add_argument("--engine", action="store_true", help="Synchronize triad engine to ~/.agents/triad (verify/establish live junction)")
     p_sync.add_argument("--launchers", action="store_true", help="Synchronize triad CLI launchers to ~/.local/bin")
     p_sync.add_argument("--skills", action="store_true", help="Synchronize claude-advisor skill to ~/.agents/skills/claude-advisor")
     p_sync.add_argument("--hooks", action="store_true", help="Audit and install/update pre-commit hooks in active ecosystem repos")
+    p_sync.add_argument("--profiles", action="store_true", help="Synchronize Triad-owned advisor profiles under $TRIAD_STATE_DIR/profiles/")
     p_sync.add_argument("--dry-run", action="store_true", help="Preview synchronization actions without modifying filesystem")
     p_sync.add_argument("--check", action="store_true", help="Exit with code 2 if drift is detected in dry-run mode (useful for CI/gates)")
     p_sync.add_argument("--apply", action="store_true", help="Execute synchronization (overrides dry-run default from natural language)")
     p_sync.add_argument("--json", action="store_true", help="Output synchronization audit in structured JSON format")
+
+    # profiles
+    p_prof = subparsers.add_parser("profiles", help="Preview, check, or synchronize Triad-owned advisor profiles")
+    p_prof.add_argument("--advisor", action="append", default=None, help="Scope to a specific managed advisor (repeatable)")
+    p_prof.add_argument("--dry-run", action="store_true", help="Preview profile drift without modifying disk (default)")
+    p_prof.add_argument("--check", action="store_true", help="Exit with code 2 if profile drift is detected")
+    p_prof.add_argument("--apply", action="store_true", help="Write managed profiles with backups")
+    p_prof.add_argument("--json", action="store_true", help="Emit structured JSON report")
 
     # rewrite / prompt
     p_rw = subparsers.add_parser(
@@ -1910,7 +1923,7 @@ def _normalize_cli_argv(known_commands: set) -> None:
         return
     if sys.argv[1] == "sync" and len(sys.argv) > 2 and not sys.argv[2].startswith("-"):
         sub = sys.argv[2].lower()
-        if sub in {"engine", "launchers", "skills", "hooks", "all"}:
+        if sub in {"engine", "launchers", "skills", "hooks", "profiles", "all"}:
             sys.argv[2] = sub
         elif sub in ("status", "preview", "check", "audit"):
             sys.argv[2] = "--dry-run"
@@ -1928,7 +1941,7 @@ def main():
     known_commands = {
         "doctor", "review", "consult", "debug", "gate",
         "bench", "worktree", "auto", "intent", "run",
-        "listen", "serve", "hook", "mesh", "swarm", "sync",
+        "listen", "serve", "hook", "mesh", "swarm", "sync", "profiles",
         "agent", "rewrite", "prompt", "brief",
         "-h", "--help"
     }
@@ -1958,6 +1971,7 @@ def main():
         "mesh": lambda a: _lazy("cmd_mesh")(a),
         "swarm": lambda a: _lazy("cmd_mesh")(a),
         "sync": cmd_sync,
+        "profiles": lambda a: _lazy("cmd_profiles")(a),
         "agent": cmd_agent,
         "rewrite": cmd_rewrite,
         "prompt": cmd_rewrite,

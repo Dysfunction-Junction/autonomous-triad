@@ -1,6 +1,6 @@
 # Tag: `ops-runbook`
 
-[← index](../REPO_TAGS.md) · 31 files
+[← index](../REPO_TAGS.md) · 33 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -30,8 +30,10 @@
 | `skills/claude-advisor/SKILL.md` | `skills/claude-advisor/advisor.py` | `how does an agent load the advisor skill`<br>`when should an agent consult an advisor` |
 | `triad/claims.py` | `triad/decision_log.py`<br>`AGENTS.md` | `who is touching which path right now`<br>`how do I claim paths before editing`<br>`how do I release a claim` |
 | `triad/cli/doctor.py` | `triad/circuit.py`<br>`triad/nous_bridge.py`<br>`scripts/verify.ps1` | `what does triad doctor check`<br>`how do I see projected cost`<br>`which advisors are unhealthy` |
+| `triad/cli/profiles.py` | `triad/profiles.py`<br>`triad/triad_engine.py` | `how do I preview, check, or apply Triad-owned advisor profiles` |
 | `triad/cli/sync.py` | `triad/sync_manager.py` | `what does triad sync install`<br>`how do I keep the live install from drifting` |
 | `triad/decision_log.py` | `AGENTS.md`<br>`triad/claims.py` | `what was decided for this project and when`<br>`how do I append a decision`<br>`how do I read the last ten decisions` |
 | `triad/paths.py` | `triad/sync_manager.py`<br>`AGENTS.md` | `where does triad look for its install`<br>`how is the repo root resolved`<br>`where does ~/.agents come from` |
 | `triad/procutil.py` | `triad/advisor_manager.py`<br>`triad/server.py` | `how is a subprocess timed out`<br>`how is a port probed`<br>`what happens when a binary is missing` |
+| `triad/profiles.py` | `triad/paths.py`<br>`triad/sync_manager.py`<br>`triad/cli/profiles.py` | `where do Triad-owned profiles live`<br>`how are profile drift and backups handled`<br>`which advisor profiles does Triad manage` |
 | `triad/sync_manager.py` | `triad/paths.py`<br>`triad/cli/sync.py` | `what does a full sync install`<br>`where do junctions point`<br>`how are hooks installed across repos` |

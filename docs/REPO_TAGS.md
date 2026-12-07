@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `phase0/repo-health-and-lazy-connectors` · commit `7f156ec` · 115 tracked files.
+> Source: `git ls-files` · branch `phase1/guard-and-profiles` · commit `af5dd9a` · 119 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 111 / 115 files carry a tag header (96.5%). 4 untagged.
+**Coverage:** 115 / 119 files carry a tag header (96.6%). 4 untagged.
 
 ## How to read this
 
@@ -84,6 +84,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/cli/gate.py` | `cli`<br>`verification`<br>`notify`<br>`review` | `triad/notifier.py`<br>`triad/competition.py` |
 | `triad/cli/hook.py` | `cli`<br>`worktree`<br>`patching`<br>`verification` | `triad/worktree.py`<br>`triad/cli/mesh.py` |
 | `triad/cli/mesh.py` | `cli`<br>`mcp`<br>`protocol-contract` | `triad/server.py`<br>`AGENTS.md` |
+| `triad/cli/profiles.py` | `cli`<br>`sync`<br>`cost`<br>`ops-runbook` | `triad/profiles.py`<br>`triad/triad_engine.py` |
 | `triad/cli/review.py` | `cli`<br>`review`<br>`triage`<br>`advisor` | `triad/intent_engine.py`<br>`triad/competition.py` |
 | `triad/cli/sync.py` | `cli`<br>`sync`<br>`ops-runbook` | `triad/sync_manager.py` |
 | `triad/competition.py` | `advisor`<br>`review`<br>`cost` | `triad/advisor_manager.py`<br>`triad/triad_engine.py` |
@@ -91,6 +92,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/docker_runner.py` | `docker`<br>`verification` | `triad/morphogenetic.py`<br>`triad/bench/docker_harness.py` |
 | `triad/egress.py` | `egress`<br>`protocol-contract` | `triad/advisor_manager.py`<br>`triad/nous_bridge.py` |
 | `triad/gc.py` | `worktree`<br>`tooling` | `triad/worktree.py` |
+| `triad/guard.py` | `advisor`<br>`cost`<br>`routing` | `triad/advisor_manager.py`<br>`triad/advisors.json`<br>`triad/cli/doctor.py` |
 | `triad/intent_engine.py` | `intent`<br>`routing`<br>`review` | `triad/cli/review.py`<br>`triad/triad_engine.py`<br>`docs/ARCHITECTURE.md` |
 | `triad/morpho.py` | `morphogenetic`<br>`patching`<br>`verification` | `triad/morphogenetic.py`<br>`triad/docker_runner.py` |
 | `triad/morphogenetic.py` | `morphogenetic`<br>`patching`<br>`verification` | `triad/docker_runner.py`<br>`triad/worktree.py` |
@@ -99,6 +101,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/patching.py` | `patching`<br>`worktree`<br>`verification` | `triad/worktree.py`<br>`triad/triad_engine.py` |
 | `triad/paths.py` | `ops-runbook`<br>`sync` | `triad/sync_manager.py`<br>`AGENTS.md` |
 | `triad/procutil.py` | `ops-runbook`<br>`protocol-contract` | `triad/advisor_manager.py`<br>`triad/server.py` |
+| `triad/profiles.py` | `sync`<br>`advisor`<br>`cost`<br>`ops-runbook` | `triad/paths.py`<br>`triad/sync_manager.py`<br>`triad/cli/profiles.py` |
 | `triad/prompt_rewriter.py` | `intent`<br>`review` | `triad/intent_engine.py`<br>`triad/prw.py` |
 | `triad/prw.py` | `intent`<br>`cli` | `triad/prompt_rewriter.py` |
 | `triad/repo_index.py` | `tooling`<br>`local-llm`<br>`cache` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/setup-repo-knowledge.ps1` |
@@ -124,6 +127,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_morphogenetic.py` | `morphogenetic`<br>`test-fixture` | `triad/morphogenetic.py` |
 | `triad/tests/test_notifier.py` | `notify`<br>`test-fixture` | `triad/notifier.py` |
 | `triad/tests/test_nous_bridge.py` | `nous`<br>`test-fixture` | `triad/nous_bridge.py` |
+| `triad/tests/test_phase1_guard_and_profiles.py` | `advisor`<br>`cost`<br>`sync`<br>`verification`<br>`test-fixture` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` |
 | `triad/tests/test_prompt_rewriter.py` | `intent`<br>`review`<br>`test-fixture` | `triad/prompt_rewriter.py` |
 | `triad/tests/test_repo_index.py` | `tooling`<br>`local-llm`<br>`test-fixture` | `triad/repo_index.py` |
 | `triad/tests/test_response_cache.py` | `cache`<br>`test-fixture` | `triad/response_cache.py` |
@@ -142,13 +146,13 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 18 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 21 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 10 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 3 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
-| `cli` | 20 | [tags/cli.md](tags/cli.md) |
-| `cost` | 15 | [tags/cost.md](tags/cost.md) |
+| `cli` | 21 | [tags/cli.md](tags/cli.md) |
+| `cost` | 19 | [tags/cost.md](tags/cost.md) |
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
@@ -160,18 +164,18 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `morphogenetic` | 6 | [tags/morphogenetic.md](tags/morphogenetic.md) |
 | `notify` | 3 | [tags/notify.md](tags/notify.md) |
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
-| `ops-runbook` | 31 | [tags/ops-runbook.md](tags/ops-runbook.md) |
+| `ops-runbook` | 33 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 6 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 15 | [tags/review.md](tags/review.md) |
-| `routing` | 12 | [tags/routing.md](tags/routing.md) |
+| `routing` | 13 | [tags/routing.md](tags/routing.md) |
 | `server` | 2 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
-| `sync` | 9 | [tags/sync.md](tags/sync.md) |
-| `test-fixture` | 26 | [tags/test-fixture.md](tags/test-fixture.md) |
+| `sync` | 12 | [tags/sync.md](tags/sync.md) |
+| `test-fixture` | 27 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 28 | [tags/verification.md](tags/verification.md) |
+| `verification` | 29 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 7 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

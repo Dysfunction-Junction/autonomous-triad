@@ -12,6 +12,7 @@ packages/triad/triad/
 triad/triad_engine.py
 triad/morphogenetic.py
 triad/advisor_manager.py
+triad/guard.py
 triad/protected_paths.txt
 triad/ts_verify/
 packages/allowlist/
