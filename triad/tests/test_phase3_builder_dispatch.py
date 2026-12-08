@@ -25,6 +25,7 @@ from triad.dispatcher import (
     DispatchHooks,
     DispatchOptions,
     _run_docker_builder,
+    _run_worktree_gate,
     extract_worktree_diff,
     run_builder_dispatch,
     validate_builder_containment,
@@ -455,6 +456,18 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
             diff = extract_worktree_diff(repo)
             self.assertIn("new_mod.py", diff)
             self.assertIn("VALUE = 42", diff)
+
+    def test_worktree_gate_timeout_returns_failure_tuple(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = _init_temp_git_repo(Path(td) / "repo")
+            (repo / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8", newline="\n")
+            with patch(
+                "triad.dispatcher.subprocess.run",
+                side_effect=[subprocess.CompletedProcess(["git"], 0), subprocess.TimeoutExpired(["py"], 60)],
+            ):
+                ok, msg = _run_worktree_gate(repo)
+            self.assertFalse(ok)
+            self.assertIn("Gate timed out", msg)
 
     def test_cli_execute_invokes_dispatcher(self):
         buf = io.StringIO()

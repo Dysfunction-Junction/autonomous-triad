@@ -261,16 +261,21 @@ def _run_worktree_gate(
     git_env["TRIAD_GATE_ACTIVE"] = "1"
 
     test_timeout = int(git_env.get("TRIAD_TEST_TIMEOUT", "300"))
-    proc = subprocess.run(
-        [sys.executable, "-c", _GATE_SUBPROCESS_SCRIPT],
-        cwd=wt_str,
-        env=git_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=max(60, test_timeout * max(1, max_retries + 1) + 30),
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", _GATE_SUBPROCESS_SCRIPT],
+            cwd=wt_str,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(60, test_timeout * max(1, max_retries + 1) + 30),
+        )
+    except subprocess.TimeoutExpired as exc:
+        return False, f"Gate timed out after {exc.timeout}s in isolated worktree"
+    except OSError as exc:
+        return False, f"Gate error: {exc}"
     if proc.returncode == 0:
         return True, "Gate checks passed"
     detail = "\n".join(part for part in (proc.stdout.strip(), proc.stderr.strip()) if part)
@@ -609,60 +614,59 @@ def _finish_success(
     return None, _attempt_failure("patch_apply_failed", promo_msg, reviews=ctx["reviews"])
 
 
-def _run_dispatch_cycle(
-    prompt: str,
-    *,
-    repo_root: Path,
-    ref: str,
-    lane: Optional[str],
-    context: Optional[str],
-    files: Optional[Sequence[Union[str, Path]]],
-    estimated_tokens: Optional[int],
-    containment: str,
-    apply_verified: bool,
-    config_path: Optional[Union[str, Path]],
-    state_dir_override: Optional[Path],
-    opts: DispatchOptions,
-    hooks: DispatchHooks,
-    parent_wt_tree: str,
-    tried_on_advisor_error: set[str],
-    ctx: Dict[str, Any],
-    strikes: int,
-    prior_summary: str,
-) -> Tuple[Optional[Dict[str, Any]], int, str]:
+@dataclass
+class _DispatchState:
+    prompt: str
+    repo_root: Path
+    ref: str
+    lane: Optional[str]
+    context: Optional[str]
+    files: Optional[Sequence[Union[str, Path]]]
+    estimated_tokens: Optional[int]
+    containment: str
+    apply_verified: bool
+    config_path: Optional[Union[str, Path]]
+    state_dir_override: Optional[Path]
+    opts: DispatchOptions
+    hooks: DispatchHooks
+    parent_wt_tree: str
+    tried_on_advisor_error: set[str]
+    ctx: Dict[str, Any]
+    strikes: int
+    prior_summary: str
+
+
+def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
     plan = select_route(
-        prompt,
-        context=context,
-        files=files,
-        estimated_tokens=estimated_tokens,
+        state.prompt,
+        context=state.context,
+        files=state.files,
+        estimated_tokens=state.estimated_tokens,
         role="builder",
-        strike=strikes,
-        explicit_lane=lane,
-        probe_mode=opts.probe_mode,
-        config_path=config_path,
-        probe_cache_dir=state_dir_override,
+        strike=state.strikes,
+        explicit_lane=state.lane,
+        probe_mode=state.opts.probe_mode,
+        config_path=state.config_path,
+        probe_cache_dir=state.state_dir_override,
     )
-    ctx["lane"] = str(plan.get("lane") or lane or "coding")
+    ctx = state.ctx
+    ctx["lane"] = str(plan.get("lane") or state.lane or "coding")
     builder, backend, contain_errors = _select_contained_builder(
-        plan, config_path, tried_on_advisor_error, containment, hooks.docker_runner,
+        plan, state.config_path, state.tried_on_advisor_error, state.containment, state.hooks.docker_runner,
     )
     if builder is None:
         no_builder_msg = "; ".join(contain_errors) or _format_skipped_reasons(plan) or "No contained builder ready"
-        return (
-            _make_dispatch_result(
-                ok=False,
-                status="no_contained_builder",
-                strikes=strikes,
-                builder=ctx["builder"],
-                vendor=ctx["vendor"],
-                lane=ctx["lane"],
-                containment=ctx["backend"],
-                reviews=ctx["reviews"],
-                decision_block_id=ctx["block_id"],
-                summary=no_builder_msg,
-            ),
-            strikes,
-            prior_summary,
+        return _make_dispatch_result(
+            ok=False,
+            status="no_contained_builder",
+            strikes=state.strikes,
+            builder=ctx["builder"],
+            vendor=ctx["vendor"],
+            lane=ctx["lane"],
+            containment=ctx["backend"],
+            reviews=ctx["reviews"],
+            decision_block_id=ctx["block_id"],
+            summary=no_builder_msg,
         )
 
     ctx["builder"] = str(builder.get("name") or "")
@@ -670,70 +674,68 @@ def _run_dispatch_cycle(
     ctx["backend"] = backend
 
     attempt = _run_single_builder_attempt(
-        repo_root=repo_root,
-        ref=ref,
+        repo_root=state.repo_root,
+        ref=state.ref,
         builder=builder,
         backend=backend,
-        prompt=prompt,
-        context=context,
-        prior_summary=prior_summary,
+        prompt=state.prompt,
+        context=state.context,
+        prior_summary=state.prior_summary,
         lane=ctx["lane"],
-        config_path=config_path,
-        options=opts,
-        hooks=hooks,
+        config_path=state.config_path,
+        options=state.opts,
+        hooks=state.hooks,
     )
     ctx["reviews"] = attempt.get("reviews") or []
 
     if attempt["ok"]:
         done, attempt = _finish_success(
             attempt=attempt,
-            apply_verified=apply_verified,
-            repo_root=repo_root,
-            parent_wt_tree=parent_wt_tree,
-            prompt=prompt,
-            lane=lane,
-            state_dir_override=state_dir_override,
-            options=opts,
+            apply_verified=state.apply_verified,
+            repo_root=state.repo_root,
+            parent_wt_tree=state.parent_wt_tree,
+            prompt=state.prompt,
+            lane=state.lane,
+            state_dir_override=state.state_dir_override,
+            options=state.opts,
             ctx=ctx,
-            strikes=strikes,
+            strikes=state.strikes,
         )
         if done is not None:
-            return done, strikes, prior_summary
+            return done
 
     if attempt["advisor_failure"]:
         if attempt.get("stage") == "review":
-            return (
-                _make_dispatch_result(
-                    ok=False,
-                    status="reviewer_unavailable",
-                    strikes=strikes,
-                    builder=ctx["builder"],
-                    vendor=ctx["vendor"],
-                    lane=ctx["lane"],
-                    containment=ctx["backend"],
-                    reviews=ctx["reviews"],
-                    decision_block_id=ctx["block_id"],
-                    summary=str(attempt.get("summary") or "Blind reviewer unavailable"),
-                ),
-                strikes,
-                prior_summary,
+            return _make_dispatch_result(
+                ok=False,
+                status="reviewer_unavailable",
+                strikes=state.strikes,
+                builder=ctx["builder"],
+                vendor=ctx["vendor"],
+                lane=ctx["lane"],
+                containment=ctx["backend"],
+                reviews=ctx["reviews"],
+                decision_block_id=ctx["block_id"],
+                summary=str(attempt.get("summary") or "Blind reviewer unavailable"),
             )
-        tried_on_advisor_error.add(ctx["builder"])
-        return None, strikes, prior_summary
+        state.tried_on_advisor_error.add(ctx["builder"])
+        return None
 
-    tried_on_advisor_error.clear()
+    state.tried_on_advisor_error.clear()
     strike_res = record_task_strike(
-        repo_root,
-        prompt,
+        state.repo_root,
+        state.prompt,
         kind=str(attempt["failure_kind"] or "gate_failed"),
         summary=str(attempt["summary"] or ""),
         advisor=ctx["builder"],
-        lane=lane,
-        state_dir_override=state_dir_override,
-        log_path=opts.log_path,
+        lane=state.lane,
+        state_dir_override=state.state_dir_override,
+        log_path=state.opts.log_path,
     )
     ctx["block_id"] = strike_res.get("decision_block_id")
-    return None, int(strike_res["strikes"]), str(strike_res["summary"] or "")
+    state.strikes = int(strike_res["strikes"])
+    state.prior_summary = str(strike_res["summary"] or "")
+    return None
 
 
 def run_builder_dispatch(
@@ -769,43 +771,41 @@ def run_builder_dispatch(
             summary=strike_entry.get("last_summary") or "Task stopped by two-strike rule",
         )
 
-    prior_summary = str(strike_entry.get("last_summary") or "")
-    tried_on_advisor_error: set[str] = set()
-    ctx: Dict[str, Any] = {"builder": None, "vendor": "", "lane": lane or "", "backend": "", "reviews": [], "block_id": None}
+    state = _DispatchState(
+        prompt=prompt,
+        repo_root=repo_root,
+        ref=ref,
+        lane=lane,
+        context=context,
+        files=files,
+        estimated_tokens=estimated_tokens,
+        containment=containment,
+        apply_verified=apply_verified,
+        config_path=config_path,
+        state_dir_override=state_dir_override,
+        opts=opts,
+        hooks=active_hooks,
+        parent_wt_tree=parent_state["wt_tree"],
+        tried_on_advisor_error=set(),
+        ctx={"builder": None, "vendor": "", "lane": lane or "", "backend": "", "reviews": [], "block_id": None},
+        strikes=strikes,
+        prior_summary=str(strike_entry.get("last_summary") or ""),
+    )
 
-    while strikes < MAX_TASK_STRIKES:
-        done, strikes, prior_summary = _run_dispatch_cycle(
-            prompt,
-            repo_root=repo_root,
-            ref=ref,
-            lane=lane,
-            context=context,
-            files=files,
-            estimated_tokens=estimated_tokens,
-            containment=containment,
-            apply_verified=apply_verified,
-            config_path=config_path,
-            state_dir_override=state_dir_override,
-            opts=opts,
-            hooks=active_hooks,
-            parent_wt_tree=parent_state["wt_tree"],
-            tried_on_advisor_error=tried_on_advisor_error,
-            ctx=ctx,
-            strikes=strikes,
-            prior_summary=prior_summary,
-        )
+    while state.strikes < MAX_TASK_STRIKES:
+        done = _run_dispatch_cycle(state)
         if done is not None:
             return done
 
     return _make_dispatch_result(
         ok=False,
         status=_STATUS_STOPPED,
-        strikes=strikes,
-        builder=ctx["builder"],
-        vendor=ctx["vendor"],
-        lane=ctx["lane"],
-        containment=ctx["backend"],
-        reviews=ctx["reviews"],
-        decision_block_id=ctx["block_id"],
-        summary=prior_summary,
+        strikes=state.strikes,
+        builder=state.ctx["builder"],
+        vendor=state.ctx["vendor"],
+        lane=state.ctx["lane"],
+        containment=state.ctx["backend"],
+        reviews=state.ctx["reviews"],
+        decision_block_id=state.ctx["block_id"],
+        summary=state.prior_summary,
     )
