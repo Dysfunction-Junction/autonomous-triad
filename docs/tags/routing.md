@@ -1,6 +1,6 @@
 # Tag: `routing`
 
-[← index](../REPO_TAGS.md) · 21 files
+[← index](../REPO_TAGS.md) · 23 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -15,6 +15,7 @@
 | `triad/capability_probe.py` | `triad/advisor_manager.py`<br>`triad/router.py`<br>`triad/paths.py` | `how are CLI flags and models probed`<br>`where are capability probe results cached`<br>`what happens when a capability probe fails` |
 | `triad/cli/dispatch.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/triad_engine.py` | `how do I preview a routed dispatch without spawning an advisor` |
 | `triad/dispatcher.py` | `triad/router.py`<br>`triad/strikes.py`<br>`triad/blind_review.py`<br>`triad/worktree.py`<br>`triad/patching.py`<br>`triad/docker_runner.py` | `how does triad dispatch builders safely in isolated worktrees`<br>`how does apply-verified promote worktree diffs` |
+| `triad/efficiency.py` | `triad/advisor_manager.py`<br>`triad/strikes.py`<br>`triad/cli/efficiency.py`<br>`triad/cli/ledger.py` | `how does triad compute efficiency and token source breakdowns`<br>`how does triad export ledger entries` |
 | `triad/guard.py` | `triad/advisor_manager.py`<br>`triad/advisors.json`<br>`triad/cli/doctor.py` | `which env vars are stripped from advisor subprocesses`<br>`how is billing validated`<br>`which model prefixes are refused` |
 | `triad/intent_engine.py` | `triad/cli/review.py`<br>`triad/triad_engine.py`<br>`docs/ARCHITECTURE.md` | `how is a prompt classified`<br>`what makes a task high stakes`<br>`when is it auto-adjudicated` |
 | `triad/nous_bridge.py` | `triad/advisor_manager.py`<br>`triad/cli/doctor.py` | `which nous models are tried and in what order`<br>`what is the per-model timeout`<br>`when does the free cascade fall through` |
@@ -25,3 +26,4 @@
 | `triad/tests/test_lazy_connectors.py` | `triad/paths.py`<br>`triad/advisor_manager.py`<br>`triad/triad_engine.py`<br>`triad/cli/doctor.py` | `are connectors lazy loaded`<br>`does load_config cache by mtime`<br>`does doctor warn on OPENAI_API_KEY` |
 | `triad/tests/test_phase2_routing_preview.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/cli/dispatch.py`<br>`triad/advisors.json` | `do the §5.4 prompts land in canonical lanes`<br>`does probe failure fall back to CLI default`<br>`are disabled CLIs never selected` |
 | `triad/tests/test_phase3_builder_dispatch.py` | `triad/dispatcher.py`<br>`triad/blind_review.py`<br>`triad/strikes.py`<br>`triad/cli/dispatch.py` | `how does builder containment ban --yolo`<br>`when does strike 2 stop tasks and log to decision_log` |
+| `triad/tests/test_phase4_measurement_and_brief.py` | `triad/efficiency.py`<br>`triad/cli/efficiency.py`<br>`triad/cli/ledger.py`<br>`triad/prompt_rewriter.py`<br>`triad/advisor_manager.py` | `how do efficiency totals match the ledger`<br>`how are token sources labeled` |

@@ -19,7 +19,8 @@ import json
 import re
 import sys
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
     from triad.intent_engine import IntentClassification, classify_intent
@@ -401,6 +402,186 @@ def _merge_rewrite_constraints(original: str, extra_constraints: Optional[Sequen
     return user_constraints, constraints
 
 
+@dataclass(frozen=True)
+class RepoContextOptions:
+    """Bounds and path overrides for §5.8 compact repository context."""
+
+    max_agents_chars: int = 2500
+    decision_log_limit: int = 20
+    index_limit: int = 5
+    decision_log_path: Optional[Path] = None
+    index_state_dir: Optional[Path] = None
+
+
+def _is_safe_regular_file(root: Path, candidate: Path) -> bool:
+    try:
+        if candidate.is_symlink() or (hasattr(candidate, "is_junction") and candidate.is_junction()):
+            return False
+        resolved_root = root.resolve()
+        resolved_file = candidate.resolve()
+        return resolved_file.is_relative_to(resolved_root) and candidate.is_file()
+    except OSError:
+        return False
+
+
+def _load_truncated_agents_md(repo_root: Path, max_chars: int = 2500) -> str:
+    limit = max(0, int(max_chars))
+    agents_file = repo_root / "AGENTS.md"
+    if limit == 0 or not _is_safe_regular_file(repo_root, agents_file):
+        return ""
+    try:
+        raw = agents_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not raw or len(raw) <= limit:
+        return raw
+    return raw[: max(1, limit - 16)].rstrip() + "\n... [truncated]"
+
+
+def _load_recent_decision_log(
+    repo_root: Path,
+    limit: int = 20,
+    log_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    if limit <= 0:
+        return []
+    try:
+        from triad.decision_log import query_blocks
+    except ImportError:
+        from decision_log import query_blocks  # type: ignore
+    try:
+        return query_blocks(project=repo_root.name, limit=limit, log_path=log_path)
+    except Exception:
+        return []
+
+
+def _expected_index_db_path(repo_root: Path, base_state: Path) -> Path:
+    import hashlib
+    import os as _os
+
+    try:
+        from triad.repo_index import _is_windows  # optional
+        is_win = _is_windows()
+    except Exception:
+        is_win = _os.name == "nt"
+    key_str = str(repo_root).casefold() if is_win else str(repo_root)
+    digest_hex = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:24]
+    return base_state / f"{digest_hex}.sqlite3"
+
+
+def _load_repo_index_hits(
+    repo_root: Path,
+    query: str,
+    limit: int = 5,
+    state_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    if limit <= 0 or not (query or "").strip():
+        return []
+    try:
+        from triad.procutil import is_port_open
+        from triad.repo_index import DEFAULT_STATE, RepoIndex
+    except ImportError:
+        from procutil import is_port_open  # type: ignore
+        from repo_index import DEFAULT_STATE, RepoIndex  # type: ignore
+
+    base_state = Path(state_dir).resolve() if state_dir is not None else DEFAULT_STATE.resolve()
+    try:
+        resolved_repo = repo_root.resolve(strict=True)
+    except OSError:
+        return []
+    if not _expected_index_db_path(resolved_repo, base_state).is_file():
+        return []
+
+    embed_fn = None if is_port_open("127.0.0.1", 8081, timeout=0.1) else (lambda _texts: None)
+    try:
+        idx = RepoIndex(resolved_repo, state_dir=base_state, embedder=embed_fn)
+        return idx.search(query.strip()[:400], limit=min(50, limit))
+    except Exception:
+        return []
+
+
+def _sanitize_context_block(text: str, repo_root: Path) -> str:
+    try:
+        from triad.egress import sanitize_egress
+    except ImportError:
+        from egress import sanitize_egress  # type: ignore
+    return sanitize_egress(text, root=repo_root)
+
+
+def build_repo_brief_context(
+    prompt: str,
+    repo_root: Union[str, Path],
+    opts: Optional[RepoContextOptions] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Collect truncated AGENTS.md, recent decision-log entries, and repo-index paths."""
+    cfg = opts or RepoContextOptions()
+    root = Path(repo_root).resolve()
+    agents_excerpt = _load_truncated_agents_md(root, max_chars=cfg.max_agents_chars)
+    ledger_entries = _load_recent_decision_log(root, limit=cfg.decision_log_limit, log_path=cfg.decision_log_path)
+    index_hits = _load_repo_index_hits(root, prompt, limit=cfg.index_limit, state_dir=cfg.index_state_dir)
+
+    sections: List[str] = []
+    if agents_excerpt:
+        sections.append(f"### AGENTS.md (excerpt)\n{agents_excerpt}")
+    if ledger_entries:
+        ledger_lines = [
+            f"- [{b.get('status', 'proposed')}] {b.get('id', '')}: {b.get('intent', '')} -> {str(b.get('reasoning', ''))[:140]}"
+            for b in ledger_entries
+        ]
+        sections.append("### Recent decision log\n" + "\n".join(ledger_lines))
+    if index_hits:
+        hit_lines = [
+            f"- {h.get('path', '')} ({h.get('retrieval', 'keyword')}, score={h.get('score', 0)})"
+            for h in index_hits
+        ]
+        sections.append("### Indexed repo matches\n" + "\n".join(hit_lines))
+
+    raw_block = "\n\n".join(sections)
+    sanitized_block = _sanitize_context_block(raw_block, root) if raw_block else ""
+    stats = {
+        "agents_chars": len(agents_excerpt),
+        "decision_entries": len(ledger_entries),
+        "index_hits": len(index_hits),
+        "raw_chars": len(raw_block),
+        "sanitized_chars": len(sanitized_block),
+    }
+    return sanitized_block, stats
+
+
+def _resolve_effective_context(
+    original: str,
+    context: Optional[str],
+    cwd: Optional[str],
+    *,
+    include_repo_context: bool,
+    repo_root: Optional[Union[str, Path]],
+    repo_context_opts: Optional[RepoContextOptions],
+) -> Tuple[Optional[str], str, Optional[Dict[str, Any]]]:
+    if not include_repo_context:
+        return context, "", None
+    target_root = Path(repo_root) if repo_root is not None else Path(cwd or ".")
+    repo_block, repo_stats = build_repo_brief_context(original, target_root, opts=repo_context_opts)
+    if not repo_block:
+        return context, "", repo_stats
+    base = context.strip() if context and context.strip() else ""
+    merged = f"{base}\n\n{repo_block}" if base else repo_block
+    return merged, repo_block, repo_stats
+
+
+def _apply_debug_fallback(original: str, classification: IntentClassification) -> IntentClassification:
+    if classification.intent != "GENERAL" or not _ERROR_HINT_RE.search(original):
+        return classification
+    from copy import copy
+
+    updated = copy(classification)
+    updated.intent = "DEBUG"
+    updated.suggested_mode = "debug"
+    updated.task_category = "coding"
+    updated.confidence = max(updated.confidence, 0.82)
+    updated.reason = "Error/failure keywords detected by prompt rewriter"
+    return updated
+
+
 def rewrite_prompt(
     prompt: str,
     *,
@@ -409,6 +590,9 @@ def rewrite_prompt(
     cwd: Optional[str] = None,
     extra_constraints: Optional[Sequence[str]] = None,
     style: str = "brief",  # brief | markdown | compact
+    include_repo_context: bool = False,
+    repo_root: Optional[Union[str, Path]] = None,
+    repo_context_opts: Optional[RepoContextOptions] = None,
 ) -> RewrittenPrompt:
     """
     Expand a raw prompt into a fully-detailed agent brief.
@@ -416,19 +600,17 @@ def rewrite_prompt(
     Zero external API calls. Deterministic and fast.
     """
     original = (prompt or "").strip()
-    classification = classify_intent(original, context=context, diff=diff)
+    effective_context, repo_block, repo_stats = _resolve_effective_context(
+        original,
+        context,
+        cwd,
+        include_repo_context=include_repo_context,
+        repo_root=repo_root,
+        repo_context_opts=repo_context_opts,
+    )
+    classification = _apply_debug_fallback(original, classify_intent(original, context=effective_context, diff=diff))
 
-    if classification.intent == "GENERAL" and _ERROR_HINT_RE.search(original):
-        from copy import copy
-
-        classification = copy(classification)
-        classification.intent = "DEBUG"
-        classification.suggested_mode = "debug"
-        classification.task_category = "coding"
-        classification.confidence = max(classification.confidence, 0.82)
-        classification.reason = "Error/failure keywords detected by prompt rewriter"
-
-    paths = _merge_rewrite_paths(original, context)
+    paths = _merge_rewrite_paths(original, effective_context)
     user_constraints, constraints = _merge_rewrite_constraints(original, extra_constraints)
 
     is_question = bool(_QUESTION_RE.search(original)) and not bool(_ACTION_RE.search(original))
@@ -456,8 +638,10 @@ def rewrite_prompt(
         ambiguities=ambiguities,
         missing=missing,
         efficiency=efficiency,
-        context=context,
+        context=effective_context,
     )
+    input_chars = len(original) + len(context or "") + len(diff or "") + len(repo_block)
+    output_chars = len(rewritten)
 
     return RewrittenPrompt(
         original=original,
@@ -480,9 +664,16 @@ def rewrite_prompt(
         efficiency_notes=efficiency,
         metadata={
             "style": style,
-            "has_context": bool(context and context.strip()),
+            "has_context": bool(effective_context and effective_context.strip()),
             "has_diff": bool(diff and diff.strip()),
             "intent_reason": classification.reason,
+            "size_metrics": {
+                "input_chars": input_chars,
+                "output_chars": output_chars,
+                "estimated_input_tokens": round(input_chars / 3.5, 1),
+                "estimated_output_tokens": round(output_chars / 3.5, 1),
+                "repo_context": repo_stats,
+            },
         },
     )
 
