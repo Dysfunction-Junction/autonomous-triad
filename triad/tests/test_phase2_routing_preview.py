@@ -155,7 +155,7 @@ class TestSpecialistPreservationAndRouting(unittest.TestCase):
             root = Path(td)
             cfg_path = self._sample_cfg(root)
             with patch.dict(os.environ, {"TRIAD_NO_OVERLAY": "1", "TRIAD_STATE_DIR": str(root / "state")}), \
-                 patch("triad.router.os.name", "nt"), \
+                 patch("triad.router._is_windows", return_value=True), \
                  patch("triad.router.advisor_is_ready", return_value=(True, "")), \
                  patch("triad.router.is_circuit_open", return_value=False):
                 clear_config_cache()

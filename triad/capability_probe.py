@@ -243,8 +243,26 @@ def probe_advisor_capabilities(
             "error": None,
         }
 
+    resolved_bin = _resolve_probe_binary(eff)
+    if not resolved_bin:
+        return {
+            "ok": False,
+            "status": "binary_missing",
+            "advisor": name,
+            "supported_flags": [],
+            "confirmed_models": [],
+            "from_cache": False,
+            "error": "advisor binary not found",
+        }
+
+    probe_args, ttl_hours, expected_flags = _probe_settings(eff)
+    binary_sig = {
+        "binary": resolved_bin,
+        "binary_mtime_ns": _binary_mtime_ns(resolved_bin),
+        "args": probe_args,
+    }
     if not force_refresh:
-        cached = read_cached_probe(eff, base_dir=base_dir)
+        cached = read_cached_probe(eff, base_dir=base_dir, binary_sig=binary_sig)
         if cached is not None:
             return cached
 
@@ -259,19 +277,6 @@ def probe_advisor_capabilities(
             "error": "no cached capability probe",
         }
 
-    resolved_bin = _resolve_probe_binary(eff)
-    if not resolved_bin:
-        return {
-            "ok": False,
-            "status": "binary_missing",
-            "advisor": name,
-            "supported_flags": [],
-            "confirmed_models": [],
-            "from_cache": False,
-            "error": "advisor binary not found",
-        }
-
-    probe_args, ttl_hours, expected_flags = _probe_settings(eff)
     result = _run_live_probe(eff, resolved_bin, probe_args, ttl_hours, expected_flags, timeout)
     if result.get("ok"):
         try:
@@ -297,6 +302,28 @@ def _log_probe_fallback(advisor_name: str, reason: str, probe_status: Any, log_s
         print(f"[Triad Probe] {advisor_name}: {reason}; using CLI default.", file=sys.stderr)
 
 
+def _check_probe_confirmation(
+    advisor: Mapping[str, Any],
+    probe_result: Mapping[str, Any],
+    req_model: Optional[str],
+    eff_effort: Optional[str],
+) -> Optional[str]:
+    if not probe_result.get("ok"):
+        return str(probe_result.get("error") or probe_result.get("status") or "probe unavailable")
+    probe_cfg = advisor.get("capability_probe") if isinstance(advisor.get("capability_probe"), dict) else {}
+    effort_flag = str(probe_cfg.get("effort_flag") or "--effort")
+    model_flag = str(probe_cfg.get("model_flag") or "--model")
+    supported = set(probe_result.get("supported_flags") or [])
+    confirmed_models = set(probe_result.get("confirmed_models") or [])
+    if eff_effort and effort_flag not in supported:
+        return f"flag {effort_flag} not confirmed by capability probe"
+    if req_model and model_flag not in supported:
+        return f"flag {model_flag} not confirmed by capability probe"
+    if req_model and confirmed_models and req_model not in confirmed_models:
+        return f"model {req_model!r} not confirmed by capability probe"
+    return None
+
+
 def resolve_lane_model_and_effort(
     advisor: Mapping[str, Any],
     lane: str,
@@ -313,21 +340,7 @@ def resolve_lane_model_and_effort(
     req_effort = lane_cfg.get("effort") if isinstance(lane_cfg.get("effort"), str) else None
     eff_effort, escalated = _escalate_effort(req_effort, strike)
 
-    probe_cfg = advisor.get("capability_probe") if isinstance(advisor.get("capability_probe"), dict) else {}
-    effort_flag = str(probe_cfg.get("effort_flag") or "--effort")
-    model_flag = str(probe_cfg.get("model_flag") or "--model")
-    supported = set(probe_result.get("supported_flags") or [])
-    confirmed_models = set(probe_result.get("confirmed_models") or [])
-
-    fallback_reason: Optional[str] = None
-    if not probe_result.get("ok"):
-        fallback_reason = str(probe_result.get("error") or probe_result.get("status") or "probe unavailable")
-    elif eff_effort and effort_flag not in supported:
-        fallback_reason = f"flag {effort_flag} not confirmed by capability probe"
-    elif req_model and model_flag not in supported:
-        fallback_reason = f"flag {model_flag} not confirmed by capability probe"
-    elif req_model and confirmed_models and req_model not in confirmed_models:
-        fallback_reason = f"model {req_model!r} not confirmed by capability probe"
+    fallback_reason = _check_probe_confirmation(advisor, probe_result, req_model, eff_effort)
 
     if fallback_reason is not None:
         _log_probe_fallback(name, fallback_reason, probe_result.get("status"), log_stream)

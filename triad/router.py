@@ -201,6 +201,10 @@ def classify_lane(
     }
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _evaluate_candidate(
     adv: Dict[str, Any],
     lane: str,
@@ -229,7 +233,7 @@ def _evaluate_candidate(
         return None, guard_err or "blocked by zero-PAYG guard"
     if is_circuit_open(name):
         return None, "circuit open"
-    if os.name == "nt" and est_chars > WINDOWS_ARGV_CHAR_LIMIT and eff.get("input_mode") == "arg":
+    if _is_windows() and est_chars > WINDOWS_ARGV_CHAR_LIMIT and eff.get("input_mode") == "arg":
         return None, f"argv input_mode exceeds {WINDOWS_ARGV_CHAR_LIMIT}-char Windows limit"
 
     ready, why = advisor_is_ready(eff)
