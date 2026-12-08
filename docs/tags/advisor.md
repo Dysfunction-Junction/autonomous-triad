@@ -1,6 +1,6 @@
 # Tag: `advisor`
 
-[← index](../REPO_TAGS.md) · 26 files
+[← index](../REPO_TAGS.md) · 27 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -18,6 +18,7 @@
 | `triad/cli/dispatch.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/triad_engine.py` | `how do I preview a routed dispatch without spawning an advisor` |
 | `triad/cli/review.py` | `triad/intent_engine.py`<br>`triad/competition.py` | `what review modes exist`<br>`how do I consult an advisor from the shell`<br>`what does triage decide` |
 | `triad/competition.py` | `triad/advisor_manager.py`<br>`triad/triad_engine.py` | `how do two advisors run at once`<br>`how is a structured synthesis built`<br>`what happens when both agree` |
+| `triad/efficiency.py` | `triad/advisor_manager.py`<br>`triad/strikes.py`<br>`triad/cli/efficiency.py`<br>`triad/cli/ledger.py` | `how does triad compute efficiency and token source breakdowns`<br>`how does triad export ledger entries` |
 | `triad/guard.py` | `triad/advisor_manager.py`<br>`triad/advisors.json`<br>`triad/cli/doctor.py` | `which env vars are stripped from advisor subprocesses`<br>`how is billing validated`<br>`which model prefixes are refused` |
 | `triad/profiles.py` | `triad/paths.py`<br>`triad/sync_manager.py`<br>`triad/cli/profiles.py` | `where do Triad-owned profiles live`<br>`how are profile drift and backups handled`<br>`which advisor profiles does Triad manage` |
 | `triad/router.py` | `triad/intent_engine.py`<br>`triad/advisor_manager.py`<br>`triad/capability_probe.py`<br>`triad/guard.py` | `how does canonical lane routing work`<br>`how is Claude quota preserved`<br>`how does triad dispatch select a route` |

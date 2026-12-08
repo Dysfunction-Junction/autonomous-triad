@@ -153,6 +153,12 @@ _LAZY_EXPORT_MODULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("cli.dispatch", (
         "cmd_dispatch",
     )),
+    ("cli.efficiency", (
+        "cmd_efficiency",
+    )),
+    ("cli.ledger", (
+        "cmd_ledger",
+    )),
     ("patching", (
         "apply_patch_text",
         "_modes_match",
@@ -1672,11 +1678,16 @@ def _read_rewrite_inputs(args: Any) -> Tuple[str, str, str]:
 def cmd_rewrite(args):
     """Expand a sparse prompt into a fully-specified agent brief (local, zero-cost by default)."""
     try:
-        from triad.prompt_rewriter import format_output, polish_with_llm, rewrite_prompt
+        from triad.prompt_rewriter import RepoContextOptions, format_output, polish_with_llm, rewrite_prompt
     except ImportError:
-        from prompt_rewriter import format_output, polish_with_llm, rewrite_prompt  # type: ignore
+        from prompt_rewriter import RepoContextOptions, format_output, polish_with_llm, rewrite_prompt  # type: ignore
 
     prompt, context, diff_content = _read_rewrite_inputs(args)
+    repo_opts = RepoContextOptions(
+        max_agents_chars=int(getattr(args, "agents_chars", 2500) or 2500),
+        decision_log_limit=int(getattr(args, "decision_limit", 20) or 20),
+        index_limit=int(getattr(args, "index_limit", 5) or 5),
+    )
     brief = rewrite_prompt(
         prompt,
         context=context or None,
@@ -1684,6 +1695,9 @@ def cmd_rewrite(args):
         cwd=os.getcwd(),
         extra_constraints=getattr(args, "constraint", None) or [],
         style=getattr(args, "style", "brief") or "brief",
+        include_repo_context=bool(getattr(args, "repo_context", False)),
+        repo_root=os.getcwd(),
+        repo_context_opts=repo_opts,
     )
 
     if getattr(args, "llm", False):
@@ -1905,6 +1919,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_rw.add_argument("-o", "--output", default="", help="Write result to a file instead of stdout")
     p_rw.add_argument("--llm", action="store_true", help="Optional polish pass via advisory council (task=micro)")
     p_rw.add_argument("--engine", default="auto", help="Engine for --llm polish (default auto)")
+    p_rw.add_argument("--repo-context", action="store_true", help="Include sanitized AGENTS.md excerpt, recent decision log, and repo index matches")
+    p_rw.add_argument("--agents-chars", type=int, default=2500, help="Max characters for truncated AGENTS.md excerpt (default 2500)")
+    p_rw.add_argument("--decision-limit", type=int, default=20, help="Max recent decision-log entries for --repo-context (default 20)")
+    p_rw.add_argument("--index-limit", type=int, default=5, help="Max repo index matches for --repo-context (default 5)")
 
     # agent
     p_agent = subparsers.add_parser("agent", help="Launch interactive or single-shot autonomous zero-cost agent")
@@ -1938,6 +1956,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--max-gate-retries", type=int, default=1, help="Intra-attempt gate self-heal retries before counting a task strike (default 1)")
     p_disp.add_argument("--log-path", default=None, help="Optional decision log JSONL path override for strike-stop records")
 
+    # efficiency
+    p_eff = subparsers.add_parser("efficiency", help="Summarize advisor calls, strikes, cache hits, and token-source totals")
+    p_eff.add_argument("--days", type=int, default=None, help="Restrict summary to calls within the last N days")
+    p_eff.add_argument("--repo", default=None, help="Filter summary by repository name")
+    p_eff.add_argument("--log-path", default=None, help="Optional advisor_calls.jsonl path override")
+    p_eff.add_argument("--strikes-path", default=None, help="Optional strikes.json path override")
+    p_eff.add_argument("--json", action="store_true", help="Emit structured JSON report")
+
+    # ledger
+    p_ledger = subparsers.add_parser("ledger", help="Export state-dir execution ledger entries for sibling repos")
+    p_ledger.add_argument("ledger_action", nargs="?", default="export", choices=["export"], help="Ledger subcommand (default export)")
+    p_ledger.add_argument("--limit", type=int, default=50, help="Maximum recent entries to export (default 50)")
+    p_ledger.add_argument("--days", type=int, default=None, help="Restrict export to entries within the last N days")
+    p_ledger.add_argument("--repo", default=None, help="Filter entries by repository name")
+    p_ledger.add_argument("--log-path", default=None, help="Optional advisor_calls.jsonl path override")
+    p_ledger.add_argument("-o", "--output", default="", help="Write Markdown ledger to file instead of stdout")
+    p_ledger.add_argument("--append", action="store_true", help="Append exported Markdown table instead of overwriting")
+    p_ledger.add_argument("--json", action="store_true", help="Emit structured JSON ledger entries")
+
     return parser
 
 
@@ -1966,6 +2003,7 @@ def main():
         "doctor", "review", "consult", "debug", "gate",
         "bench", "worktree", "auto", "intent", "run",
         "listen", "serve", "hook", "mesh", "swarm", "sync", "profiles", "dispatch",
+        "efficiency", "ledger",
         "agent", "rewrite", "prompt", "brief",
         "-h", "--help"
     }
@@ -1997,6 +2035,8 @@ def main():
         "sync": cmd_sync,
         "profiles": lambda a: _lazy("cmd_profiles")(a),
         "dispatch": lambda a: _lazy("cmd_dispatch")(a),
+        "efficiency": lambda a: _lazy("cmd_efficiency")(a),
+        "ledger": lambda a: _lazy("cmd_ledger")(a),
         "agent": cmd_agent,
         "rewrite": cmd_rewrite,
         "prompt": cmd_rewrite,
