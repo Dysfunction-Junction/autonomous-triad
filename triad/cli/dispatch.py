@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any, Dict
 
 try:
@@ -75,15 +76,62 @@ def _print_route_plan(plan: Dict[str, Any]) -> None:
     print(_SECTION_RULE)
 
 
+def _print_dispatch_execution(result: Dict[str, Any]) -> None:
+    print(_SECTION_RULE)
+    print(f"Triad Builder Dispatch: {str(result.get('status') or 'unknown').upper()}")
+    print(f"Builder: {result.get('builder') or 'NONE'} (vendor={result.get('vendor') or 'none'})")
+    print(f"Lane: {result.get('lane') or ''} | Containment: {result.get('containment') or 'none'} | Strikes: {result.get('strikes', 0)}")
+    print(f"Applied to workspace: {'yes' if result.get('applied') else 'no'}")
+    if result.get("decision_block_id"):
+        print(f"Decision block: {result['decision_block_id']}")
+    if result.get("summary"):
+        print(f"Summary:\n{result['summary']}")
+    print(_SECTION_RULE)
+
+
+def _execute_builder_cli(args: Any, prompt: str, context: str, probe_mode: str) -> None:
+    try:
+        from triad.dispatcher import run_builder_dispatch
+    except ImportError:
+        from dispatcher import run_builder_dispatch  # type: ignore
+
+    raw_log = getattr(args, "log_path", None)
+    log_path = Path(raw_log) if raw_log else None
+    result = run_builder_dispatch(
+        prompt,
+        ref=getattr(args, "ref", "HEAD") or "HEAD",
+        lane=getattr(args, "lane", None),
+        context=context or None,
+        files=getattr(args, "files", None),
+        estimated_tokens=getattr(args, "tokens", None),
+        containment=getattr(args, "containment", "auto") or "auto",
+        apply_verified=bool(getattr(args, "apply_verified", False)),
+        max_gate_retries=int(getattr(args, "max_gate_retries", 1) or 0),
+        probe_mode=probe_mode,
+        config_path=getattr(args, "config", None),
+        log_path=log_path,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+    else:
+        _print_dispatch_execution(result)
+    if not result.get("ok"):
+        sys.exit(1)
+
+
 def cmd_dispatch(args: Any) -> None:
-    """Preview the selected canonical lane, specialist, model, and effort."""
+    """Preview the selected route or execute bounded worktree builder dispatch."""
     prompt = _read_dispatch_prompt(args)
     if not prompt:
-        print("Usage: triad dispatch [--dry-run] [--json] <prompt>", file=sys.stderr)
+        print("Usage: triad dispatch [--dry-run] [--execute] [--json] <prompt>", file=sys.stderr)
         sys.exit(2)
 
     context = _read_dispatch_context(args)
     probe_mode = "live" if getattr(args, "probe", False) else "cache_only"
+    if getattr(args, "execute", False) and not getattr(args, "dry_run", False):
+        _execute_builder_cli(args, prompt, context, probe_mode)
+        return
+
     plan = select_route(
         prompt,
         context=context or None,
@@ -100,10 +148,6 @@ def cmd_dispatch(args: Any) -> None:
         print(json.dumps(plan, indent=2))
     else:
         _print_route_plan(plan)
-
-    if getattr(args, "execute", False) and not getattr(args, "dry_run", False):
-        print("[Triad Dispatch] Worktree builder execution lands in Phase 3; preview only.", file=sys.stderr)
-        sys.exit(2)
 
     if plan.get("stopped_by_strikes") or plan.get("selected") is None:
         sys.exit(1)

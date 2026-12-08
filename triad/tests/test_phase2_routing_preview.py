@@ -294,13 +294,12 @@ class TestDispatchCli(unittest.TestCase):
 
             buf = io.StringIO()
             with patch("triad.cli.dispatch.select_route", return_value=payload), \
-                 redirect_stdout(buf), \
-                 self.assertRaises(SystemExit) as ctx:
+                 redirect_stdout(buf):
                 cmd_dispatch(SimpleNamespace(
                     prompt=["rename", "variable"],
-                    dry_run=False,
+                    dry_run=True,
                     execute=True,
-                    json=False,
+                    json=True,
                     lane=None,
                     role="advisor",
                     strike=0,
@@ -311,7 +310,36 @@ class TestDispatchCli(unittest.TestCase):
                     probe=False,
                     config=None,
                 ))
-            self.assertEqual(ctx.exception.code, 2)
+            dry_out = json.loads(buf.getvalue())
+            self.assertEqual(dry_out["lane"], "mechanical")
+
+            exec_buf = io.StringIO()
+            exec_result = {"ok": False, "status": "stopped_by_strikes", "strikes": 2, "applied": False, "summary": "Stopped"}
+            with patch("triad.dispatcher.run_builder_dispatch", return_value=exec_result), \
+                 redirect_stdout(exec_buf), \
+                 self.assertRaises(SystemExit) as ctx:
+                cmd_dispatch(SimpleNamespace(
+                    prompt=["rename", "variable"],
+                    dry_run=False,
+                    execute=True,
+                    json=True,
+                    lane=None,
+                    role="builder",
+                    strike=0,
+                    context="",
+                    context_file="",
+                    files=None,
+                    tokens=None,
+                    probe=False,
+                    config=None,
+                    apply_verified=False,
+                    containment="auto",
+                    ref="HEAD",
+                    max_gate_retries=1,
+                    log_path=None,
+                ))
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertEqual(json.loads(exec_buf.getvalue())["status"], "stopped_by_strikes")
 
 
 if __name__ == "__main__":
