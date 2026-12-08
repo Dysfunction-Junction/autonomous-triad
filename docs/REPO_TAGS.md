@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `phase2/routing-preview` · commit `7324c50` · 123 tracked files.
+> Source: `git ls-files` · branch `phase3/builder-dispatch` · commit `a9da9cd` · 127 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 119 / 123 files carry a tag header (96.7%). 4 untagged.
+**Coverage:** 123 / 127 files carry a tag header (96.9%). 4 untagged.
 
 ## How to read this
 
@@ -77,6 +77,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/bench/docker_harness.py` | `bench`<br>`docker`<br>`verification` | `triad/bench/swebench_runner.py`<br>`scripts/prepare_bench_env.py` |
 | `triad/bench/run_bench.py` | `bench`<br>`verification`<br>`cost` | `triad/bench/swebench_runner.py`<br>`triad/triad_engine.py` |
 | `triad/bench/swebench_runner.py` | `bench`<br>`docker`<br>`verification` | `triad/bench/docker_harness.py`<br>`triad/bench/swebench_instances.json` |
+| `triad/blind_review.py` | `review`<br>`routing`<br>`advisor` | `triad/dispatcher.py`<br>`triad/advisor_manager.py`<br>`triad/guard.py` |
 | `triad/capability_probe.py` | `advisor`<br>`routing`<br>`cache`<br>`verification` | `triad/advisor_manager.py`<br>`triad/router.py`<br>`triad/paths.py` |
 | `triad/circuit.py` | `advisor`<br>`failover` | `triad/advisor_manager.py` |
 | `triad/claims.py` | `claims`<br>`ops-runbook` | `triad/decision_log.py`<br>`AGENTS.md` |
@@ -91,6 +92,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/cli/sync.py` | `cli`<br>`sync`<br>`ops-runbook` | `triad/sync_manager.py` |
 | `triad/competition.py` | `advisor`<br>`review`<br>`cost` | `triad/advisor_manager.py`<br>`triad/triad_engine.py` |
 | `triad/decision_log.py` | `ledger`<br>`ops-runbook` | `AGENTS.md`<br>`triad/claims.py` |
+| `triad/dispatcher.py` | `routing`<br>`worktree`<br>`verification`<br>`patching`<br>`review` | `triad/router.py`<br>`triad/strikes.py`<br>`triad/blind_review.py`<br>`triad/worktree.py`<br>`triad/patching.py`<br>`triad/docker_runner.py` |
 | `triad/docker_runner.py` | `docker`<br>`verification` | `triad/morphogenetic.py`<br>`triad/bench/docker_harness.py` |
 | `triad/egress.py` | `egress`<br>`protocol-contract` | `triad/advisor_manager.py`<br>`triad/nous_bridge.py` |
 | `triad/gc.py` | `worktree`<br>`tooling` | `triad/worktree.py` |
@@ -110,6 +112,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/response_cache.py` | `cache`<br>`cost` | `triad/advisor_manager.py`<br>`triad/cli/doctor.py` |
 | `triad/router.py` | `routing`<br>`advisor`<br>`intent`<br>`cost` | `triad/intent_engine.py`<br>`triad/advisor_manager.py`<br>`triad/capability_probe.py`<br>`triad/guard.py` |
 | `triad/server.py` | `server`<br>`protocol-contract`<br>`advisor` | `triad/triad_engine.py`<br>`triad/intent_engine.py`<br>`AGENTS.md` |
+| `triad/strikes.py` | `routing`<br>`failover`<br>`ledger` | `triad/dispatcher.py`<br>`triad/decision_log.py`<br>`triad/paths.py` |
 | `triad/sync_manager.py` | `sync`<br>`ops-runbook` | `triad/paths.py`<br>`triad/cli/sync.py` |
 | `triad/tests/__init__.py` | `test-fixture`<br>`verification` | `pyproject.toml` |
 | `triad/tests/_isolated_repo.py` | `test-fixture`<br>`worktree` | `triad/tests/test_worktree.py`<br>`triad/worktree.py` |
@@ -132,6 +135,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_nous_bridge.py` | `nous`<br>`test-fixture` | `triad/nous_bridge.py` |
 | `triad/tests/test_phase1_guard_and_profiles.py` | `advisor`<br>`cost`<br>`sync`<br>`verification`<br>`test-fixture` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` |
 | `triad/tests/test_phase2_routing_preview.py` | `routing`<br>`advisor`<br>`cache`<br>`verification`<br>`test-fixture` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/cli/dispatch.py`<br>`triad/advisors.json` |
+| `triad/tests/test_phase3_builder_dispatch.py` | `routing`<br>`worktree`<br>`review`<br>`verification`<br>`ledger` | `triad/dispatcher.py`<br>`triad/blind_review.py`<br>`triad/strikes.py`<br>`triad/cli/dispatch.py` |
 | `triad/tests/test_prompt_rewriter.py` | `intent`<br>`review`<br>`test-fixture` | `triad/prompt_rewriter.py` |
 | `triad/tests/test_repo_index.py` | `tooling`<br>`local-llm`<br>`test-fixture` | `triad/repo_index.py` |
 | `triad/tests/test_response_cache.py` | `cache`<br>`test-fixture` | `triad/response_cache.py` |
@@ -150,7 +154,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 25 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 26 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 10 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 5 | [tags/cache.md](tags/cache.md) |
@@ -160,27 +164,27 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
-| `failover` | 9 | [tags/failover.md](tags/failover.md) |
+| `failover` | 10 | [tags/failover.md](tags/failover.md) |
 | `intent` | 6 | [tags/intent.md](tags/intent.md) |
-| `ledger` | 2 | [tags/ledger.md](tags/ledger.md) |
+| `ledger` | 4 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
 | `mcp` | 1 | [tags/mcp.md](tags/mcp.md) |
 | `morphogenetic` | 6 | [tags/morphogenetic.md](tags/morphogenetic.md) |
 | `notify` | 3 | [tags/notify.md](tags/notify.md) |
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
 | `ops-runbook` | 33 | [tags/ops-runbook.md](tags/ops-runbook.md) |
-| `patching` | 6 | [tags/patching.md](tags/patching.md) |
+| `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
-| `review` | 15 | [tags/review.md](tags/review.md) |
-| `routing` | 17 | [tags/routing.md](tags/routing.md) |
+| `review` | 18 | [tags/review.md](tags/review.md) |
+| `routing` | 21 | [tags/routing.md](tags/routing.md) |
 | `server` | 2 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 28 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 31 | [tags/verification.md](tags/verification.md) |
-| `worktree` | 7 | [tags/worktree.md](tags/worktree.md) |
+| `verification` | 33 | [tags/verification.md](tags/verification.md) |
+| `worktree` | 9 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog
 

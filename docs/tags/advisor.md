@@ -1,6 +1,6 @@
 # Tag: `advisor`
 
-[← index](../REPO_TAGS.md) · 25 files
+[← index](../REPO_TAGS.md) · 26 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -12,6 +12,7 @@
 | `skills/claude-advisor/advisor.py` | `triad/advisor_manager.py`<br>`triad/competition.py`<br>`skills/claude-advisor/SKILL.md` | `how does the bridge pick claude or codex`<br>`what happens at the claude session limit`<br>`how is the failover made free` |
 | `skills/claude-advisor/SKILL.md` | `skills/claude-advisor/advisor.py` | `how does an agent load the advisor skill`<br>`when should an agent consult an advisor` |
 | `triad/advisor_manager.py` | `triad/advisors.json`<br>`triad/circuit.py`<br>`triad/triad_engine.py` | `which advisor runs for this task`<br>`how does the cascade order work`<br>`what happens when an advisor is unhealthy`<br>`how is a free tier preferred` |
+| `triad/blind_review.py` | `triad/dispatcher.py`<br>`triad/advisor_manager.py`<br>`triad/guard.py` | `how are blind cross-vendor reviewers selected`<br>`how is builder identity stripped from review prompts` |
 | `triad/capability_probe.py` | `triad/advisor_manager.py`<br>`triad/router.py`<br>`triad/paths.py` | `how are CLI flags and models probed`<br>`where are capability probe results cached`<br>`what happens when a capability probe fails` |
 | `triad/circuit.py` | `triad/advisor_manager.py` | `when is an advisor marked unhealthy`<br>`how long does the breaker stay open`<br>`what does auto-failover skip` |
 | `triad/cli/dispatch.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/triad_engine.py` | `how do I preview a routed dispatch without spawning an advisor` |

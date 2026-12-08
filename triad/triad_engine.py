@@ -1931,7 +1931,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--probe", action="store_true", help="Run live --help capability probe instead of cache-only lookup")
     p_disp.add_argument("--config", default=None, help="Optional advisors.json path override")
     p_disp.add_argument("--json", action="store_true", help="Emit structured JSON route plan")
-    p_disp.add_argument("--execute", action="store_true", help="Reserved for Phase 3 worktree builder execution")
+    p_disp.add_argument("--execute", action="store_true", help="Execute builder dispatch inside an isolated worktree through gate and blind cross-vendor review")
+    p_disp.add_argument("--apply-verified", action="store_true", help="Promote verified worktree diff into the main workspace via apply_verified_patch_to_workspace")
+    p_disp.add_argument("--containment", default="auto", choices=["auto", "docker", "sandbox"], help="Builder containment mode (default auto)")
+    p_disp.add_argument("--ref", default="HEAD", help="Git ref/commit to branch isolated worktree from (default HEAD)")
+    p_disp.add_argument("--max-gate-retries", type=int, default=1, help="Intra-attempt gate self-heal retries before counting a task strike (default 1)")
+    p_disp.add_argument("--log-path", default=None, help="Optional decision log JSONL path override for strike-stop records")
 
     return parser
 
