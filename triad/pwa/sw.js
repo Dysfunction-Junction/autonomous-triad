@@ -41,16 +41,15 @@ function isShellUrl(pathname) {
   return SHELL_ASSETS.includes(pathname) || pathname === "/app/" || pathname === "/app/index.html";
 }
 
-function storeInCache(request, response) {
+function cacheIfOk(request, response) {
   if (!response || !response.ok) {
-    return response;
+    return;
   }
   const copy = response.clone();
   void caches
     .open(CACHE_NAME)
     .then((cache) => cache.put(request, copy))
     .catch(() => {});
-  return response;
 }
 
 self.addEventListener("fetch", (event) => {
@@ -64,7 +63,10 @@ self.addEventListener("fetch", (event) => {
   // Network-first ensures upgrades reach clients immediately while preserving offline cache fallback.
   event.respondWith(
     fetch(event.request)
-      .then((networkResp) => storeInCache(event.request, networkResp))
+      .then((networkResp) => {
+        cacheIfOk(event.request, networkResp);
+        return networkResp;
+      })
       .catch(() => caches.match(event.request))
   );
 });
