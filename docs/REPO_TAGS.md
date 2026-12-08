@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `phase4/measurement-and-brief` · commit `e426789` · 131 tracked files.
+> Source: `git ls-files` · branch `phase5/pwa-control-plane` · commit `20bd995` · 138 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 127 / 131 files carry a tag header (96.9%). 4 untagged.
+**Coverage:** 134 / 138 files carry a tag header (97.1%). 4 untagged.
 
 ## How to read this
 
@@ -111,6 +111,12 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/profiles.py` | `sync`<br>`advisor`<br>`cost`<br>`ops-runbook` | `triad/paths.py`<br>`triad/sync_manager.py`<br>`triad/cli/profiles.py` |
 | `triad/prompt_rewriter.py` | `intent`<br>`review` | `triad/intent_engine.py`<br>`triad/prw.py` |
 | `triad/prw.py` | `intent`<br>`cli` | `triad/prompt_rewriter.py` |
+| `triad/pwa/__init__.py` | `server`<br>`cli` | `triad/server.py`<br>`triad/pwa/index.html`<br>`triad/pwa/manifest.json` |
+| `triad/pwa/app.css` | `server`<br>`cli` | `triad/pwa/index.html`<br>`triad/server.py` |
+| `triad/pwa/app.js` | `server`<br>`cli` | `triad/pwa/index.html`<br>`triad/server.py` |
+| `triad/pwa/icons/icon.svg` | `server`<br>`cli` | `triad/pwa/manifest.json`<br>`triad/pwa/index.html` |
+| `triad/pwa/index.html` | `server`<br>`cli` | `triad/pwa/app.css`<br>`triad/pwa/app.js`<br>`triad/pwa/manifest.json` |
+| `triad/pwa/sw.js` | `server`<br>`cli` | `triad/pwa/index.html`<br>`triad/pwa/manifest.json` |
 | `triad/repo_index.py` | `tooling`<br>`local-llm`<br>`cache` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/setup-repo-knowledge.ps1` |
 | `triad/response_cache.py` | `cache`<br>`cost` | `triad/advisor_manager.py`<br>`triad/cli/doctor.py` |
 | `triad/router.py` | `routing`<br>`advisor`<br>`intent`<br>`cost` | `triad/intent_engine.py`<br>`triad/advisor_manager.py`<br>`triad/capability_probe.py`<br>`triad/guard.py` |
@@ -140,6 +146,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_phase2_routing_preview.py` | `routing`<br>`advisor`<br>`cache`<br>`verification`<br>`test-fixture` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/cli/dispatch.py`<br>`triad/advisors.json` |
 | `triad/tests/test_phase3_builder_dispatch.py` | `routing`<br>`worktree`<br>`review`<br>`verification`<br>`ledger` | `triad/dispatcher.py`<br>`triad/blind_review.py`<br>`triad/strikes.py`<br>`triad/cli/dispatch.py` |
 | `triad/tests/test_phase4_measurement_and_brief.py` | `ledger`<br>`cost`<br>`intent`<br>`routing`<br>`verification` | `triad/efficiency.py`<br>`triad/cli/efficiency.py`<br>`triad/cli/ledger.py`<br>`triad/prompt_rewriter.py`<br>`triad/advisor_manager.py` |
+| `triad/tests/test_phase5_pwa_integration.py` | `server`<br>`routing`<br>`ledger`<br>`verification` | `triad/server.py`<br>`triad/pwa/__init__.py`<br>`triad/pwa/index.html`<br>`triad/pwa/manifest.json` |
 | `triad/tests/test_prompt_rewriter.py` | `intent`<br>`review`<br>`test-fixture` | `triad/prompt_rewriter.py` |
 | `triad/tests/test_repo_index.py` | `tooling`<br>`local-llm`<br>`test-fixture` | `triad/repo_index.py` |
 | `triad/tests/test_response_cache.py` | `cache`<br>`test-fixture` | `triad/response_cache.py` |
@@ -163,14 +170,14 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 5 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
-| `cli` | 24 | [tags/cli.md](tags/cli.md) |
+| `cli` | 30 | [tags/cli.md](tags/cli.md) |
 | `cost` | 25 | [tags/cost.md](tags/cost.md) |
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
 | `failover` | 10 | [tags/failover.md](tags/failover.md) |
 | `intent` | 7 | [tags/intent.md](tags/intent.md) |
-| `ledger` | 8 | [tags/ledger.md](tags/ledger.md) |
+| `ledger` | 9 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
 | `mcp` | 1 | [tags/mcp.md](tags/mcp.md) |
 | `morphogenetic` | 6 | [tags/morphogenetic.md](tags/morphogenetic.md) |
@@ -180,14 +187,14 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 18 | [tags/review.md](tags/review.md) |
-| `routing` | 23 | [tags/routing.md](tags/routing.md) |
-| `server` | 2 | [tags/server.md](tags/server.md) |
+| `routing` | 24 | [tags/routing.md](tags/routing.md) |
+| `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 28 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 34 | [tags/verification.md](tags/verification.md) |
+| `verification` | 35 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 9 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

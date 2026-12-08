@@ -1,6 +1,6 @@
 # Tag: `cli`
 
-[← index](../REPO_TAGS.md) · 24 files
+[← index](../REPO_TAGS.md) · 30 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -27,4 +27,10 @@
 | `triad/cli/review.py` | `triad/intent_engine.py`<br>`triad/competition.py` | `what review modes exist`<br>`how do I consult an advisor from the shell`<br>`what does triage decide` |
 | `triad/cli/sync.py` | `triad/sync_manager.py` | `what does triad sync install`<br>`how do I keep the live install from drifting` |
 | `triad/prw.py` | `triad/prompt_rewriter.py` | `what does prw do`<br>`how do I expand a rough prompt from the shell` |
+| `triad/pwa/__init__.py` | `triad/server.py`<br>`triad/pwa/index.html`<br>`triad/pwa/manifest.json` | `how are PWA shell assets served safely without path traversal` |
+| `triad/pwa/app.css` | `triad/pwa/index.html`<br>`triad/server.py` | `how is the Triad PWA control plane styled across desktop and mobile` |
+| `triad/pwa/app.js` | `triad/pwa/index.html`<br>`triad/server.py` | `how does the Triad PWA talk to the daemon APIs safely without XSS` |
+| `triad/pwa/icons/icon.svg` | `triad/pwa/manifest.json`<br>`triad/pwa/index.html` | `where is the Triad PWA vector icon defined` |
+| `triad/pwa/index.html` | `triad/pwa/app.css`<br>`triad/pwa/app.js`<br>`triad/pwa/manifest.json` | `what is the Triad PWA control plane shell HTML structure` |
+| `triad/pwa/sw.js` | `triad/pwa/index.html`<br>`triad/pwa/manifest.json` | `how does the Triad PWA cache app shell assets and bypass auth JSON routes` |
 | `triad/triad_engine.py` | `triad/advisor_manager.py`<br>`triad/intent_engine.py`<br>`bin/triad` | `where is the command surface defined`<br>`how does review dispatch to advisors`<br>`what does the engine do with a gate result` |

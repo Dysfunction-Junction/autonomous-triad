@@ -56,9 +56,10 @@ triad-agent = "triad.agent.cli:main"
 Homepage = "https://github.com/Dysfunction-Junction/autonomous-triad"
 
 [tool.setuptools]
-packages = ["triad", "triad.bench", "triad.agent", "triad.cli"]
+packages = ["triad", "triad.bench", "triad.agent", "triad.cli", "triad.pwa"]
 include-package-data = true
 
 [tool.setuptools.package-data]
 triad = ["advisors.json", "empty-mcp.json", "protected_paths.txt", "ts_verify/*"]
 "triad.bench" = ["swebench_instances.json", "cases/*", "cases_v1/*"]
+"triad.pwa" = ["index.html", "manifest.json", "sw.js", "app.css", "app.js", "icons/*"]
