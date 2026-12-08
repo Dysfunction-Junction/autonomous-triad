@@ -1,9 +1,10 @@
 # Tag: `ledger`
 
-[← index](../REPO_TAGS.md) · 9 files
+[← index](../REPO_TAGS.md) · 10 files
 
 | File | Links | Queries |
 | --- | --- | --- |
+| `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` | `what would make triad competitive`<br>`how are tokens measured and estimated`<br>`what are the known limits of context compaction` |
 | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/cli/doctor.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` | `how would zero-PAYG routing be enforced`<br>`what is the phased plan for adding new agent CLIs`<br>`what must be fixed before the router work starts` |
 | `triad/cli/efficiency.py` | `triad/efficiency.py`<br>`triad/triad_engine.py` | `how do I inspect calls, success rate, strikes, cache hits, and tokens by advisor and lane` |
 | `triad/cli/ledger.py` | `triad/efficiency.py`<br>`triad/triad_engine.py` | `how do I export state-dir JSONL call telemetry to LEDGER.md format` |

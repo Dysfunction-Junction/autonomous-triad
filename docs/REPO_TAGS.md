@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `master` · commit `f895977` · 138 tracked files.
+> Source: `git ls-files` · branch `master` · commit `83cb889` · 139 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 134 / 138 files carry a tag header (97.1%). 4 untagged.
+**Coverage:** 135 / 139 files carry a tag header (97.1%). 4 untagged.
 
 ## How to read this
 
@@ -42,6 +42,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `verification`<br>`triage` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` |
 | `docs/REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` |
+| `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `advisor`<br>`cost`<br>`review`<br>`routing`<br>`ledger`<br>`verification` | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` |
 | `docs/TRIAD_UPGRADE_SPEC.md` | `engine`<br>`review`<br>`triage`<br>`cost`<br>`verification` | `docs/TRIAD_V34_UNIFICATION_SPEC.md`<br>`triad/cli/review.py` |
 | `docs/TRIAD_V34_MERGE_MAP.md` | `sync`<br>`verification`<br>`protocol-contract` | `scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` |
 | `docs/TRIAD_V34_UNIFICATION_SPEC.md` | `sync`<br>`engine`<br>`verification`<br>`review` | `docs/TRIAD_UPGRADE_SPEC.md`<br>`scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_MERGE_MAP.md` |
@@ -165,19 +166,19 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 27 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 28 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 10 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 5 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
 | `cli` | 30 | [tags/cli.md](tags/cli.md) |
-| `cost` | 25 | [tags/cost.md](tags/cost.md) |
+| `cost` | 26 | [tags/cost.md](tags/cost.md) |
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
 | `failover` | 10 | [tags/failover.md](tags/failover.md) |
 | `intent` | 7 | [tags/intent.md](tags/intent.md) |
-| `ledger` | 9 | [tags/ledger.md](tags/ledger.md) |
+| `ledger` | 10 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
 | `mcp` | 1 | [tags/mcp.md](tags/mcp.md) |
 | `morphogenetic` | 6 | [tags/morphogenetic.md](tags/morphogenetic.md) |
@@ -186,15 +187,15 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `ops-runbook` | 33 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
-| `review` | 18 | [tags/review.md](tags/review.md) |
-| `routing` | 24 | [tags/routing.md](tags/routing.md) |
+| `review` | 19 | [tags/review.md](tags/review.md) |
+| `routing` | 25 | [tags/routing.md](tags/routing.md) |
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
 | `test-fixture` | 28 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 35 | [tags/verification.md](tags/verification.md) |
+| `verification` | 36 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 9 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog
