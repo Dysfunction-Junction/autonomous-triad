@@ -118,9 +118,22 @@ def _advisor_lane_strength(adv: Dict[str, Any], norm: str) -> float:
         return 0.0
 
 
+_TASK_LANE_ALIASES: Dict[str, str] = {
+    "standard": "coding",
+    "hard_reasoning": "reasoning",
+    "hard reasoning": "reasoning",
+    "large_context": "long_context",
+    "large context": "long_context",
+    "deep/risky": "deep_risky",
+    "deep-risky": "deep_risky",
+    "deep risky": "deep_risky",
+}
+
+
 def rank_advisors_for_task(advisors: List[Dict[str, Any]], task: Optional[str] = None) -> List[Dict[str, Any]]:
     """Rank by lane strengths. Missing map = 0.5 then priority. Strength 0 is excluded."""
-    norm = (task or "").strip().lower()
+    raw_norm = (task or "").strip().lower()
+    norm = _TASK_LANE_ALIASES.get(raw_norm, raw_norm)
     use_lane = bool(norm) and norm not in ("general", "auto")
 
     scored = []
@@ -640,6 +653,9 @@ def resolve_binary(binary_path: str, fallback_binary: Optional[str] = None, advi
         "llama-server": "LLAMA_SERVER_PATH",
         "antigravity": "AGY_PATH",
         "hermes": "HERMES_PATH",
+        "kimi": "KIMI_PATH",
+        "opencode": "OPENCODE_PATH",
+        "muse": "MUSE_PATH",
     }
 
     res_env = _resolve_env_binary_override(name)

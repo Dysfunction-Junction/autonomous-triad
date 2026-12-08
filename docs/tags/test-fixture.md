@@ -1,6 +1,6 @@
 # Tag: `test-fixture`
 
-[← index](../REPO_TAGS.md) · 27 files
+[← index](../REPO_TAGS.md) · 28 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -23,6 +23,7 @@
 | `triad/tests/test_notifier.py` | `triad/notifier.py` | `what payload is sent to the phone`<br>`how is a failed delivery handled` |
 | `triad/tests/test_nous_bridge.py` | `triad/nous_bridge.py` | `which cascade order is asserted`<br>`what happens on timeout` |
 | `triad/tests/test_phase1_guard_and_profiles.py` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` | `are all metered API keys and base URLs stripped`<br>`does doctor --strict flag unknown billing`<br>`does profiles --check exit 2 on drift` |
+| `triad/tests/test_phase2_routing_preview.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/cli/dispatch.py`<br>`triad/advisors.json` | `do the §5.4 prompts land in canonical lanes`<br>`does probe failure fall back to CLI default`<br>`are disabled CLIs never selected` |
 | `triad/tests/test_prompt_rewriter.py` | `triad/prompt_rewriter.py` | `what does the rewriter add`<br>`are short prompts expanded` |
 | `triad/tests/test_repo_index.py` | `triad/repo_index.py` | `what verifies incremental repository indexing` |
 | `triad/tests/test_response_cache.py` | `triad/response_cache.py` | `how is a cache key shaped`<br>`how is python resolution handled` |

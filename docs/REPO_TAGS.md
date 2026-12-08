@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `phase1/guard-and-profiles` · commit `af5dd9a` · 119 tracked files.
+> Source: `git ls-files` · branch `phase2/routing-preview` · commit `7324c50` · 123 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 115 / 119 files carry a tag header (96.6%). 4 untagged.
+**Coverage:** 119 / 123 files carry a tag header (96.7%). 4 untagged.
 
 ## How to read this
 
@@ -77,9 +77,11 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/bench/docker_harness.py` | `bench`<br>`docker`<br>`verification` | `triad/bench/swebench_runner.py`<br>`scripts/prepare_bench_env.py` |
 | `triad/bench/run_bench.py` | `bench`<br>`verification`<br>`cost` | `triad/bench/swebench_runner.py`<br>`triad/triad_engine.py` |
 | `triad/bench/swebench_runner.py` | `bench`<br>`docker`<br>`verification` | `triad/bench/docker_harness.py`<br>`triad/bench/swebench_instances.json` |
+| `triad/capability_probe.py` | `advisor`<br>`routing`<br>`cache`<br>`verification` | `triad/advisor_manager.py`<br>`triad/router.py`<br>`triad/paths.py` |
 | `triad/circuit.py` | `advisor`<br>`failover` | `triad/advisor_manager.py` |
 | `triad/claims.py` | `claims`<br>`ops-runbook` | `triad/decision_log.py`<br>`AGENTS.md` |
 | `triad/cli/__init__.py` | `cli`<br>`engine` | `triad/triad_engine.py` |
+| `triad/cli/dispatch.py` | `cli`<br>`routing`<br>`advisor`<br>`cost` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/triad_engine.py` |
 | `triad/cli/doctor.py` | `cli`<br>`ops-runbook`<br>`cost`<br>`failover` | `triad/circuit.py`<br>`triad/nous_bridge.py`<br>`scripts/verify.ps1` |
 | `triad/cli/gate.py` | `cli`<br>`verification`<br>`notify`<br>`review` | `triad/notifier.py`<br>`triad/competition.py` |
 | `triad/cli/hook.py` | `cli`<br>`worktree`<br>`patching`<br>`verification` | `triad/worktree.py`<br>`triad/cli/mesh.py` |
@@ -106,6 +108,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/prw.py` | `intent`<br>`cli` | `triad/prompt_rewriter.py` |
 | `triad/repo_index.py` | `tooling`<br>`local-llm`<br>`cache` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/setup-repo-knowledge.ps1` |
 | `triad/response_cache.py` | `cache`<br>`cost` | `triad/advisor_manager.py`<br>`triad/cli/doctor.py` |
+| `triad/router.py` | `routing`<br>`advisor`<br>`intent`<br>`cost` | `triad/intent_engine.py`<br>`triad/advisor_manager.py`<br>`triad/capability_probe.py`<br>`triad/guard.py` |
 | `triad/server.py` | `server`<br>`protocol-contract`<br>`advisor` | `triad/triad_engine.py`<br>`triad/intent_engine.py`<br>`AGENTS.md` |
 | `triad/sync_manager.py` | `sync`<br>`ops-runbook` | `triad/paths.py`<br>`triad/cli/sync.py` |
 | `triad/tests/__init__.py` | `test-fixture`<br>`verification` | `pyproject.toml` |
@@ -128,6 +131,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_notifier.py` | `notify`<br>`test-fixture` | `triad/notifier.py` |
 | `triad/tests/test_nous_bridge.py` | `nous`<br>`test-fixture` | `triad/nous_bridge.py` |
 | `triad/tests/test_phase1_guard_and_profiles.py` | `advisor`<br>`cost`<br>`sync`<br>`verification`<br>`test-fixture` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` |
+| `triad/tests/test_phase2_routing_preview.py` | `routing`<br>`advisor`<br>`cache`<br>`verification`<br>`test-fixture` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/cli/dispatch.py`<br>`triad/advisors.json` |
 | `triad/tests/test_prompt_rewriter.py` | `intent`<br>`review`<br>`test-fixture` | `triad/prompt_rewriter.py` |
 | `triad/tests/test_repo_index.py` | `tooling`<br>`local-llm`<br>`test-fixture` | `triad/repo_index.py` |
 | `triad/tests/test_response_cache.py` | `cache`<br>`test-fixture` | `triad/response_cache.py` |
@@ -146,18 +150,18 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 21 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 25 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 10 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
-| `cache` | 3 | [tags/cache.md](tags/cache.md) |
+| `cache` | 5 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
-| `cli` | 21 | [tags/cli.md](tags/cli.md) |
-| `cost` | 19 | [tags/cost.md](tags/cost.md) |
+| `cli` | 22 | [tags/cli.md](tags/cli.md) |
+| `cost` | 21 | [tags/cost.md](tags/cost.md) |
 | `docker` | 10 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
 | `failover` | 9 | [tags/failover.md](tags/failover.md) |
-| `intent` | 5 | [tags/intent.md](tags/intent.md) |
+| `intent` | 6 | [tags/intent.md](tags/intent.md) |
 | `ledger` | 2 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
 | `mcp` | 1 | [tags/mcp.md](tags/mcp.md) |
@@ -168,14 +172,14 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `patching` | 6 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 11 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 15 | [tags/review.md](tags/review.md) |
-| `routing` | 13 | [tags/routing.md](tags/routing.md) |
+| `routing` | 17 | [tags/routing.md](tags/routing.md) |
 | `server` | 2 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
-| `test-fixture` | 27 | [tags/test-fixture.md](tags/test-fixture.md) |
+| `test-fixture` | 28 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 29 | [tags/verification.md](tags/verification.md) |
+| `verification` | 31 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 7 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

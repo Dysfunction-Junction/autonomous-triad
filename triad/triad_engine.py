@@ -150,6 +150,9 @@ _LAZY_EXPORT_MODULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("cli.profiles", (
         "cmd_profiles",
     )),
+    ("cli.dispatch", (
+        "cmd_dispatch",
+    )),
     ("patching", (
         "apply_patch_text",
         "_modes_match",
@@ -1914,6 +1917,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--model", dest="model", type=str, default=None, help="Override Nous cloud model ID")
     p_agent.add_argument("--concise", dest="concise", action="store_true", help="Enable answer-first concise mode")
 
+    # dispatch
+    p_disp = subparsers.add_parser("dispatch", help="Preview canonical lane, specialist, model, and effort routing")
+    p_disp.add_argument("prompt", nargs="*", default=[], help="Task prompt to route (or pass via stdin)")
+    p_disp.add_argument("--dry-run", action="store_true", help="Preview the selected route without spawning anything (default)")
+    p_disp.add_argument("--lane", default=None, help="Explicit canonical lane or alias (micro, mechanical, coding, reasoning, long_context, deep_risky)")
+    p_disp.add_argument("--role", default="advisor", choices=["advisor", "reviewer", "builder"], help="Target role (default advisor)")
+    p_disp.add_argument("--strike", type=int, default=0, help="Current task strike count (0, 1, or 2)")
+    p_disp.add_argument("--context", default="", help="Inline extra context")
+    p_disp.add_argument("--context-file", default="", help=_HELP_CONTEXT_FILE)
+    p_disp.add_argument("--file", action="append", default=None, dest="files", help="Workspace file path(s) for context-size estimation (repeatable)")
+    p_disp.add_argument("--tokens", type=int, default=None, help="Explicit estimated token count override")
+    p_disp.add_argument("--probe", action="store_true", help="Run live --help capability probe instead of cache-only lookup")
+    p_disp.add_argument("--config", default=None, help="Optional advisors.json path override")
+    p_disp.add_argument("--json", action="store_true", help="Emit structured JSON route plan")
+    p_disp.add_argument("--execute", action="store_true", help="Reserved for Phase 3 worktree builder execution")
+
     return parser
 
 
@@ -1941,7 +1960,7 @@ def main():
     known_commands = {
         "doctor", "review", "consult", "debug", "gate",
         "bench", "worktree", "auto", "intent", "run",
-        "listen", "serve", "hook", "mesh", "swarm", "sync", "profiles",
+        "listen", "serve", "hook", "mesh", "swarm", "sync", "profiles", "dispatch",
         "agent", "rewrite", "prompt", "brief",
         "-h", "--help"
     }
@@ -1972,6 +1991,7 @@ def main():
         "swarm": lambda a: _lazy("cmd_mesh")(a),
         "sync": cmd_sync,
         "profiles": lambda a: _lazy("cmd_profiles")(a),
+        "dispatch": lambda a: _lazy("cmd_dispatch")(a),
         "agent": cmd_agent,
         "rewrite": cmd_rewrite,
         "prompt": cmd_rewrite,

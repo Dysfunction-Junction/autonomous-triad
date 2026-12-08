@@ -1,6 +1,6 @@
 # Tag: `cli`
 
-[← index](../REPO_TAGS.md) · 21 files
+[← index](../REPO_TAGS.md) · 22 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -16,6 +16,7 @@
 | `triad/__main__.py` | `triad/triad_engine.py` | `what runs on python -m triad`<br>`where is main defined` |
 | `triad/agent/cli.py` | `triad/agent/runtime.py`<br>`bin/tr.cmd` | `how do I start the agent REPL`<br>`what does a single-shot run do` |
 | `triad/cli/__init__.py` | `triad/triad_engine.py` | `which command modules exist` |
+| `triad/cli/dispatch.py` | `triad/router.py`<br>`triad/capability_probe.py`<br>`triad/triad_engine.py` | `how do I preview a routed dispatch without spawning an advisor` |
 | `triad/cli/doctor.py` | `triad/circuit.py`<br>`triad/nous_bridge.py`<br>`scripts/verify.ps1` | `what does triad doctor check`<br>`how do I see projected cost`<br>`which advisors are unhealthy` |
 | `triad/cli/gate.py` | `triad/notifier.py`<br>`triad/competition.py` | `what does the ground-truth gate verify`<br>`when is a phone notified`<br>`what blocks a commit` |
 | `triad/cli/hook.py` | `triad/worktree.py`<br>`triad/cli/mesh.py` | `how do I install the pre-commit hook`<br>`what does the hook run`<br>`how does self-healing apply a fix` |

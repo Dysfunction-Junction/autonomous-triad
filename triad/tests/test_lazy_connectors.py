@@ -39,7 +39,7 @@ class TestLazyConnectorPaths(unittest.TestCase):
         code = (
             "import sys, json\n"
             "import triad.triad_engine as te\n"
-            "heavy = ['triad.cli.gate', 'triad.cli.doctor', 'triad.cli.hook', 'triad.cli.mesh', 'triad.cli.profiles', 'triad.profiles', 'triad.patching']\n"
+            "heavy = ['triad.cli.gate', 'triad.cli.doctor', 'triad.cli.hook', 'triad.cli.mesh', 'triad.cli.profiles', 'triad.cli.dispatch', 'triad.profiles', 'triad.router', 'triad.capability_probe', 'triad.patching']\n"
             "loaded_before = [m for m in heavy if m in sys.modules]\n"
             "_ = te._decode_codex_auth\n"
             "loaded_after = [m for m in heavy if m in sys.modules]\n"

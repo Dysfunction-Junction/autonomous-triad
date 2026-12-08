@@ -32,14 +32,23 @@
       "strengths": {
         "architecture": 0.95,
         "coding": 0.95,
+        "mechanical": 0.25,
         "reasoning": 0.85,
+        "deep_risky": 0.98,
         "judge": 0.95,
         "red_team": 0.8,
         "long_context": 0.6,
         "micro": 0.15,
         "scraping": 0.2,
         "browsing": 0.2
-      }
+      },
+      "lanes": {
+        "architecture": {"model": null, "effort": "high"},
+        "deep_risky": {"model": null, "effort": "high"},
+        "reasoning": {"model": null, "effort": "high"},
+        "coding": {"model": null, "effort": "medium"}
+      },
+      "capability_probe": {"args": ["--help"], "ttl_hours": 24, "effort_flag": "--effort", "model_flag": "--model"}
     },
     {
       "name": "codex",
@@ -119,14 +128,21 @@
       "strengths": {
         "architecture": 0.85,
         "coding": 0.9,
+        "mechanical": 0.85,
         "reasoning": 0.95,
+        "deep_risky": 0.9,
         "judge": 0.85,
         "red_team": 0.95,
         "long_context": 0.55,
         "micro": 0.15,
         "scraping": 0.2,
         "browsing": 0.2
-      }
+      },
+      "lanes": {
+        "coding": {"model": null, "effort": "medium"},
+        "reasoning": {"model": null, "effort": "high"}
+      },
+      "capability_probe": {"args": ["exec", "--help"], "ttl_hours": 24, "effort_flag": "-c", "model_flag": "-m"}
     },
     {
       "name": "antigravity",
@@ -158,14 +174,21 @@
       "strengths": {
         "architecture": 0.8,
         "coding": 0.75,
+        "mechanical": 0.8,
         "reasoning": 0.75,
+        "deep_risky": 0.75,
         "judge": 0.7,
         "red_team": 0.7,
         "long_context": 1.0,
         "micro": 0.3,
         "scraping": 0.5,
         "browsing": 0.5
-      }
+      },
+      "lanes": {
+        "long_context": {"model": null, "effort": "medium"},
+        "coding": {"model": null, "effort": "medium"}
+      },
+      "capability_probe": {"args": ["--help"], "ttl_hours": 24}
     },
     {
       "name": "nous",
@@ -191,7 +214,9 @@
       "strengths": {
         "architecture": 0.5,
         "coding": 0.5,
+        "mechanical": 0.78,
         "reasoning": 0.45,
+        "deep_risky": 0.3,
         "judge": 0.55,
         "red_team": 0.5,
         "long_context": 0.3,
@@ -220,7 +245,9 @@
       "strengths": {
         "architecture": 0.1,
         "coding": 0.15,
+        "mechanical": 0.5,
         "reasoning": 0.1,
+        "deep_risky": 0,
         "judge": 0,
         "red_team": 0,
         "long_context": 0,
@@ -299,7 +326,9 @@
       "strengths": {
         "architecture": 0.82,
         "coding": 0.84,
+        "mechanical": 0.82,
         "reasoning": 0.8,
+        "deep_risky": 0.85,
         "judge": 0.92,
         "red_team": 0.92,
         "long_context": 0.9,
@@ -307,9 +336,124 @@
         "scraping": 0,
         "browsing": 0
       },
+      "lanes": {
+        "coding": {"model": null, "effort": "medium"},
+        "long_context": {"model": null, "effort": "medium"}
+      },
+      "capability_probe": {"args": ["--help"], "ttl_hours": 24},
       "enabled": true,
       "dispatch_status": "headless_ready",
       "budget_policy": "Subscription CLI only. Same token restrictions as other agents: sanitized diffs, MCP and write and shell denied, existing cooldowns, two-live-advisor cap. No metered xAI fallback unless TRIAD_GROK_ALLOW_API_KEY is set by the owner."
+    },
+    {
+      "name": "kimi",
+      "vendor": "moonshot",
+      "billing": "subscription",
+      "roles": ["reviewer"],
+      "role": "production",
+      "lazy_load": true,
+      "deny_env": ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+      "display_name": "Kimi Code CLI",
+      "binary_path": "{home}/.kimi-code/bin/kimi.exe",
+      "fallback_binary": "kimi",
+      "priority": 8,
+      "enabled": false,
+      "registration_date": "2026-12-07",
+      "dispatch_status": "pending_capability_probe",
+      "capability_probe": {
+        "args": ["--help"],
+        "ttl_hours": 24,
+        "expected_flags": ["--agent-file", "--skills-dir"]
+      },
+      "lanes": {
+        "coding": {"model": null, "effort": "medium"},
+        "long_context": {"model": null, "effort": "medium"}
+      },
+      "strengths": {
+        "architecture": 0.78,
+        "coding": 0.86,
+        "mechanical": 0.84,
+        "reasoning": 0.8,
+        "deep_risky": 0.7,
+        "judge": 0.82,
+        "red_team": 0.75,
+        "long_context": 0.96,
+        "micro": 0.35,
+        "scraping": 0.5,
+        "browsing": 0.5
+      }
+    },
+    {
+      "name": "opencode",
+      "vendor": "opencode",
+      "billing": "free_tier",
+      "roles": ["reviewer"],
+      "role": "production",
+      "lazy_load": true,
+      "deny_env": ["OPENROUTER_API_KEY", "FEATHERLESS_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+      "display_name": "OpenCode CLI",
+      "binary_path": "{home}/.opencode/bin/opencode.exe",
+      "fallback_binary": "opencode",
+      "priority": 9,
+      "enabled": false,
+      "registration_date": "2026-12-07",
+      "dispatch_status": "pending_capability_probe",
+      "capability_probe": {"args": ["--help"], "ttl_hours": 24},
+      "lanes": {
+        "coding": {"model": null, "effort": "medium"},
+        "mechanical": {"model": null, "effort": "low"}
+      },
+      "strengths": {
+        "architecture": 0.65,
+        "coding": 0.82,
+        "mechanical": 0.86,
+        "reasoning": 0.72,
+        "deep_risky": 0.55,
+        "judge": 0.75,
+        "red_team": 0.7,
+        "long_context": 0.7,
+        "micro": 0.6,
+        "scraping": 0.6,
+        "browsing": 0.6
+      }
+    },
+    {
+      "name": "muse",
+      "vendor": "muse",
+      "billing": "subscription",
+      "roles": ["reviewer"],
+      "role": "production",
+      "lazy_load": true,
+      "deny_env": ["MUSE_API_KEY"],
+      "display_name": "Muse Code CLI",
+      "binary_path": "{localappdata}/Programs/muse/muse.cmd",
+      "fallback_binary": "muse",
+      "priority": 10,
+      "enabled": false,
+      "registration_date": "2026-12-07",
+      "dispatch_status": "pending_capability_probe",
+      "capability_probe": {
+        "args": ["--help"],
+        "ttl_hours": 24,
+        "expected_flags": ["--disable-reminders"]
+      },
+      "lanes": {
+        "coding": {"model": null, "effort": "medium"},
+        "mechanical": {"model": null, "effort": "low"}
+      },
+      "strengths": {
+        "architecture": 0.72,
+        "coding": 0.85,
+        "mechanical": 0.88,
+        "reasoning": 0.78,
+        "deep_risky": 0.6,
+        "judge": 0.78,
+        "red_team": 0.72,
+        "long_context": 0.75,
+        "micro": 0.45,
+        "scraping": 0.5,
+        "browsing": 0.5
+      }
     },
     {
       "name": "mock",
