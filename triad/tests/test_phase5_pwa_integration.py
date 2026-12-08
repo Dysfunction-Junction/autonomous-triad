@@ -87,9 +87,12 @@ class TestPwaAssetsAndServerIntegration(unittest.TestCase):
         self.assertEqual(manifest["start_url"], "/app")
         self.assertGreaterEqual(len(manifest["icons"]), 3)
 
-        st_sw, hdr_sw, _ = self._raw_get("/sw.js")
+        st_sw, hdr_sw, raw_sw = self._raw_get("/sw.js")
         self.assertEqual(st_sw, 200)
         self.assertEqual(hdr_sw.get("Service-Worker-Allowed"), "/")
+        sw_text = raw_sw.decode("utf-8")
+        self.assertIn("fetch(event.request)", sw_text)
+        self.assertIn(".catch(() => caches.match(event.request))", sw_text)
 
         for icon_route in ("/app/icons/icon-192.png", "/app/icons/icon-512.png"):
             st_i, _, raw_i = self._raw_get(icon_route)

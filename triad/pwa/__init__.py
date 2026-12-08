@@ -11,18 +11,26 @@ from typing import Dict, Optional, Tuple
 
 _ASSET_ROOT = Path(__file__).resolve().parent
 
+_INDEX_HTML = "index.html"
+_MIME_HTML = "text/html; charset=utf-8"
+_MIME_JS = "application/javascript; charset=utf-8"
+_MIME_PNG = "image/png"
+_CACHE_NO_CACHE = "no-cache"
+_CACHE_SHELL = "public, max-age=300"
+_CACHE_ICONS = "public, max-age=3600"
+
 # Explicit route -> (relative_path, content_type, cache_control) allowlist.
 PWA_ASSETS: Dict[str, Tuple[str, str, str]] = {
-    "/app": ("index.html", "text/html; charset=utf-8", "no-cache"),
-    "/app/": ("index.html", "text/html; charset=utf-8", "no-cache"),
-    "/app/index.html": ("index.html", "text/html; charset=utf-8", "no-cache"),
-    "/manifest.webmanifest": ("manifest.json", "application/manifest+json; charset=utf-8", "no-cache"),
-    "/sw.js": ("sw.js", "application/javascript; charset=utf-8", "no-cache"),
-    "/app/app.css": ("app.css", "text/css; charset=utf-8", "public, max-age=300"),
-    "/app/app.js": ("app.js", "application/javascript; charset=utf-8", "public, max-age=300"),
-    "/app/icons/icon.svg": ("icons/icon.svg", "image/svg+xml; charset=utf-8", "public, max-age=3600"),
-    "/app/icons/icon-192.png": ("icons/icon-192.png", "image/png", "public, max-age=3600"),
-    "/app/icons/icon-512.png": ("icons/icon-512.png", "image/png", "public, max-age=3600"),
+    "/app": (_INDEX_HTML, _MIME_HTML, _CACHE_NO_CACHE),
+    "/app/": (_INDEX_HTML, _MIME_HTML, _CACHE_NO_CACHE),
+    "/app/index.html": (_INDEX_HTML, _MIME_HTML, _CACHE_NO_CACHE),
+    "/manifest.webmanifest": ("manifest.json", "application/manifest+json; charset=utf-8", _CACHE_NO_CACHE),
+    "/sw.js": ("sw.js", _MIME_JS, _CACHE_NO_CACHE),
+    "/app/app.css": ("app.css", "text/css; charset=utf-8", _CACHE_SHELL),
+    "/app/app.js": ("app.js", _MIME_JS, _CACHE_SHELL),
+    "/app/icons/icon.svg": ("icons/icon.svg", "image/svg+xml; charset=utf-8", _CACHE_ICONS),
+    "/app/icons/icon-192.png": ("icons/icon-192.png", _MIME_PNG, _CACHE_ICONS),
+    "/app/icons/icon-512.png": ("icons/icon-512.png", _MIME_PNG, _CACHE_ICONS),
 }
 
 

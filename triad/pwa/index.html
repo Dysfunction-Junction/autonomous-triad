@@ -135,8 +135,10 @@
 
         <section class="view" id="view-efficiency" aria-label="Efficiency and ledger">
           <div class="toolbar">
-            <input id="filter-repo" type="text" class="input" placeholder="Filter repo (optional)">
-            <select id="filter-days" class="input">
+            <label for="filter-repo" class="sr-only">Repository filter</label>
+            <input id="filter-repo" type="text" class="input" placeholder="Filter repo (optional)" aria-label="Repository filter">
+            <label for="filter-days" class="sr-only">Date window</label>
+            <select id="filter-days" class="input" aria-label="Date window">
               <option value="">All dates</option>
               <option value="7">Last 7 days</option>
               <option value="30">Last 30 days</option>

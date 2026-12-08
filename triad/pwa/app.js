@@ -326,6 +326,12 @@ async function refreshActiveData() {
   }
 }
 
+function triggerRefresh() {
+  void refreshActiveData().catch((err) => {
+    console.warn("Refresh failed:", err);
+  });
+}
+
 function switchView(viewName) {
   activeView = VIEW_TITLES[viewName] ? viewName : "overview";
   byId("active-view-title").textContent = VIEW_TITLES[activeView];
@@ -335,7 +341,7 @@ function switchView(viewName) {
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-view") === activeView);
   });
-  refreshActiveData();
+  triggerRefresh();
 }
 
 function updateNetworkBadge() {
@@ -346,27 +352,35 @@ function initPwa() {
   document.querySelectorAll("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
   });
-  byId("refresh-btn").addEventListener("click", refreshActiveData);
+  byId("refresh-btn").addEventListener("click", triggerRefresh);
   byId("auth-btn").addEventListener("click", () => byId("auth-panel").classList.toggle("hidden"));
   byId("save-token-btn").addEventListener("click", () => {
     setToken(byId("token-input").value.trim());
     byId("token-input").value = "";
     byId("auth-panel").classList.add("hidden");
-    refreshActiveData();
+    triggerRefresh();
   });
   byId("clear-token-btn").addEventListener("click", () => {
     setToken("");
-    refreshActiveData();
+    triggerRefresh();
   });
-  byId("route-form").addEventListener("submit", handleRouteSubmit);
-  byId("apply-eff-btn").addEventListener("click", refreshEfficiency);
-  byId("copy-ledger-btn").addEventListener("click", async () => {
+  byId("route-form").addEventListener("submit", (ev) => {
+    void handleRouteSubmit(ev).catch((err) => console.warn("Route preview failed:", err));
+  });
+  byId("apply-eff-btn").addEventListener("click", () => {
+    void refreshEfficiency().catch((err) => console.warn("Efficiency load failed:", err));
+  });
+  byId("copy-ledger-btn").addEventListener("click", () => {
     const text = byId("ledger-markdown").textContent || "";
     if (!text || !navigator.clipboard) {
       return;
     }
-    await navigator.clipboard.writeText(text);
-    byId("copy-status").textContent = "Copied!";
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        byId("copy-status").textContent = "Copied!";
+      })
+      .catch((err) => console.warn("Copy failed:", err));
   });
 
   window.addEventListener("beforeinstallprompt", (ev) => {
@@ -374,13 +388,14 @@ function initPwa() {
     deferredInstallPrompt = ev;
     byId("install-btn").classList.remove("hidden");
   });
-  byId("install-btn").addEventListener("click", async () => {
+  byId("install-btn").addEventListener("click", () => {
     if (!deferredInstallPrompt) {
       return;
     }
-    deferredInstallPrompt.prompt();
+    const promptEv = deferredInstallPrompt;
     deferredInstallPrompt = null;
     byId("install-btn").classList.add("hidden");
+    void Promise.resolve(promptEv.prompt()).catch((err) => console.warn("Install prompt error:", err));
   });
 
   window.addEventListener("online", updateNetworkBadge);
@@ -388,11 +403,11 @@ function initPwa() {
   updateNetworkBadge();
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch((err) => {
+    void navigator.serviceWorker.register("/sw.js").catch((err) => {
       console.warn("Service worker registration skipped:", err);
     });
   }
-  refreshActiveData();
+  triggerRefresh();
 }
 
 document.addEventListener("DOMContentLoaded", initPwa);

@@ -1542,23 +1542,29 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "response": resp,
             })
 
-    def _handle_dispatch_preview(self, body: Dict[str, Any]):
+    def _parse_dispatch_preview_args(self, body: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[str], Optional[str], int]]:
         prompt = str(body.get("prompt") or "").strip()
         if not prompt:
             self._send_json(400, {"error": "Prompt is required for /dispatch/preview"})
-            return
+            return None
         role = str(body.get("role") or "advisor").strip().lower()
         if role not in ("advisor", "builder", "reviewer"):
             self._send_json(400, {"error": f"Invalid role: {role!r}"})
-            return
-        explicit_lane = str(body.get("lane") or "").strip() or None
-        context = str(body.get("context") or "").strip() or None
+            return None
         try:
             strike = max(0, min(2, int(body.get("strike") or 0)))
         except (TypeError, ValueError):
             self._send_json(400, {"error": "strike must be an integer"})
-            return
+            return None
+        explicit_lane = str(body.get("lane") or "").strip() or None
+        context = str(body.get("context") or "").strip() or None
+        return prompt, role, explicit_lane, context, strike
 
+    def _handle_dispatch_preview(self, body: Dict[str, Any]):
+        parsed = self._parse_dispatch_preview_args(body)
+        if parsed is None:
+            return
+        prompt, role, explicit_lane, context, strike = parsed
         try:
             from triad.router import select_route
             from triad.blind_review import select_blind_reviewers
