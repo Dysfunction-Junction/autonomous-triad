@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<!-- Tags: server, cli -->
+<!-- Links: triad/pwa/app.css, triad/pwa/app.js, triad/pwa/manifest.json -->
+<!-- Queries: "what is the Triad PWA control plane shell HTML structure" -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a0e14">
+  <meta name="description" content="Zero-PAYG Multi-Subscription AI Router, Telemetry & Execution Control Plane">
+  <title>Triad Control Plane</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/app/icons/icon.svg">
+  <link rel="apple-touch-icon" href="/app/icons/icon-192.png">
+  <link rel="stylesheet" href="/app/app.css">
+  <script defer src="/app/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="brand">
+        <img src="/app/icons/icon.svg" alt="Triad emblem" class="brand-icon" width="36" height="36">
+        <div>
+          <div class="brand-title">Triad</div>
+          <div class="brand-sub" id="service-version">Control Plane</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="desktop-nav">
+        <button type="button" class="nav-btn active" data-view="overview">Overview</button>
+        <button type="button" class="nav-btn" data-view="route">Route Studio</button>
+        <button type="button" class="nav-btn" data-view="efficiency">Efficiency &amp; Ledger</button>
+        <button type="button" class="nav-btn" data-view="strikes">Strikes &amp; Decisions</button>
+        <button type="button" class="nav-btn" data-view="doctor">Profiles &amp; Doctor</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="connection-pill">Connecting...</div>
+        <button type="button" class="btn btn-ghost hidden" id="install-btn">Install App</button>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-title-group">
+          <h1 class="view-title" id="active-view-title">System Overview</h1>
+          <span class="badge badge-muted hidden" id="offline-banner">Offline cache</span>
+        </div>
+
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-secondary" id="refresh-btn">Refresh</button>
+          <button type="button" class="btn btn-primary" id="auth-btn">Unlock Token</button>
+        </div>
+      </header>
+
+      <section class="auth-bar hidden" id="auth-panel" aria-label="Bearer token authentication">
+        <label for="token-input" class="auth-label">TRIAD_SERVER_TOKEN</label>
+        <input id="token-input" type="password" class="input" placeholder="Paste bearer token for session..." autocomplete="off">
+        <button type="button" class="btn btn-primary" id="save-token-btn">Save</button>
+        <button type="button" class="btn btn-ghost" id="clear-token-btn">Lock / Clear</button>
+      </section>
+
+      <main class="content">
+        <section class="view active" id="view-overview" aria-label="System overview">
+          <div class="kpi-grid" id="overview-kpis"></div>
+          <div class="split-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Advisor Fleet &amp; Circuits</h2>
+                <span class="chip">Schema v3</span>
+              </div>
+              <div id="advisors-list" class="stack-list"></div>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <h2>Local Subsystems</h2>
+                <span class="chip">Loopback</span>
+              </div>
+              <div id="subsystems-list" class="stack-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <section class="view" id="view-route" aria-label="Route studio">
+          <article class="card">
+            <div class="card-head">
+              <h2>Zero-PAYG Route Preview</h2>
+              <span class="chip">Dry-run · Zero Spawn</span>
+            </div>
+            <form id="route-form" class="form-grid">
+              <div class="form-field form-full">
+                <label for="route-prompt">Task Prompt</label>
+                <textarea id="route-prompt" class="input textarea" rows="3" placeholder="e.g., fix race condition deadlock in sqlite claims lock"></textarea>
+              </div>
+              <div class="form-field">
+                <label for="route-role">Role</label>
+                <select id="route-role" class="input">
+                  <option value="advisor">advisor</option>
+                  <option value="builder">builder</option>
+                  <option value="reviewer">reviewer</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="route-lane">Lane Override</label>
+                <select id="route-lane" class="input">
+                  <option value="">auto-classify</option>
+                  <option value="micro">micro</option>
+                  <option value="mechanical">mechanical</option>
+                  <option value="coding">coding</option>
+                  <option value="reasoning">reasoning</option>
+                  <option value="long_context">long_context</option>
+                  <option value="deep_risky">deep_risky</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="route-strike">Simulated Strike</label>
+                <select id="route-strike" class="input">
+                  <option value="0">0 (initial)</option>
+                  <option value="1">1 (escalated)</option>
+                  <option value="2">2 (human stop)</option>
+                </select>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">Preview Route</button>
+              </div>
+            </form>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <h2>Selected Plan &amp; Cross-Vendor Reviewers</h2>
+            </div>
+            <div id="route-result" class="empty-state">Submit a prompt to preview canonical lane, specialist preservation, effort, and blind reviewers.</div>
+          </article>
+        </section>
+
+        <section class="view" id="view-efficiency" aria-label="Efficiency and ledger">
+          <div class="toolbar">
+            <label for="filter-repo" class="sr-only">Repository filter</label>
+            <input id="filter-repo" type="text" class="input" placeholder="Filter repo (optional)" aria-label="Repository filter">
+            <label for="filter-days" class="sr-only">Date window</label>
+            <select id="filter-days" class="input" aria-label="Date window">
+              <option value="">All dates</option>
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+            </select>
+            <button type="button" class="btn btn-secondary" id="apply-eff-btn">Apply Filters</button>
+            <button type="button" class="btn btn-primary" id="copy-ledger-btn">Copy LEDGER.md</button>
+          </div>
+          <div class="kpi-grid" id="efficiency-kpis"></div>
+          <div class="split-grid">
+            <article class="card">
+              <div class="card-head"><h2>By Advisor</h2></div>
+              <div id="eff-advisors" class="stack-list"></div>
+            </article>
+            <article class="card">
+              <div class="card-head"><h2>By Canonical Lane</h2></div>
+              <div id="eff-lanes" class="stack-list"></div>
+            </article>
+          </div>
+          <article class="card">
+            <div class="card-head">
+              <h2>Exportable LEDGER.md Preview</h2>
+              <span class="chip" id="copy-status">Ready</span>
+            </div>
+            <pre id="ledger-markdown" class="code-box"></pre>
+          </article>
+        </section>
+
+        <section class="view" id="view-strikes" aria-label="Strikes and decisions">
+          <div class="split-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Task Strikes Ledger</h2>
+                <span class="chip">Two-Strike Rule</span>
+              </div>
+              <div id="strikes-list" class="stack-list"></div>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <h2>Recent Decision Log</h2>
+                <span class="chip">ACTIVITY_LOG.jsonl</span>
+              </div>
+              <div id="decisions-list" class="stack-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <section class="view" id="view-doctor" aria-label="Profiles and strict doctor">
+          <div class="split-grid">
+            <article class="card">
+              <div class="card-head">
+                <h2>Strict Zero-PAYG Compliance</h2>
+                <span class="chip" id="strict-badge">Pending</span>
+              </div>
+              <div id="doctor-summary" class="stack-list"></div>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <h2>Triad-Owned Profiles</h2>
+                <span class="chip" id="profiles-badge">Pending</span>
+              </div>
+              <div id="profiles-list" class="stack-list"></div>
+            </article>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <nav class="mobile-tabs" id="mobile-nav" aria-label="Mobile navigation">
+    <button type="button" class="tab-btn active" data-view="overview">Overview</button>
+    <button type="button" class="tab-btn" data-view="route">Route</button>
+    <button type="button" class="tab-btn" data-view="efficiency">Ledger</button>
+    <button type="button" class="tab-btn" data-view="strikes">Strikes</button>
+    <button type="button" class="tab-btn" data-view="doctor">Doctor</button>
+  </nav>
+</body>
+</html>

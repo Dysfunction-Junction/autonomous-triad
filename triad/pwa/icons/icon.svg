@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Triad Control Plane">
+  <!-- Tags: server, cli -->
+  <!-- Links: triad/pwa/manifest.json, triad/pwa/index.html -->
+  <!-- Queries: "where is the Triad PWA vector icon defined" -->
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="46%" r="62%">
+      <stop offset="0%" stop-color="#152033"/>
+      <stop offset="100%" stop-color="#0a0e14"/>
+    </radialGradient>
+    <linearGradient id="edgeA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="edgeB" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="190" fill="none" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="6"/>
+  <g stroke-width="14" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="256" y1="108" x2="124" y2="366" stroke="url(#edgeA)"/>
+    <line x1="124" y1="366" x2="388" y2="366" stroke="#34d399"/>
+    <line x1="388" y1="366" x2="256" y2="108" stroke="url(#edgeB)"/>
+    <line x1="256" y1="108" x2="256" y2="278" stroke="#5eead4" stroke-opacity="0.72" stroke-width="9"/>
+    <line x1="124" y1="366" x2="256" y2="278" stroke="#5eead4" stroke-opacity="0.72" stroke-width="9"/>
+    <line x1="388" y1="366" x2="256" y2="278" stroke="#5eead4" stroke-opacity="0.72" stroke-width="9"/>
+  </g>
+  <circle cx="256" cy="108" r="24" fill="#38bdf8"/>
+  <circle cx="124" cy="366" r="24" fill="#34d399"/>
+  <circle cx="388" cy="366" r="24" fill="#818cf8"/>
+  <circle cx="256" cy="278" r="28" fill="#f0fdfa" stroke="#2dd4bf" stroke-width="6"/>
+</svg>

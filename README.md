@@ -14,11 +14,11 @@ Triad is a Python command-line orchestrator for coding work. It sends design que
 
 The goal is zero incremental cost. Triad uses subscriptions, free tiers, and local compute instead of metered API calls.
 
-> **Status (Phase 0 complete)**
+> **Status (Zero-PAYG Router Phases 0–4 + PWA Control Plane complete)**
 > - **Version:** `3.3.0` (unified across `pyproject.toml`, `triad.__version__`, and `/health`).
-> - **CI & Gates:** GitHub Actions CI enabled (`ruff`, `bandit`, `compileall`, wheel build + `triad --help` smoke test, `pytest`, and tag-header gate).
-> - **Lazy-loaded connectors:** `triad.paths` and `triad.triad_engine` defer binary/auth/module resolution until selected; `load_config()` caches by `(path, mtime_ns, size)`.
-> - **Proposed next:** Zero-PAYG multi-subscription router (ratified 2026-12-07). See [docs/ZERO_PAYG_ROUTER_PROPOSAL.md](docs/ZERO_PAYG_ROUTER_PROPOSAL.md).
+> - **CI & Gates:** GitHub Actions CI enabled (`ruff`, `bandit`, `compileall`, wheel build + `triad --help` smoke test, `pytest`, tag-header gate, SonarCloud, and Gitar).
+> - **Zero-PAYG Router & PWA Control Plane:** Global API-key and base-URL stripping (`triad/guard.py`), Triad-owned profiles (`triad profiles`), canonical lane routing (`triad dispatch`), contained worktree execution with blind cross-vendor review & two-strike stopping (`triad/dispatcher.py`), compact repo briefs (`triad rewrite --repo-context`), telemetry efficiency (`triad efficiency`, `triad ledger export`), and installable PWA Control Plane (`/app`).
+> - **Spec:** [docs/ZERO_PAYG_ROUTER_PROPOSAL.md](docs/ZERO_PAYG_ROUTER_PROPOSAL.md).
 
 ## How it works
 
@@ -218,14 +218,20 @@ triad debug "<error>" [--context TEXT | --context-file PATH] [--engine NAME] [--
 triad review ["<context>"] [--cached | --head | --diff-file PATH] [--engine NAME] [--competition | --adversarial]
 triad gate [--worktree] [--ref REF] [--apply-verified] [--max-retries N] [--timeout S] [--test-timeout S]
            [--target PATTERN | --targeted] [--parallel] [--engine NAME] [--competition]
-triad doctor [--quick] [--json] [--reset-circuits] [--clear-cache]
-triad sync [engine|launchers|skills|hooks|all] [--check | --apply] [--json]
+triad doctor [--quick] [--strict] [--json] [--reset-circuits] [--clear-cache]
+triad profiles [--advisor NAME] [--dry-run | --check | --apply] [--json]
+triad dispatch [--dry-run | --execute [--apply-verified] [--containment auto|docker|sandbox]]
+               [--lane LANE] [--role advisor|builder|reviewer] [--strike 0|1|2] [--json] "<prompt>"
+triad efficiency [--days N] [--repo NAME] [--json]
+triad ledger export [--limit N] [--days N] [--repo NAME] [-o FILE] [--append] [--json]
+triad sync [engine|launchers|skills|hooks|profiles|all] [--check | --apply] [--json]
 triad worktree list | create [--ref REF] [--prefix P] | remove PATH [--force] | prune
 triad hook install [--force] | uninstall [--force] | status
-triad listen [--host 127.0.0.1] [--port 8789]                     # alias: serve
+triad listen [--host 127.0.0.1] [--port 8789]                     # alias: serve (PWA UI at /app)
 triad mesh [status|doctor|tools|serve] [--origin NAME] [--json]   # alias: swarm
-triad rewrite "<rough prompt>" [--context TEXT] [--style brief|markdown|compact] [--json | --plain]
-              [-o FILE] [--llm]                                    # aliases: prompt, brief
+triad rewrite "<rough prompt>" [--context TEXT] [--repo-context] [--agents-chars N]
+              [--decision-limit N] [--index-limit N] [--style brief|markdown|compact]
+              [--json | --plain] [-o FILE] [--llm]                 # aliases: prompt, brief
 triad bench [--suite cases|swebench] [--limit N] [--case ID] [--engine NAME]
             [--judge-engine claude|auto|codex|asymmetric] [--docker off|auto|on] [--workers 1|2]
 triad agent [-p PROMPT] [-c] [-y] [--heavy | --free | --local] [--model ID] [--concise]

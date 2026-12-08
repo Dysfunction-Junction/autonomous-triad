@@ -3,7 +3,7 @@
 **Links:** triad/advisors.json, triad/advisor_manager.py, triad/cli/doctor.py, docs/TRIAD_V34_UNIFICATION_SPEC.md
 **Queries:** "how would zero-PAYG routing be enforced", "what is the phased plan for adding new agent CLIs", "what must be fixed before the router work starts"
 
-> **Status: proposal. None of this is implemented.** Code citations point at `master` @ `97627d8` (2026-12-05) and were checked on 2026-12-06. Statements without a citation are design proposals. Claims that couldn't be checked are listed in [§8](#8-unverified-claims-register).
+> **Status: Implemented on `master` (Phases 0–4 merged via PRs #10–#14 + Installable PWA Control Plane in Phase 5).** Design citations below point at the original baseline `master` @ `97627d8` (2026-12-05) for traceability. Claims that weren't reproduced against upstream external CLIs are listed in [§8](#8-unverified-claims-register).
 
 ## 1. Goal
 

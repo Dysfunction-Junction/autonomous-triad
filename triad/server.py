@@ -182,6 +182,9 @@ def _public_advisors() -> List[Dict[str, Any]]:
             "enabled": a.get("enabled", True),
             "priority": a.get("priority", 99),
             "role": a.get("role", "general"),
+            "vendor": a.get("vendor", ""),
+            "billing": a.get("billing", ""),
+            "roles": a.get("roles", ["advisor"]),
         }
         for a in get_advisors()
     ]
@@ -768,8 +771,27 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 pass
         self._send_json(200, get_telemetry_summary(limit=limit_val))
 
+    def _send_pwa_asset(self, payload: bytes, content_type: str, cache_control: str, *, is_sw: bool = False) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'",
+        )
+        if is_sw:
+            self.send_header("Service-Worker-Allowed", "/")
+        self._send_cors_headers()
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _handle_get_doctor(self, query_params: Dict[str, List[str]]) -> None:
         probe = query_params.get("probe", ["0"])[0] in ("1", "true", "yes")
+        strict = query_params.get("strict", ["0"])[0] in ("1", "true", "yes")
         if not self._require_auth(require_token_configured=True):
             return
         try:
@@ -777,9 +799,66 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 from triad.triad_engine import collect_doctor_report
             except ImportError:
                 from triad_engine import collect_doctor_report
-            self._send_json(200, collect_doctor_report(probe_advisors=probe))
+            self._send_json(200, collect_doctor_report(probe_advisors=probe, strict=strict))
         except Exception as e:
             self._send_json(500, {"error": f"doctor failed: {e}"})
+
+    def _handle_get_efficiency(self, query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        since_days: Optional[int] = None
+        if "days" in query_params and query_params["days"][0].strip():
+            try:
+                since_days = max(0, int(query_params["days"][0]))
+            except ValueError:
+                self._send_json(400, {"error": "days must be an integer"})
+                return
+        repo = (query_params.get("repo", [""])[0] or "").strip() or None
+        fmt = (query_params.get("format", [""])[0] or "").strip().lower()
+        try:
+            from triad.efficiency import compute_efficiency_report, export_ledger_markdown, load_advisor_calls
+        except ImportError:
+            from efficiency import compute_efficiency_report, export_ledger_markdown, load_advisor_calls  # type: ignore
+        report = compute_efficiency_report(since_days=since_days, repo=repo)
+        if fmt == "markdown":
+            entries = load_advisor_calls(since_days=since_days, repo=repo)
+            self._send_json(200, {"report": report, "markdown": export_ledger_markdown(entries, limit=50)})
+            return
+        self._send_json(200, report)
+
+    def _handle_get_strikes(self, _query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        try:
+            from triad.strikes import list_task_strikes
+        except ImportError:
+            from strikes import list_task_strikes  # type: ignore
+        self._send_json(200, {"strikes": list_task_strikes()})
+
+    def _handle_get_profiles(self, _query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        try:
+            from triad.profiles import sync_profiles
+        except ImportError:
+            from profiles import sync_profiles  # type: ignore
+        self._send_json(200, sync_profiles(dry_run=True))
+
+    def _handle_get_decision_log(self, query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        limit_val = 20
+        if "limit" in query_params and query_params["limit"][0].strip():
+            try:
+                limit_val = max(1, min(100, int(query_params["limit"][0])))
+            except ValueError:
+                pass
+        project = (query_params.get("project", [""])[0] or "").strip() or None
+        try:
+            from triad.decision_log import query_blocks
+        except ImportError:
+            from decision_log import query_blocks  # type: ignore
+        self._send_json(200, {"entries": query_blocks(limit=limit_val, project=project)})
 
     def do_GET(self):
         if not self._validate_host():
@@ -802,12 +881,27 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, resp)
             return
 
-        if path == "/telemetry":
-            self._handle_get_telemetry(query_params)
+        get_handlers = {
+            "/telemetry": self._handle_get_telemetry,
+            "/doctor": self._handle_get_doctor,
+            "/efficiency": self._handle_get_efficiency,
+            "/strikes": self._handle_get_strikes,
+            "/profiles": self._handle_get_profiles,
+            "/decision-log": self._handle_get_decision_log,
+        }
+        handler = get_handlers.get(path)
+        if handler is not None:
+            handler(query_params)
             return
 
-        if path == "/doctor":
-            self._handle_get_doctor(query_params)
+        try:
+            from triad.pwa import read_pwa_asset
+        except ImportError:
+            from pwa import read_pwa_asset  # type: ignore
+        asset = read_pwa_asset(path)
+        if asset is not None:
+            payload, content_type, cache_control = asset
+            self._send_pwa_asset(payload, content_type, cache_control, is_sw=(path == "/sw.js"))
             return
 
         self._send_json(404, {"error": "Not Found", "path": path})
@@ -1019,6 +1113,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
         handlers = {
             "/auto": self._handle_auto,
             "/review": self._handle_review,
+            "/dispatch/preview": self._handle_dispatch_preview,
             "/action/approve": self._handle_action_approve,
             "/action/reject": self._handle_action_reject,
         }
@@ -1447,6 +1542,55 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
                 "response": resp,
             })
 
+    def _parse_dispatch_preview_args(self, body: Dict[str, Any]) -> Optional[Tuple[str, str, Optional[str], Optional[str], int]]:
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            self._send_json(400, {"error": "Prompt is required for /dispatch/preview"})
+            return None
+        role = str(body.get("role") or "advisor").strip().lower()
+        if role not in ("advisor", "builder", "reviewer"):
+            self._send_json(400, {"error": f"Invalid role: {role!r}"})
+            return None
+        try:
+            strike = max(0, min(2, int(body.get("strike") or 0)))
+        except (TypeError, ValueError):
+            self._send_json(400, {"error": "strike must be an integer"})
+            return None
+        explicit_lane = str(body.get("lane") or "").strip() or None
+        context = str(body.get("context") or "").strip() or None
+        return prompt, role, explicit_lane, context, strike
+
+    def _handle_dispatch_preview(self, body: Dict[str, Any]):
+        parsed = self._parse_dispatch_preview_args(body)
+        if parsed is None:
+            return
+        prompt, role, explicit_lane, context, strike = parsed
+        try:
+            from triad.router import select_route
+            from triad.blind_review import select_blind_reviewers
+        except ImportError:
+            from router import select_route  # type: ignore
+            from blind_review import select_blind_reviewers  # type: ignore
+
+        plan = select_route(
+            prompt,
+            context=context,
+            role=role,
+            strike=strike,
+            explicit_lane=explicit_lane,
+            probe_mode="cache_only",
+        )
+        blind_reviewers: List[Dict[str, str]] = []
+        sel = plan.get("selected")
+        if sel and role == "builder":
+            reviewers, _ = select_blind_reviewers(sel, lane=plan.get("lane") or "coding")
+            blind_reviewers = [
+                {"name": str(r.get("name") or ""), "vendor": str(r.get("vendor") or "")}
+                for r in reviewers
+            ]
+        plan["blind_reviewers"] = blind_reviewers
+        self._send_json(200, plan)
+
     def log_message(self, format, *args):
         # Override standard logging to provide clean one-line Triad server logs
         print(f"[Triad Server] {self.address_string()} - {format % args}")
@@ -1477,11 +1621,17 @@ def start_server(host: str = "127.0.0.1", port: int = 8789) -> None:
     print(f"Listening on http://{host}:{port}")
     print(f"Auth: {'bearer token required (TRIAD_SERVER_TOKEN)' if SERVER_TOKEN else 'open (set TRIAD_SERVER_TOKEN to require a bearer token)'}")
     print("Endpoints:")
-    print("  - GET  /health      System health, subsystem connectivity, and advisor status")
-    print("  - GET  /doctor      Full structured doctor report (?probe=1 for a live Claude probe)")
-    print("  - GET  /telemetry   Council adjudication history & per-advisor call stats")
-    print("  - POST /auto        Sub-millisecond intent classification & autonomous execution")
-    print("  - POST /review      Diff review and dual-advisor competition consensus")
+    print("  - GET  /app              Installable Triad PWA Control Plane")
+    print("  - GET  /health           System health, subsystem connectivity, and advisor status")
+    print("  - GET  /doctor           Full structured doctor report (?probe=1, ?strict=1)")
+    print("  - GET  /telemetry        Council adjudication history & per-advisor call stats")
+    print("  - GET  /efficiency       Labeled token/strike summary (?days=N, ?repo=..., ?format=markdown)")
+    print("  - GET  /strikes          Task-level two-strike ledger")
+    print("  - GET  /profiles         Triad-owned profile drift preview")
+    print("  - GET  /decision-log     Recent decision log blocks (?limit=N)")
+    print("  - POST /dispatch/preview Zero-spawn canonical route & blind-reviewer preview")
+    print("  - POST /auto             Sub-millisecond intent classification & autonomous execution")
+    print("  - POST /review           Diff review and dual-advisor competition consensus")
     print("Press Ctrl+C to terminate.")
     print("================================================================================\n")
 
