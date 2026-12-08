@@ -1,11 +1,12 @@
 # Tag: `verification`
 
-[← index](../REPO_TAGS.md) · 36 files
+[← index](../REPO_TAGS.md) · 37 files
 
 | File | Links | Queries |
 | --- | --- | --- |
 | `.github/workflows/ci.yml` | `pyproject.toml`<br>`scripts/repo-tags.mjs` | `what does CI run on a pull request`<br>`is the tag gate enforced in CI` |
 | `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` | `what did SonarCloud find in Autonomous Triad`<br>`which Triad SonarCloud issues are highest priority` |
+| `docs/OPERATING_PARAMETERS.md` | `AGENTS.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` | `what are the agent operating parameters`<br>`how should an agent conserve tokens and route work`<br>`when must an agent ask before acting` |
 | `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` | `what would make triad competitive`<br>`how are tokens measured and estimated`<br>`what are the known limits of context compaction` |
 | `docs/TRIAD_UPGRADE_SPEC.md` | `docs/TRIAD_V34_UNIFICATION_SPEC.md`<br>`triad/cli/review.py` | `what does v3.4 change about reviews`<br>`how much are tokens meant to drop`<br>`what is the phase order` |
 | `docs/TRIAD_V34_MERGE_MAP.md` | `scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` | `which files diverge between triad and packages/triad`<br>`how is this file regenerated` |

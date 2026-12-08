@@ -1,6 +1,6 @@
 # Tag: `ops-runbook`
 
-[← index](../REPO_TAGS.md) · 33 files
+[← index](../REPO_TAGS.md) · 34 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -15,6 +15,7 @@
 | `docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `docs/REPO_KNOWLEDGE.md`<br>`scripts/repo-tags.mjs` | `why did we choose this repository indexing stack` |
 | `docs/archive/GC_F9_RETIRED_METRICS.md` | `triad/cli/doctor.py` | `what was GC-F9 retired metrics`<br>`why was triad/metrics.py archived` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` | `what is running for automatic repository indexing` |
+| `docs/OPERATING_PARAMETERS.md` | `AGENTS.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` | `what are the agent operating parameters`<br>`how should an agent conserve tokens and route work`<br>`when must an agent ask before acting` |
 | `docs/REPO_KNOWLEDGE.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` | `how do I search code by meaning`<br>`how are tags and embeddings updated automatically` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` | `how do repos stay tagged and embedded as I edit` |
 | `HERMES_HANDOFF_2026-10-02.md` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` | `what shipped in the circuit breaker and bench env work`<br>`which branch landed it` |

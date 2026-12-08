@@ -34,7 +34,7 @@
    Antigravity must ingest raw build logs, git logs, and expansive multi-file contexts up to 2M tokens. When consulting Claude Code or OpenAI Codex, queries must be minimal, distilled, and focused on architectural decisions or diff reviews to conserve the 5-hour rolling session limit.
 
 2. **Zero-Token MCP Stripping:**
-   Local CLI invocations of `claude` and `codex` must bypass local MCP configs by supplying an empty configuration (`empty-mcp.json`) and `--ignore-user-config`. This avoids injecting 370+ tools and reduces token usage from ~304,000 tokens to under ~500 tokens.
+   Local CLI invocations of `claude` and `codex` must bypass local MCP configs by supplying an empty configuration (`empty-mcp.json`) and `--ignore-user-config`. Measured 2026-10-06 (`projects/token-audits/`): the shipped flags cut a Claude advisor call from ~62k to ~15k input tokens (−76%), and the follow-up fixes brought the same call to 674 tokens. The earlier "~304,000 → under 500" figure did not reproduce and is retired.
 
 3. **High-Availability Zero-Downtime Failover:**
    When Claude Code returns a session limit or error, the bridge automatically routes the identical prompt to OpenAI Codex (`gpt-6-astra`), returning an authoritative response without user intervention.
