@@ -343,60 +343,121 @@ def _extract_cli_reported_usage(raw_text: str) -> Dict[str, int]:
     return {}
 
 
+def _choose_token_source(meta: Dict[str, Any], in_tok: Any, out_tok: Any) -> str:
+    explicit_src = str(meta.get("token_source") or "").strip().lower()
+    if explicit_src in _VALID_TOKEN_SOURCES:
+        return explicit_src
+    if isinstance(in_tok, int) or isinstance(out_tok, int):
+        return TOKEN_SOURCE_REPORTED
+    if str(meta.get("billing") or "").strip().lower() == "local":
+        return TOKEN_SOURCE_NOT_METERED
+    return TOKEN_SOURCE_ESTIMATED
+
+
 def _resolve_ledger_token_fields(
     meta: Dict[str, Any],
     prompt_chars: int,
 ) -> Dict[str, Any]:
-    explicit_src = str(meta.get("token_source") or "").strip().lower()
     in_tok = meta.get("input_tokens")
     out_tok = meta.get("output_tokens")
     cached_tok = meta.get("cached_tokens")
-    has_reported = any(isinstance(v, int) for v in (in_tok, out_tok))
-    billing = str(meta.get("billing") or "").strip().lower()
-
-    if explicit_src in _VALID_TOKEN_SOURCES:
-        source = explicit_src
-    elif has_reported:
-        source = TOKEN_SOURCE_REPORTED
-    elif billing == "local":
-        source = TOKEN_SOURCE_NOT_METERED
-    else:
-        source = TOKEN_SOURCE_ESTIMATED
+    source = _choose_token_source(meta, in_tok, out_tok)
 
     output_chars = max(0, int(meta.get("output_chars") or 0))
     if source == TOKEN_SOURCE_ESTIMATED:
         resolved_in = int(round(max(0, int(prompt_chars)) / 3.5)) if in_tok is None else int(in_tok)
         resolved_out = int(round(output_chars / 3.5)) if out_tok is None else int(out_tok)
-        resolved_cached = int(cached_tok or 0)
     else:
         resolved_in = int(in_tok or 0)
         resolved_out = int(out_tok or 0)
-        resolved_cached = int(cached_tok or 0)
 
     return {
         "input_tokens": resolved_in,
         "output_tokens": resolved_out,
-        "cached_tokens": resolved_cached,
+        "cached_tokens": int(cached_tok or 0),
         "token_source": source,
     }
+
+
+def _resolve_repo_name(worktree_dir: Optional[Union[str, Path]] = None) -> str:
+    if worktree_dir:
+        try:
+            wt = Path(worktree_dir).resolve()
+            res = subprocess.run(
+                ["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                common = Path(res.stdout.strip())
+                if common.name == ".git":
+                    return common.parent.name
+                return common.name
+        except Exception:
+            pass
+    try:
+        return Path(os.getcwd()).name
+    except OSError:
+        return ""
 
 
 def _advisor_call_meta(
     advisor: Dict[str, Any],
     task: Optional[str] = None,
     role: Optional[str] = None,
+    worktree_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "lane": task or "",
         "role": role or "advisor",
         "vendor": advisor.get("vendor") or "",
         "billing": advisor.get("billing") or "",
+        "repo": _resolve_repo_name(worktree_dir),
     }
-    if advisor.get("_routed_model") or advisor.get("model"):
-        meta["model"] = advisor.get("_routed_model") or advisor.get("model")
+    model = advisor.get("_routed_model") or advisor.get("model")
+    if model:
+        meta["model"] = model
     if advisor.get("_routed_effort"):
         meta["effort"] = advisor.get("_routed_effort")
     return meta
+
+
+def _seed_legacy_calls_log(path: Path) -> None:
+    if path.exists():
+        return
+    for old in _LEGACY_CALL_LOGS:
+        try:
+            if old.is_file() and old.resolve() != path.resolve():
+                path.write_bytes(old.read_bytes())
+                return
+        except OSError:
+            continue
+
+
+def _build_telemetry_record(
+    advisor_name: str,
+    mode: str,
+    elapsed_seconds: float,
+    status: str,
+    prompt_chars: int,
+    merged_meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    token_fields = _resolve_ledger_token_fields(merged_meta, prompt_chars)
+    record: Dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "advisor": advisor_name,
+        "mode": mode,
+        "status": status,
+        "elapsed_seconds": round(elapsed_seconds, 2),
+        "prompt_chars": prompt_chars,
+        **token_fields,
+    }
+    for key in ("lane", "role", "model", "effort", "vendor", "billing", "strike", "output_chars", "cache_hit", "repo"):
+        val = merged_meta.get(key)
+        if val is not None and val != "":
+            record[key] = val
+    return record
 
 
 def record_advisor_call(
@@ -419,31 +480,10 @@ def record_advisor_call(
         return
     merged_meta: Dict[str, Any] = dict(call_meta or {})
     merged_meta.update(fields)
-    token_fields = _resolve_ledger_token_fields(merged_meta, prompt_chars)
-    record: Dict[str, Any] = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "advisor": advisor_name,
-        "mode": mode,
-        "status": status,
-        "elapsed_seconds": round(elapsed_seconds, 2),
-        "prompt_chars": prompt_chars,
-        **token_fields,
-    }
-    for key in ("lane", "role", "model", "effort", "vendor", "billing", "strike", "output_chars", "cache_hit", "repo"):
-        val = merged_meta.get(key)
-        if val is not None and val != "":
-            record[key] = val
-
+    record = _build_telemetry_record(advisor_name, mode, elapsed_seconds, status, prompt_chars, merged_meta)
     try:
         path = write_state_file("logs/advisor_calls.jsonl")
-        if not path.exists():
-            for old in _LEGACY_CALL_LOGS:
-                try:
-                    if old.is_file() and old.resolve() != path.resolve():
-                        path.write_bytes(old.read_bytes())
-                        break
-                except OSError:
-                    continue
+        _seed_legacy_calls_log(path)
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
     except Exception:
@@ -1082,6 +1122,36 @@ def _format_nonzero_advisor_exit(
     return f"[Error from {display_name} (exit code {returncode})]: {err_msg}"
 
 
+def _finalize_spawned_output(
+    proc: subprocess.Popen,
+    stdout: str,
+    stderr: str,
+    *,
+    output_mode: str,
+    temp_out_path: Optional[str],
+    advisor_name: str,
+    display_name: str,
+    mode: str,
+    full_prompt: str,
+    started: float,
+    call_meta: Optional[Dict[str, Any]],
+) -> str:
+    output = _read_advisor_output(output_mode, temp_out_path, stdout)
+    usage = _extract_cli_reported_usage(output) or _extract_cli_reported_usage(stderr)
+    final_meta = {**(call_meta or {}), **usage, "output_chars": len(output)}
+    if proc.returncode != 0:
+        return _format_nonzero_advisor_exit(
+            proc.returncode, output, stderr, advisor_name, display_name, mode, full_prompt, started, call_meta=final_meta
+        )
+    output = _clean_advisor_output(advisor_name, output_mode, output)
+    final_meta["output_chars"] = len(output)
+    status = "ok" if output else "empty"
+    record_advisor_call(
+        advisor_name, mode, time.monotonic() - started, status, len(full_prompt), call_meta=final_meta
+    )
+    return output
+
+
 def _spawn_and_wait_advisor(
     cmd: List[str],
     env: Dict[str, str],
@@ -1110,20 +1180,21 @@ def _spawn_and_wait_advisor(
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(cmd, **popen_kwargs)
-        stdout, stderr = proc.communicate(input=full_prompt if input_mode == "stdin" else None, timeout=timeout)
-        output = _read_advisor_output(output_mode, temp_out_path, stdout)
-        usage = _extract_cli_reported_usage(output) or _extract_cli_reported_usage(stderr)
-        final_meta = {**(call_meta or {}), **usage, "output_chars": len(output)}
-        if proc.returncode != 0:
-            return _format_nonzero_advisor_exit(
-                proc.returncode, output, stderr, advisor_name, display_name, mode, full_prompt, started, call_meta=final_meta
-            )
-        output = _clean_advisor_output(advisor_name, output_mode, output)
-        final_meta["output_chars"] = len(output)
-        record_advisor_call(
-            advisor_name, mode, time.monotonic() - started, "ok" if output else "empty", len(full_prompt), call_meta=final_meta
+        stdin_text = full_prompt if input_mode == "stdin" else None
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout)
+        return _finalize_spawned_output(
+            proc,
+            stdout,
+            stderr,
+            output_mode=output_mode,
+            temp_out_path=temp_out_path,
+            advisor_name=advisor_name,
+            display_name=display_name,
+            mode=mode,
+            full_prompt=full_prompt,
+            started=started,
+            call_meta=call_meta,
         )
-        return output
     except subprocess.TimeoutExpired:
         if proc:
             kill_process_tree(proc.pid)
@@ -1200,7 +1271,7 @@ def _execute_single_advisor_raw(
         env = _build_advisor_env(advisor, task)
         return _spawn_and_wait_advisor(
             cmd, env, input_mode, output_mode, full_prompt, temp_out_path, advisor_name, display_name, mode, timeout,
-            call_meta=_advisor_call_meta(advisor, task=task, role=role),
+            call_meta=_advisor_call_meta(advisor, task=task, role=role, worktree_dir=worktree_dir),
         )
     finally:
         _unlink_if_exists(temp_out_path)
@@ -1446,6 +1517,15 @@ def _execute_single_advisor(
         if use_cache:
             cache_key, cached = _lookup_cached_advisor_response(advisor, adv_name, mode, task, prompt, diff, context)
             if cached is not None:
+                hit_meta = {
+                    **_advisor_call_meta(advisor, task=task),
+                    "cache_hit": True,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "output_chars": len(cached),
+                }
+                record_advisor_call(adv_name, mode, 0.0, "ok", len(prompt or ""), call_meta=hit_meta)
                 return cached
         try:
             slot_budget = (2 * float(timeout)) + 30.0

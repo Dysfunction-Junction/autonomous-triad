@@ -193,6 +193,22 @@ def _finalize_bucket(bucket: Dict[str, Any], strikes: int = 0) -> Dict[str, Any]
     }
 
 
+def _accumulate_strike_entry(
+    entry: Dict[str, Any],
+    by_advisor: Dict[str, int],
+    by_lane: Dict[str, int],
+) -> Tuple[int, int]:
+    count = int(entry.get("strikes") or 0)
+    stopped = 1 if entry.get("status") == "stopped" else 0
+    lane_key = str(entry.get("lane") or "unspecified")
+    by_lane[lane_key] = by_lane.get(lane_key, 0) + count
+    for hist in entry.get("history") or []:
+        if isinstance(hist, dict) and hist.get("advisor"):
+            adv_key = str(hist["advisor"])
+            by_advisor[adv_key] = by_advisor.get(adv_key, 0) + 1
+    return count, stopped
+
+
 def _summarize_strikes(
     strikes_path: Optional[Union[str, Path]],
     repo_norm: str,
@@ -208,16 +224,9 @@ def _summarize_strikes(
             continue
         if repo_norm and str(entry.get("repo") or "").strip().lower() != repo_norm:
             continue
-        count = int(entry.get("strikes") or 0)
+        count, stopped_delta = _accumulate_strike_entry(entry, by_advisor, by_lane)
         total_strikes += count
-        if entry.get("status") == "stopped":
-            stopped += 1
-        lane_key = str(entry.get("lane") or "unspecified")
-        by_lane[lane_key] = by_lane.get(lane_key, 0) + count
-        for hist in entry.get("history") or []:
-            if isinstance(hist, dict) and hist.get("advisor"):
-                adv_key = str(hist["advisor"])
-                by_advisor[adv_key] = by_advisor.get(adv_key, 0) + 1
+        stopped += stopped_delta
     return total_strikes, stopped, by_advisor, by_lane
 
 

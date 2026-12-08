@@ -19,10 +19,13 @@ from unittest.mock import patch
 import pytest
 
 from triad.advisor_manager import (
+    _advisor_call_meta,
+    _execute_single_advisor,
     _extract_cli_reported_usage,
     _extract_reported_usage_from_dict,
     record_advisor_call,
 )
+from triad.triad_engine import cmd_rewrite
 from triad.cli.efficiency import cmd_efficiency
 from triad.cli.ledger import cmd_ledger
 from triad.decision_log import add_block
@@ -194,12 +197,67 @@ class TestExtendedLedgerAndEfficiency(unittest.TestCase):
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[0]["token_source"], "reported")
             self.assertEqual(rows[0]["cached_tokens"], 80)
+            self.assertTrue(rows[0]["timestamp"].endswith("Z"))
             self.assertEqual(rows[1]["token_source"], "estimated")
             self.assertEqual(rows[1]["input_tokens"], 200)
             self.assertEqual(rows[1]["output_tokens"], 100)
             self.assertEqual(rows[2]["token_source"], "not_metered")
             self.assertEqual(rows[2]["input_tokens"], 0)
             self.assertEqual(rows[2]["output_tokens"], 0)
+
+            meta = _advisor_call_meta({"vendor": "openai", "billing": "subscription", "model": "gpt-test"}, task="coding")
+            self.assertTrue(meta["repo"])
+
+            # Verify response-cache hit writes cache_hit=True telemetry row
+            with patch.dict(os.environ, {"TRIAD_STATE_DIR": str(state_dir), "TRIAD_TELEMETRY": "1"}), \
+                 patch("triad.advisor_manager._LEGACY_CALL_LOGS", ()), \
+                 patch("triad.advisor_manager._lookup_cached_advisor_response", return_value=("k1", "VERDICT: APPROVED")):
+                out = _execute_single_advisor(
+                    {"name": "codex", "vendor": "openai", "billing": "subscription"},
+                    "Review diff",
+                    mode="review_diff",
+                    task="coding",
+                    use_cache=True,
+                )
+                self.assertEqual(out, "VERDICT: APPROVED")
+            rows_after = load_advisor_calls(calls_log)
+            self.assertEqual(len(rows_after), 4)
+            self.assertTrue(rows_after[-1]["cache_hit"])
+            self.assertEqual(rows_after[-1]["token_source"], "reported")
+
+    def test_cmd_rewrite_honors_explicit_zero_limits(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = _init_git_repo(root / "zero-repo")
+            buf = io.StringIO()
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with redirect_stdout(buf):
+                    cmd_rewrite(SimpleNamespace(
+                        prompt=["Check", "zero", "limits"],
+                        context="",
+                        context_file="",
+                        diff_file="",
+                        constraint=[],
+                        style="brief",
+                        repo_context=True,
+                        agents_chars=0,
+                        decision_limit=0,
+                        index_limit=0,
+                        llm=False,
+                        engine="auto",
+                        json=True,
+                        plain=False,
+                        output="",
+                    ))
+            finally:
+                os.chdir(orig_cwd)
+            data = json.loads(buf.getvalue())
+            rc = data["metadata"]["size_metrics"]["repo_context"]
+            self.assertEqual(rc["agents_chars"], 0)
+            self.assertEqual(rc["decision_entries"], 0)
+            self.assertEqual(rc["index_hits"], 0)
 
     def test_extract_reported_usage_parses_cli_and_http_shapes(self):
         self.assertEqual(

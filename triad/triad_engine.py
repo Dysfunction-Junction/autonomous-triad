@@ -1675,6 +1675,24 @@ def _read_rewrite_inputs(args: Any) -> Tuple[str, str, str]:
     return prompt, context, diff_content
 
 
+def _int_opt(args, name: str, default: int) -> int:
+    val = getattr(args, name, None)
+    return default if val is None else max(0, int(val))
+
+
+def _emit_rewritten_brief(args, brief, format_output) -> None:
+    out_path = getattr(args, "output", "") or ""
+    as_json = bool(getattr(args, "json", False))
+    include_meta = not bool(getattr(args, "plain", False))
+    text = format_output(brief, as_json=as_json, include_meta=include_meta)
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+        print(f"[triad rewrite] wrote {out_path}")
+        return
+    print(text)
+
+
 def cmd_rewrite(args):
     """Expand a sparse prompt into a fully-specified agent brief (local, zero-cost by default)."""
     try:
@@ -1684,9 +1702,9 @@ def cmd_rewrite(args):
 
     prompt, context, diff_content = _read_rewrite_inputs(args)
     repo_opts = RepoContextOptions(
-        max_agents_chars=int(getattr(args, "agents_chars", 2500) or 2500),
-        decision_log_limit=int(getattr(args, "decision_limit", 20) or 20),
-        index_limit=int(getattr(args, "index_limit", 5) or 5),
+        max_agents_chars=_int_opt(args, "agents_chars", 2500),
+        decision_log_limit=_int_opt(args, "decision_limit", 20),
+        index_limit=_int_opt(args, "index_limit", 5),
     )
     brief = rewrite_prompt(
         prompt,
@@ -1707,14 +1725,7 @@ def cmd_rewrite(args):
         except Exception as exc:
             print(f"[triad rewrite] LLM polish failed ({exc}); emitting local brief.", file=sys.stderr)
 
-    out_path = getattr(args, "output", "") or ""
-    text = format_output(brief, as_json=getattr(args, "json", False), include_meta=not getattr(args, "plain", False))
-    if out_path:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(text if text.endswith("\n") else text + "\n")
-        print(f"[triad rewrite] wrote {out_path}")
-    else:
-        print(text)
+    _emit_rewritten_brief(args, brief, format_output)
 
 
 def cmd_agent(args):

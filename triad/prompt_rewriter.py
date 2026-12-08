@@ -548,6 +548,40 @@ def build_repo_brief_context(
     return sanitized_block, stats
 
 
+def _resolve_effective_context(
+    original: str,
+    context: Optional[str],
+    cwd: Optional[str],
+    *,
+    include_repo_context: bool,
+    repo_root: Optional[Union[str, Path]],
+    repo_context_opts: Optional[RepoContextOptions],
+) -> Tuple[Optional[str], str, Optional[Dict[str, Any]]]:
+    if not include_repo_context:
+        return context, "", None
+    target_root = Path(repo_root) if repo_root is not None else Path(cwd or ".")
+    repo_block, repo_stats = build_repo_brief_context(original, target_root, opts=repo_context_opts)
+    if not repo_block:
+        return context, "", repo_stats
+    base = context.strip() if context and context.strip() else ""
+    merged = f"{base}\n\n{repo_block}" if base else repo_block
+    return merged, repo_block, repo_stats
+
+
+def _apply_debug_fallback(original: str, classification: IntentClassification) -> IntentClassification:
+    if classification.intent != "GENERAL" or not _ERROR_HINT_RE.search(original):
+        return classification
+    from copy import copy
+
+    updated = copy(classification)
+    updated.intent = "DEBUG"
+    updated.suggested_mode = "debug"
+    updated.task_category = "coding"
+    updated.confidence = max(updated.confidence, 0.82)
+    updated.reason = "Error/failure keywords detected by prompt rewriter"
+    return updated
+
+
 def rewrite_prompt(
     prompt: str,
     *,
@@ -566,26 +600,15 @@ def rewrite_prompt(
     Zero external API calls. Deterministic and fast.
     """
     original = (prompt or "").strip()
-    repo_block = ""
-    repo_stats: Optional[Dict[str, Any]] = None
-    effective_context = context
-    if include_repo_context:
-        target_root = Path(repo_root) if repo_root is not None else Path(cwd or ".")
-        repo_block, repo_stats = build_repo_brief_context(original, target_root, opts=repo_context_opts)
-        if repo_block:
-            effective_context = f"{context.strip()}\n\n{repo_block}" if context and context.strip() else repo_block
-
-    classification = classify_intent(original, context=effective_context, diff=diff)
-
-    if classification.intent == "GENERAL" and _ERROR_HINT_RE.search(original):
-        from copy import copy
-
-        classification = copy(classification)
-        classification.intent = "DEBUG"
-        classification.suggested_mode = "debug"
-        classification.task_category = "coding"
-        classification.confidence = max(classification.confidence, 0.82)
-        classification.reason = "Error/failure keywords detected by prompt rewriter"
+    effective_context, repo_block, repo_stats = _resolve_effective_context(
+        original,
+        context,
+        cwd,
+        include_repo_context=include_repo_context,
+        repo_root=repo_root,
+        repo_context_opts=repo_context_opts,
+    )
+    classification = _apply_debug_fallback(original, classify_intent(original, context=effective_context, diff=diff))
 
     paths = _merge_rewrite_paths(original, effective_context)
     user_constraints, constraints = _merge_rewrite_constraints(original, extra_constraints)
