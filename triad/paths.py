@@ -125,6 +125,22 @@ _LAZY_CONNECTOR_RESOLVERS = {
         LOCAL_APPDATA / "Programs" / "Ollama" / "ollama.exe",
         Path("/usr/local/bin/ollama"),
     ),
+    "KIMI_PATH": lambda: resolve_binary_path(
+        "TRIAD_KIMI_PATH", "kimi",
+        HOME / ".kimi-code" / "bin" / "kimi.exe",
+        HOME / ".kimi-code" / "bin" / "kimi",
+        _LOCAL_BIN_DIR / "kimi",
+    ),
+    "OPENCODE_PATH": lambda: resolve_binary_path(
+        "TRIAD_OPENCODE_PATH", "opencode",
+        HOME / ".opencode" / "bin" / "opencode.exe",
+        _LOCAL_BIN_DIR / "opencode",
+    ),
+    "MUSE_PATH": lambda: resolve_binary_path(
+        "TRIAD_MUSE_PATH", "muse",
+        LOCAL_APPDATA / "Programs" / "muse" / "muse.cmd",
+        _LOCAL_BIN_DIR / "muse",
+    ),
     "CODEX_AUTH": lambda: resolve_file_path("TRIAD_CODEX_AUTH", HOME / ".codex" / "auth.json"),
     "MEM0_SCRIPT": lambda: resolve_file_path("TRIAD_MEM0_SCRIPT", HOME / ".agents" / "skills" / "mem0" / "mem0.js"),
     "ANDROID_RELAY_ENV": lambda: resolve_file_path("TRIAD_ANDROID_RELAY_ENV", HOME / "android-relay-env"),
@@ -315,6 +331,7 @@ __all__ = [
     "HOME", "LOCAL_APPDATA", "TRIAD_DIR", "expand_path", "resolve_binary_path", "resolve_file_path",
     "get_connector_path", "clear_path_cache",
     "CLAUDE_PATH", "CODEX_PATH", "AGY_PATH", "HERMES_PATH", "LLAMA_SERVER_PATH", "OLLAMA_PATH",  # noqa: F822
+    "KIMI_PATH", "OPENCODE_PATH", "MUSE_PATH",  # noqa: F822
     "CODEX_AUTH", "MEM0_SCRIPT", "ANDROID_RELAY_ENV",  # noqa: F822
     "AGENT_MESH_DIR", "AGENT_MESH_SERVER",  # noqa: F822
     "PORT_HERMES_RELAY", "PORT_PIECES_PROXY", "PORT_EXOCORTEX_DAEMON", "PORT_TRIAD_SERVER",
