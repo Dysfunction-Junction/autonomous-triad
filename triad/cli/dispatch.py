@@ -91,12 +91,16 @@ def _print_dispatch_execution(result: Dict[str, Any]) -> None:
 
 def _execute_builder_cli(args: Any, prompt: str, context: str, probe_mode: str) -> None:
     try:
-        from triad.dispatcher import run_builder_dispatch
+        from triad.dispatcher import DispatchOptions, run_builder_dispatch
     except ImportError:
-        from dispatcher import run_builder_dispatch  # type: ignore
+        from dispatcher import DispatchOptions, run_builder_dispatch  # type: ignore
 
     raw_log = getattr(args, "log_path", None)
-    log_path = Path(raw_log) if raw_log else None
+    opts = DispatchOptions(
+        max_gate_retries=int(getattr(args, "max_gate_retries", 1) or 0),
+        probe_mode=probe_mode,
+        log_path=Path(raw_log) if raw_log else None,
+    )
     result = run_builder_dispatch(
         prompt,
         ref=getattr(args, "ref", "HEAD") or "HEAD",
@@ -106,10 +110,8 @@ def _execute_builder_cli(args: Any, prompt: str, context: str, probe_mode: str) 
         estimated_tokens=getattr(args, "tokens", None),
         containment=getattr(args, "containment", "auto") or "auto",
         apply_verified=bool(getattr(args, "apply_verified", False)),
-        max_gate_retries=int(getattr(args, "max_gate_retries", 1) or 0),
-        probe_mode=probe_mode,
         config_path=getattr(args, "config", None),
-        log_path=log_path,
+        options=opts,
     )
     if getattr(args, "json", False):
         print(json.dumps(result, indent=2))

@@ -21,7 +21,15 @@ from triad.advisor_manager import clear_config_cache
 from triad.blind_review import build_blind_review_prompt, run_blind_review, select_blind_reviewers
 from triad.cli.dispatch import cmd_dispatch
 from triad.decision_log import query_blocks
-from triad.dispatcher import extract_worktree_diff, run_builder_dispatch, validate_builder_containment
+from triad.dispatcher import (
+    DispatchHooks,
+    DispatchOptions,
+    _run_docker_builder,
+    extract_worktree_diff,
+    run_builder_dispatch,
+    validate_builder_containment,
+)
+from triad.docker_runner import IsolationUnavailable
 from triad.strikes import (
     MAX_FAILURE_SUMMARY_LINES,
     get_task_strike,
@@ -36,8 +44,9 @@ pytestmark = pytest.mark.xdist_group("triad-git-worktree")
 def _init_temp_git_repo(root: Path) -> Path:
     repo = root.resolve()
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    cfg = ["git", "-C", str(repo), "-c", "user.email=test@example.com", "-c", "user.name=TriadTest", "-c", "core.autocrlf=false"]
-    (repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "config", "core.autocrlf", "false"], check=True)
+    cfg = ["git", "-C", str(repo), "-c", "user.email=test@example.com", "-c", "user.name=TriadTest"]
+    (repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8", newline="\n")
     subprocess.run(cfg + ["add", "-A"], check=True)
     subprocess.run(cfg + ["commit", "-qm", "initial commit"], check=True)
     return repo
@@ -100,27 +109,35 @@ def _write_test_advisors_config(path: Path, *, deep_risky: bool = False) -> Path
 
 
 class _FakeDockerRunner:
-    def __init__(self, ok: bool = False, reason: str = "docker disabled in test"):
+    def __init__(self, ok: bool = False, reason: str = "docker disabled in test", *, fail_run: bool = False):
         self._ok = ok
         self._reason = reason
+        self._fail_run = fail_run
         self.calls = []
+        self.saw_prompt_file = False
 
     def available(self):
         return self._ok, self._reason
 
     def run(self, *, workspace, profile, timeout):
-        self.calls.append((Path(workspace), profile, timeout))
+        if self._fail_run:
+            raise IsolationUnavailable("daemon dropped")
+        ws = Path(workspace)
+        prompt_sidecar = ws / ".triad_builder_prompt.txt"
+        self.saw_prompt_file = prompt_sidecar.exists()
+        self.calls.append((ws, profile, timeout))
         return subprocess.CompletedProcess(["docker"], 0, "docker builder done", "")
 
 
 class TestBuilderContainment(unittest.TestCase):
-    def test_bans_yolo_and_requires_scoped_sandbox_or_docker(self):
+    def test_bans_yolo_and_requires_scoped_sandbox_or_docker_profile(self):
         for bad_flag in ("--yolo", "-y", "--dangerously-skip-permissions", "--no-sandbox", "--full-auto"):
             adv = {
                 "name": "codex",
                 "vendor": "openai",
                 "billing": "subscription",
                 "roles": ["builder"],
+                "docker_profile": "codex-builder",
                 "execution_flags": ["exec", bad_flag, "-s", "workspace-write", "-C", "{worktree_dir}"],
             }
             ok, backend, msg = validate_builder_containment(adv, containment="auto", docker_runner=_FakeDockerRunner(ok=True))
@@ -128,7 +145,7 @@ class TestBuilderContainment(unittest.TestCase):
             self.assertEqual(backend, "")
             self.assertIn("Banned unrestricted builder flag", msg)
 
-    def test_rejects_unscoped_builder_when_docker_unavailable(self):
+    def test_rejects_unscoped_builder_even_when_docker_available_without_profile(self):
         adv = {
             "name": "claude",
             "vendor": "anthropic",
@@ -136,16 +153,18 @@ class TestBuilderContainment(unittest.TestCase):
             "roles": ["builder"],
             "execution_flags": ["-p"],
         }
-        ok, _, msg = validate_builder_containment(adv, containment="auto", docker_runner=_FakeDockerRunner(ok=False))
-        self.assertFalse(ok)
-        self.assertIn("no scoped write sandbox", msg)
+        for mode in ("auto", "docker", "sandbox"):
+            ok, backend, _ = validate_builder_containment(adv, containment=mode, docker_runner=_FakeDockerRunner(ok=True))
+            self.assertFalse(ok, f"expected fail-closed in mode={mode}")
+            self.assertEqual(backend, "")
 
-    def test_accepts_scoped_workspace_write_or_docker(self):
+    def test_accepts_scoped_workspace_write_or_docker_with_profile_and_cleans_prompt_sidecar(self):
         adv = {
             "name": "codex",
             "vendor": "openai",
             "billing": "subscription",
             "roles": ["builder"],
+            "docker_profile": "codex-builder",
             "role_overrides": {
                 "builder": {
                     "execution_flags": ["exec", "--ephemeral", "-s", "workspace-write", "-C", "{worktree_dir}"],
@@ -161,7 +180,19 @@ class TestBuilderContainment(unittest.TestCase):
         self.assertTrue(ok_dk)
         self.assertEqual(backend_dk, "docker")
 
-        ok_auto_allowed_tools, backend_tools, _ = validate_builder_containment(
+        with tempfile.TemporaryDirectory() as td:
+            wt = Path(td)
+            runner = _FakeDockerRunner(ok=True)
+            out = _run_docker_builder(adv, "Fix app bug", wt, 60, runner)
+            self.assertEqual(out, "docker builder done")
+            self.assertTrue(runner.saw_prompt_file)
+            self.assertFalse((wt / ".triad_builder_prompt.txt").exists())
+
+            bad_out = _run_docker_builder(adv, "Fix app bug", wt, 60, _FakeDockerRunner(ok=True, fail_run=True))
+            self.assertIn("[Error:", bad_out)
+            self.assertFalse((wt / ".triad_builder_prompt.txt").exists())
+
+        ok_auto_tools, backend_tools, _ = validate_builder_containment(
             {
                 "name": "claude",
                 "vendor": "anthropic",
@@ -171,7 +202,7 @@ class TestBuilderContainment(unittest.TestCase):
             containment="auto",
             docker_runner=_FakeDockerRunner(ok=False),
         )
-        self.assertTrue(ok_auto_allowed_tools)
+        self.assertTrue(ok_auto_tools)
         self.assertEqual(backend_tools, "sandbox")
 
 
@@ -195,12 +226,10 @@ class TestBlindCrossVendorReview(unittest.TestCase):
                 self.assertEqual(len(set(vendors)), 2)
                 self.assertNotIn("openai", vendors)
 
-                # Fail closed if builder has no vendor
                 rev_none, notes = select_blind_reviewers({"name": "codex"}, lane="coding", config_path=cfg, readiness_fn=lambda a: (True, ""))
                 self.assertEqual(rev_none, [])
                 self.assertTrue(notes)
 
-                # Fail closed if deep_risky cannot find 2 distinct non-builder vendors
                 only_one = [{"name": "claude", "vendor": "anthropic", "billing": "subscription", "roles": ["reviewer"], "enabled": True, "strengths": {"judge": 0.9}}]
                 rev_short, notes_short = select_blind_reviewers(builder, lane="deep_risky", advisors=only_one, readiness_fn=lambda a: (True, ""))
                 self.assertEqual(rev_short, [])
@@ -257,8 +286,7 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
 
             def fake_builder(adv, prompt, *, worktree_path, **kwargs):
                 prompts_seen.append(prompt)
-                # Write candidate edit ONLY inside worktree
-                (Path(worktree_path) / "app.py").write_text("def greet():\n    return 'broken-change'\n", encoding="utf-8")
+                (Path(worktree_path) / "app.py").write_text("def greet():\n    return 'broken-change'\n", encoding="utf-8", newline="\n")
                 return "edited app.py in worktree"
 
             def fake_acquire(*args, **kwargs):
@@ -277,6 +305,14 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                  patch("triad.blind_review.GLOBAL_MODEL_SESSION_LIMITER.acquire", side_effect=fake_acquire):
                 clear_config_cache()
                 long_err = "\n".join(f"test failure detail {i}" for i in range(180))
+                opts = DispatchOptions(log_path=log_path)
+                hooks = DispatchHooks(
+                    docker_runner=_FakeDockerRunner(ok=False),
+                    builder_executor=fake_builder,
+                    gate_runner=lambda wt, **kw: (False, long_err),
+                    review_executor=lambda adv, p, **kw: "VERDICT: APPROVED",
+                    review_readiness_fn=lambda a: (True, ""),
+                )
                 result = run_builder_dispatch(
                     "Fix greet return value in app.py",
                     repo_path=repo,
@@ -284,12 +320,8 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                     apply_verified=True,
                     config_path=cfg,
                     state_dir_override=state_dir,
-                    log_path=log_path,
-                    docker_runner=_FakeDockerRunner(ok=False),
-                    builder_executor=fake_builder,
-                    gate_runner=lambda wt, **kw: (False, long_err),
-                    review_executor=lambda adv, p, **kw: "VERDICT: APPROVED",
-                    review_readiness_fn=lambda a: (True, ""),
+                    options=opts,
+                    hooks=hooks,
                 )
 
                 self.assertFalse(result["ok"])
@@ -298,25 +330,19 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                 self.assertFalse(result["applied"])
                 self.assertTrue(result["decision_block_id"])
 
-                # Main workspace MUST remain completely untouched
                 self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'hello'\n")
                 status_out = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True, check=True)
                 self.assertEqual(status_out.stdout.strip(), "")
 
-                # Strike 1 retry received capped <= 120-line summary
                 self.assertEqual(len(prompts_seen), 2)
                 self.assertIn("Previous Strike 1 failure summary", prompts_seen[1])
                 self.assertIn("truncated", prompts_seen[1])
 
-                # Decision log contains failed entry marked NEEDS HUMAN
                 blocks = query_blocks(log_path=log_path, status="failed")
                 self.assertEqual(len(blocks), 1)
                 self.assertIn("NEEDS HUMAN", blocks[0]["reasoning"])
-
-                # Session limiter acquired on both attempts
                 self.assertEqual(len(session_acquires), 2)
 
-                # Subsequent dispatch on same task stops immediately without invoking builder again
                 before_calls = len(prompts_seen)
                 stopped_again = run_builder_dispatch(
                     "Fix greet return value in app.py",
@@ -325,14 +351,13 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                     apply_verified=True,
                     config_path=cfg,
                     state_dir_override=state_dir,
-                    log_path=log_path,
-                    docker_runner=_FakeDockerRunner(ok=False),
-                    builder_executor=fake_builder,
+                    options=opts,
+                    hooks=hooks,
                 )
                 self.assertEqual(stopped_again["status"], "stopped_by_strikes")
                 self.assertEqual(len(prompts_seen), before_calls)
 
-    def test_advisor_outages_do_not_consume_strikes_and_verified_patch_promotes(self):
+    def test_advisor_outages_do_not_consume_strikes_and_post_gate_healed_diff_is_promoted(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = _init_temp_git_repo(root / "repo")
@@ -342,16 +367,23 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
             cfg = _write_test_advisors_config(root / "advisors.json")
 
             call_count = {"builder": 0, "review": 0}
+            diffs_seen_by_review = []
 
             def fake_builder(adv, prompt, *, worktree_path, **kwargs):
                 call_count["builder"] += 1
-                (Path(worktree_path) / "app.py").write_text("def greet():\n    return 'hello world'\n", encoding="utf-8")
-                (Path(worktree_path) / "extra.txt").write_text("new file\n", encoding="utf-8")
+                (Path(worktree_path) / "app.py").write_text("def greet():\n    return 'pre-heal'\n", encoding="utf-8", newline="\n")
+                (Path(worktree_path) / "extra.txt").write_text("new file\n", encoding="utf-8", newline="\n")
                 return "updated app.py and added extra.txt"
+
+            def healing_gate(wt_path, **kwargs):
+                # Gate self-heal fixes pre-heal -> healed in isolated worktree before passing.
+                (Path(wt_path) / "app.py").write_text("def greet():\n    return 'hello world'\n", encoding="utf-8", newline="\n")
+                return True, "self-healed in gate"
 
             def fake_review(adv, prompt, **kwargs):
                 call_count["review"] += 1
                 self.assertNotIn("codex", prompt.lower())
+                diffs_seen_by_review.append(prompt)
                 if call_count["review"] == 1:
                     return "[Claude Session Limit]: temporarily cooling down"
                 return "VERDICT: REJECTED\napp.py:L2 Missing exclamation" if call_count["review"] == 2 else "VERDICT: APPROVED\nLGTM app.py:L2"
@@ -365,13 +397,20 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
             with patch.dict(os.environ, env_patch), \
                  patch("triad.router.advisor_is_ready", return_value=(True, "")):
                 clear_config_cache()
-                # Verify record_task_strike ignores limit/timeout/empty/error
                 for k in ("limit", "timeout", "empty", "error"):
                     out = record_task_strike(repo, "Update greet output", kind=k, summary="transient", state_dir_override=state_dir)
                     self.assertFalse(out["counted"])
                     self.assertEqual(out["strikes"], 0)
 
-                # Run once with reviewer hitting limit -> advisor_failure (no strike consumed, stops cleanly without consuming strike)
+                opts = DispatchOptions(log_path=log_path)
+                hooks = DispatchHooks(
+                    docker_runner=_FakeDockerRunner(ok=False),
+                    builder_executor=fake_builder,
+                    gate_runner=healing_gate,
+                    review_executor=fake_review,
+                    review_readiness_fn=lambda a: (True, ""),
+                )
+
                 limit_res = run_builder_dispatch(
                     "Update greet output",
                     repo_path=repo,
@@ -379,18 +418,14 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                     apply_verified=True,
                     config_path=cfg,
                     state_dir_override=state_dir,
-                    log_path=log_path,
-                    docker_runner=_FakeDockerRunner(ok=False),
-                    builder_executor=fake_builder,
-                    gate_runner=lambda wt, **kw: (True, "ok"),
-                    review_executor=fake_review,
-                    review_readiness_fn=lambda a: (True, ""),
+                    options=opts,
+                    hooks=hooks,
                 )
                 self.assertFalse(limit_res["ok"])
+                self.assertEqual(limit_res["status"], "reviewer_unavailable")
                 self.assertEqual(get_task_strike(repo, "Update greet output", state_dir_override=state_dir)["strikes"], 0)
                 self.assertEqual((repo / "app.py").read_text(encoding="utf-8"), "def greet():\n    return 'hello'\n")
 
-                # Reset circuits so codex/claude are eligible again; call 2 rejects -> Strike 1 -> retry call 3 approves -> --apply-verified promotes!
                 if circuit_path.exists():
                     circuit_path.unlink()
                 win_res = run_builder_dispatch(
@@ -400,16 +435,15 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
                     apply_verified=True,
                     config_path=cfg,
                     state_dir_override=state_dir,
-                    log_path=log_path,
-                    docker_runner=_FakeDockerRunner(ok=False),
-                    builder_executor=fake_builder,
-                    gate_runner=lambda wt, **kw: (True, "ok"),
-                    review_executor=fake_review,
-                    review_readiness_fn=lambda a: (True, ""),
+                    options=opts,
+                    hooks=hooks,
                 )
                 self.assertTrue(win_res["ok"], win_res)
                 self.assertEqual(win_res["status"], "applied")
                 self.assertTrue(win_res["applied"])
+                # Blind reviewer and promoted main workspace received the POST-gate self-healed diff.
+                self.assertIn("hello world", diffs_seen_by_review[-1])
+                self.assertNotIn("pre-heal", diffs_seen_by_review[-1])
                 self.assertIn("hello world", (repo / "app.py").read_text(encoding="utf-8"))
                 self.assertEqual((repo / "extra.txt").read_text(encoding="utf-8"), "new file\n")
                 self.assertEqual(list_task_strikes(state_dir_override=state_dir), [])
@@ -417,7 +451,7 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
     def test_extract_worktree_diff_includes_untracked_files(self):
         with tempfile.TemporaryDirectory() as td:
             repo = _init_temp_git_repo(Path(td) / "repo")
-            (repo / "new_mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (repo / "new_mod.py").write_text("VALUE = 42\n", encoding="utf-8", newline="\n")
             diff = extract_worktree_diff(repo)
             self.assertIn("new_mod.py", diff)
             self.assertIn("VALUE = 42", diff)
