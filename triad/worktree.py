@@ -31,6 +31,7 @@ from typing import Optional, Union, List, Dict, Any, Generator, Tuple
 
 _GITDIR_PREFIX = "gitdir:"
 _CMD_EXE = "cmd.exe"
+_DISABLED_HOOKS_PATH = "/dev/null"
 _CWD_LOCK = threading.RLock()
 
 
@@ -217,7 +218,7 @@ def create_worktree(
         unique_name = f"{prefix}-{uuid.uuid4().hex[:8]}"
         wt_path = Path(tempfile.gettempdir()) / unique_name
 
-    cmd = ["git", "-c", "core.hooksPath=", "-C", str(root), "worktree", "add"]
+    cmd = ["git", "-c", f"core.hooksPath={_DISABLED_HOOKS_PATH}", "-C", str(root), "worktree", "add"]
     if detach:
         cmd.append("--detach")
     cmd.extend(["--", str(wt_path), str(branch_or_commit)])
@@ -229,13 +230,23 @@ def create_worktree(
 
     # Submodule initialization is opt-in so untrusted repos cannot trigger recursive local fetches by default.
     if init_submodules and (wt_path / ".gitmodules").exists():
-        sub_cmd = ["git", "-c", "core.hooksPath="]
+        sub_cmd = ["git", "-c", f"core.hooksPath={_DISABLED_HOOKS_PATH}"]
         if allow_file_protocol:
             sub_cmd.extend(["-c", "protocol.file.allow=always"])
         sub_cmd.extend(["submodule", "update", "--init", "--recursive"])
-        sub_res = subprocess.run(sub_cmd, cwd=str(wt_path), capture_output=True, text=True, encoding="utf-8", errors="replace", env=run_env)
-        if sub_res.returncode != 0:
-            raise RuntimeError(f"Failed to initialize submodules in '{wt_path}': {sub_res.stderr.strip() or sub_res.stdout.strip()}")
+        try:
+            sub_res = subprocess.run(
+                sub_cmd, cwd=str(wt_path), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", env=run_env, timeout=120,
+            )
+            if sub_res.returncode != 0:
+                raise RuntimeError(f"Failed to initialize submodules in '{wt_path}': {sub_res.stderr.strip() or sub_res.stdout.strip()}")
+        except BaseException:
+            try:
+                remove_worktree(wt_path, force=True, repo_path=root, env=env)
+            except Exception:
+                pass
+            raise
 
     return wt_path.resolve()
 
@@ -1158,14 +1169,25 @@ def _is_main_repo_or_ancestor(wt_path: Path, main_repo: Optional[Path]) -> bool:
 
 def _evict_cwd_from_worktree(wt_path: Path, main_repo: Optional[Path]) -> None:
     """Move process CWD out of wt_path on Windows to avoid directory lock errors."""
-    with _CWD_LOCK:
-        try:
-            current_cwd = Path.cwd().resolve()
-            if current_cwd == wt_path or wt_path in current_cwd.parents:
-                safe_cwd = main_repo if (main_repo and main_repo.exists()) else Path(tempfile.gettempdir())
-                os.chdir(safe_cwd)
-        except Exception:
-            pass
+    try:
+        wt_resolved = Path(wt_path).resolve()
+        current_cwd = Path.cwd().resolve()
+        if current_cwd != wt_resolved and wt_resolved not in current_cwd.parents:
+            return
+    except Exception:
+        return
+
+    if not _CWD_LOCK.acquire(timeout=1.0):
+        return
+    try:
+        current_cwd = Path.cwd().resolve()
+        if current_cwd == wt_resolved or wt_resolved in current_cwd.parents:
+            safe_cwd = main_repo if (main_repo and main_repo.exists()) else Path(tempfile.gettempdir())
+            os.chdir(safe_cwd)
+    except Exception:
+        pass
+    finally:
+        _CWD_LOCK.release()
 
 
 def _rmtree_with_retries(wt_path: Path, retries: int, retry_delay: float) -> None:
@@ -1255,8 +1277,16 @@ def run_in_worktree(
     **kwargs,
 ) -> subprocess.CompletedProcess:
     """Run a subprocess inside ``wt_path`` via ``cwd`` without mutating process-wide CWD."""
+    if "cwd" in kwargs:
+        raise ValueError("run_in_worktree does not accept a custom 'cwd' override")
+    wt_resolved = Path(wt_path).resolve()
+    if not wt_resolved.is_dir():
+        raise FileNotFoundError(f"Worktree directory does not exist: {wt_resolved}")
     run_kwargs = dict(kwargs)
-    run_kwargs["cwd"] = str(Path(wt_path).resolve())
+    run_kwargs["cwd"] = str(wt_resolved)
+    if run_kwargs.get("text") or run_kwargs.get("universal_newlines"):
+        run_kwargs.setdefault("encoding", "utf-8")
+        run_kwargs.setdefault("errors", "replace")
     if env is not None:
         run_kwargs["env"] = env
     return subprocess.run(list(cmd), **run_kwargs)
@@ -1270,6 +1300,8 @@ def isolated_worktree(
     keep_worktree: bool = False,
     cd: bool = False,
     env: Optional[Dict[str, str]] = None,
+    init_submodules: bool = False,
+    allow_file_protocol: bool = False,
     **kwargs
 ) -> Generator[Path, None, None]:
     """
@@ -1283,23 +1315,40 @@ def isolated_worktree(
         cd: Deprecated legacy-only flag; if True, serializes via ``_CWD_LOCK`` and temporarily
             switches process-wide CWD. Prefer ``cd=False`` with :func:`run_in_worktree`.
         env: Optional execution environment dict.
+        init_submodules: If True, initialize submodules when ``.gitmodules`` exists (default False).
+        allow_file_protocol: If True, pass ``protocol.file.allow=always`` during submodule init (default False).
     
     Yields:
         Path: The isolated worktree directory path.
     """
     root = get_repo_root(repo_path, env=env)
-    wt_path = create_worktree(root, branch_or_commit=branch_or_commit, prefix=prefix, env=env, **kwargs)
+    wt_path = create_worktree(
+        root,
+        branch_or_commit=branch_or_commit,
+        prefix=prefix,
+        env=env,
+        init_submodules=init_submodules,
+        allow_file_protocol=allow_file_protocol,
+        **kwargs,
+    )
 
     old_cwd = None
+    locked = False
     if cd:
         _CWD_LOCK.acquire()
+        locked = True
         try:
             old_cwd = Path.cwd()
             os.chdir(wt_path)
-        except Exception:
-            _CWD_LOCK.release()
+        except BaseException:
+            if locked:
+                _CWD_LOCK.release()
+                locked = False
             if not keep_worktree:
-                remove_worktree(wt_path, force=True, repo_path=root, env=env)
+                try:
+                    remove_worktree(wt_path, force=True, repo_path=root, env=env)
+                except Exception:
+                    pass
             raise
 
     try:
@@ -1312,7 +1361,7 @@ def isolated_worktree(
                 except Exception:
                     pass
         finally:
-            if cd:
+            if locked:
                 _CWD_LOCK.release()
 
         if not keep_worktree:

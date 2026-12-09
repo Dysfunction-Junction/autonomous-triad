@@ -497,6 +497,7 @@ class TestTriadOwnedProfiles(unittest.TestCase):
             self.assertTrue(parsed["has_drift"])
 
     def test_guard_is_sh0_protected(self):
+        repo_root = Path(__file__).resolve().parents[2]
         protected = Path(__file__).resolve().parents[1] / "protected_paths.txt"
         lines = [line.strip() for line in protected.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
         for expected in (
@@ -508,14 +509,19 @@ class TestTriadOwnedProfiles(unittest.TestCase):
             "triad/dispatcher.py",
             "triad/blind_review.py",
             "triad/worktree.py",
+            "triad/cli/hook.py",
+            "triad/decision_log.py",
         ):
             self.assertIn(expected, lines)
+            self.assertTrue((repo_root / expected).exists(), f"Protected path missing on disk: {expected}")
 
     def test_claude_profile_has_setting_sources_empty(self):
         from triad.advisor_manager import _execute_single_advisor_raw, get_advisors
 
-        advisors = get_advisors()
-        claude = next(a for a in advisors if a.get("name") == "claude")
+        config_path = Path(__file__).resolve().parents[1] / "advisors.json"
+        advisors = get_advisors(config_path=config_path)
+        claude = next((a for a in advisors if a.get("name") == "claude"), None)
+        self.assertIsNotNone(claude)
         flags = claude.get("execution_flags", [])
         for required in ("--setting-sources=", "--tools=", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt"):
             self.assertIn(required, flags)

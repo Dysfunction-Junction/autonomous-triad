@@ -200,27 +200,46 @@ class TestGitWorktreeIsolation(unittest.TestCase):
         self.assertEqual(Path.cwd().resolve(), original_cwd)
 
     def test_create_worktree_disables_git_hooks(self):
-        """create_worktree passes -c core.hooksPath= so repo post-checkout hooks never run."""
+        """create_worktree passes -c core.hooksPath=/dev/null so repo post-checkout hooks never run."""
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "hook-repo"
             repo.mkdir()
             subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=str(repo), capture_output=True, check=True)
             (repo / "README.md").write_text("hi", encoding="utf-8")
             subprocess.run(["git", "add", "README.md"], cwd=str(repo), capture_output=True, check=True)
             subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
 
             marker = repo / "hook-ran.txt"
             hook = repo / ".git" / "hooks" / "post-checkout"
-            hook.write_text(f"#!/bin/sh\necho ran > '{marker.as_posix()}'\n", encoding="utf-8")
+            hook.write_bytes(f"#!/bin/sh\necho ran > '{marker.as_posix()}'\n".encode("utf-8"))
+            os.chmod(hook, 0o755)
             subprocess.run(["git", "config", "core.hooksPath", ".git/hooks"], cwd=str(repo), capture_output=True, check=True)
+
+            # Positive control: raw git worktree add DOES fire the hook
+            ctrl_wt = Path(td) / "ctrl-wt"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(ctrl_wt), "HEAD"], capture_output=True, check=True)
+            try:
+                self.assertTrue(marker.exists(), "Positive control failed: post-checkout hook did not fire under raw git")
+            finally:
+                subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(ctrl_wt)], capture_output=True)
+                if marker.exists():
+                    marker.unlink()
 
             wt = create_worktree(repo, prefix="triad-test-nohook")
             try:
                 self.assertFalse(marker.exists(), "post-checkout hook must not execute during create_worktree")
             finally:
                 remove_worktree(wt, force=True, repo_path=repo)
+
+    def test_run_in_worktree_validates_path_and_cwd(self):
+        from triad.worktree import run_in_worktree
+
+        with self.assertRaises(FileNotFoundError):
+            run_in_worktree(REPO_ROOT / "nonexistent-worktree-dir-xyz", ["git", "--version"])
+        with self.assertRaises(ValueError):
+            run_in_worktree(REPO_ROOT, ["git", "--version"], cwd=str(REPO_ROOT))
 
     def test_remove_worktree_with_readonly_files(self):
         """Verify remove_worktree handles Windows read-only file attributes cleanly."""

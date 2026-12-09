@@ -24,6 +24,8 @@ triad/profiles.py
 triad/dispatcher.py
 triad/blind_review.py
 triad/worktree.py
+triad/cli/hook.py
+triad/decision_log.py
 triad/protected_paths.txt
 triad/ts_verify/
 packages/allowlist/

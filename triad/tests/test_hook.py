@@ -6225,10 +6225,17 @@ exit 0
             finally:
                 remove_worktree(wt_path, force=True, repo_path=main_repo)
 
-            # Opt-in without allow_file_protocol fails loudly on file:// submodule instead of silently ignoring
+            # Opt-in without allow_file_protocol fails loudly on file:// submodule and leaves zero leaked worktrees
+            from triad.worktree import list_worktrees
+            pinned_env = {
+                **os.environ,
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "protocol.file.allow",
+                "GIT_CONFIG_VALUE_0": "user",
+            }
             with self.assertRaises(RuntimeError):
-                wt_fail = create_worktree(main_repo, branch_or_commit="HEAD", init_submodules=True, allow_file_protocol=False)
-                remove_worktree(wt_fail, force=True, repo_path=main_repo)
+                create_worktree(main_repo, branch_or_commit="HEAD", init_submodules=True, allow_file_protocol=False, env=pinned_env)
+            self.assertEqual(len(list_worktrees(main_repo)), 1)
 
     def test_two_pass_store_provisioning_order_independence(self):
         """[Codex R14 Finding 6] Verify store directory provisioning resolves forward links regardless of enumeration order."""
