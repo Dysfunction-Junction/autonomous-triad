@@ -201,7 +201,11 @@ async function refreshEfficiency() {
 }
 
 async function refreshStrikesAndDecisions() {
-  const [sRes, dRes] = await Promise.all([apiRequest("/strikes"), apiRequest("/decision-log?limit=15")]);
+  const [sRes, dRes, vRes] = await Promise.all([
+    apiRequest("/strikes"),
+    apiRequest("/decision-log?limit=15"),
+    apiRequest("/verdicts?limit=10"),
+  ]);
   const sBox = byId("strikes-list");
   if (!sRes.ok) {
     showAuthNeeded(sBox, `Strikes locked (${sRes.status}).`);
@@ -231,6 +235,15 @@ async function refreshStrikesAndDecisions() {
     const tone = b.status === "failed" ? "fail" : b.status === "done" ? "ok" : "muted";
     dBox.appendChild(renderListRow(b.intent || b.id, `${b.project || "global"} · ${b.agent || ""}`, makeBadge(b.status, tone)));
   });
+
+  if (vRes && vRes.ok && Array.isArray(vRes.data && vRes.data.verdicts)) {
+    vRes.data.verdicts.forEach((v) => {
+      const verdict = v.verdict || "INCONCLUSIVE";
+      const tone = verdict === "APPROVED" ? "ok" : verdict === "REJECTED" ? "fail" : "warn";
+      const meta = `${v.repo || "repo"} · ${v.lane || "coding"} · files=${v.total_files || 0}${v.omitted_count ? ` · omitted=${v.omitted_count}` : ""}`;
+      dBox.appendChild(renderListRow(v.warning || `Review ${verdict}`, meta, makeBadge(verdict, tone)));
+    });
+  }
 }
 
 async function refreshDoctorAndProfiles() {

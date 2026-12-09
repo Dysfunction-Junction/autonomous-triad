@@ -860,6 +860,22 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             from decision_log import query_blocks  # type: ignore
         self._send_json(200, {"entries": query_blocks(limit=limit_val, project=project)})
 
+    def _handle_get_verdicts(self, query_params: Dict[str, List[str]]) -> None:
+        if not self._require_auth(require_token_configured=True):
+            return
+        limit_val = 20
+        if "limit" in query_params and query_params["limit"][0].strip():
+            try:
+                limit_val = max(1, min(200, int(query_params["limit"][0])))
+            except ValueError:
+                pass
+        repo = (query_params.get("repo", [""])[0] or "").strip() or None
+        try:
+            from triad.verdicts import load_verdicts
+        except ImportError:
+            from verdicts import load_verdicts  # type: ignore
+        self._send_json(200, {"verdicts": load_verdicts(limit=limit_val, repo=repo)})
+
     def do_GET(self):
         if not self._validate_host():
             return
@@ -888,6 +904,7 @@ class TriadRequestHandler(BaseHTTPRequestHandler):
             "/strikes": self._handle_get_strikes,
             "/profiles": self._handle_get_profiles,
             "/decision-log": self._handle_get_decision_log,
+            "/verdicts": self._handle_get_verdicts,
         }
         handler = get_handlers.get(path)
         if handler is not None:
@@ -1629,6 +1646,7 @@ def start_server(host: str = "127.0.0.1", port: int = 8789) -> None:
     print("  - GET  /strikes          Task-level two-strike ledger")
     print("  - GET  /profiles         Triad-owned profile drift preview")
     print("  - GET  /decision-log     Recent decision log blocks (?limit=N)")
+    print("  - GET  /verdicts         Recent review verdicts & coverage limits (?limit=N)")
     print("  - POST /dispatch/preview Zero-spawn canonical route & blind-reviewer preview")
     print("  - POST /auto             Sub-millisecond intent classification & autonomous execution")
     print("  - POST /review           Diff review and dual-advisor competition consensus")
