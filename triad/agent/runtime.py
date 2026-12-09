@@ -190,6 +190,10 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         reasoning = msg.get("reasoning_content") or ""
         if not content and reasoning:
             content = f"[Model Thought]:\n{reasoning}"
+        self._record_http_usage(data, messages, content)
+        return content
+
+    def _record_http_usage(self, data: Dict[str, Any], messages: List[Dict[str, str]], content: str) -> None:
         usage = data.get("usage") or {}
         ptok_raw = usage.get("prompt_tokens") if isinstance(usage, dict) else None
         ctok_raw = usage.get("completion_tokens") if isinstance(usage, dict) else None
@@ -211,7 +215,6 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             )
             self._last_token_source = "estimated"
         self._last_cached_tokens = 0
-        return content
 
     def _call_tier_primary(self, messages: List[Dict[str, str]]) -> str:
         """Tier 1 goes through the council advisor path: MCP stripping, session cap, circuit, failover.
