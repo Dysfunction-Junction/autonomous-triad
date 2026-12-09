@@ -499,7 +499,38 @@ class TestTriadOwnedProfiles(unittest.TestCase):
     def test_guard_is_sh0_protected(self):
         protected = Path(__file__).resolve().parents[1] / "protected_paths.txt"
         lines = [line.strip() for line in protected.read_text(encoding="utf-8").splitlines() if line.strip() and not line.strip().startswith("#")]
-        self.assertIn("triad/guard.py", lines)
+        for expected in (
+            "triad/guard.py",
+            "triad/egress.py",
+            "triad/advisors.json",
+            "triad/empty-mcp.json",
+            "triad/profiles.py",
+            "triad/dispatcher.py",
+            "triad/blind_review.py",
+            "triad/worktree.py",
+        ):
+            self.assertIn(expected, lines)
+
+    def test_claude_profile_has_setting_sources_empty(self):
+        from triad.advisor_manager import _execute_single_advisor_raw, get_advisors
+
+        advisors = get_advisors()
+        claude = next(a for a in advisors if a.get("name") == "claude")
+        flags = claude.get("execution_flags", [])
+        for required in ("--setting-sources=", "--tools=", "--strict-mcp-config", "--disable-slash-commands", "--system-prompt"):
+            self.assertIn(required, flags)
+
+        captured = {}
+
+        def _fake_spawn(cmd, *args, **kwargs):
+            captured["cmd"] = cmd
+            return "OK"
+
+        with patch("triad.advisor_manager._spawn_and_wait_advisor", side_effect=_fake_spawn), \
+             patch("triad.advisor_manager.shutil.which", return_value="claude.exe"):
+            out = _execute_single_advisor_raw(claude, "Reply OK.", mode="consult")
+        self.assertEqual(out, "OK")
+        self.assertIn("--setting-sources=", captured["cmd"])
 
 
 if __name__ == "__main__":

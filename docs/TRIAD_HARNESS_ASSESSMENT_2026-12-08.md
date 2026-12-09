@@ -1,7 +1,7 @@
 # Triad Harness Assessment: Token Preservation, Council Review, and Competitive Position
 
 **Tags:** advisor, cost, review, routing, ledger, verification
-**Links:** docs/ZERO_PAYG_ROUTER_PROPOSAL.md, docs/ARCHITECTURE.md, triad/procutil.py, triad/advisor_manager.py, triad/agent/runtime.py, triad/decision_log.py, triad/guard.py
+**Links:** GLOSSARY.md, docs/ZERO_PAYG_ROUTER_PROPOSAL.md, docs/ARCHITECTURE.md, docs/adr/0001-split-decision-run-usage-records.md, docs/adr/0002-deterministic-risk-and-coverage-verdicts.md, triad/procutil.py, triad/advisor_manager.py, triad/agent/runtime.py, triad/decision_log.py, triad/guard.py
 **Queries:** "what would make triad competitive", "how are tokens measured and estimated", "what are the known limits of context compaction"
 
 **Date:** 2026-12-08
@@ -46,9 +46,9 @@ That is a defensible position. The rest of this document argues it in detail.
 
 ## 2. What Triad already does well (verified in code)
 
-### 2.1 Advisors are deliberately toothless
+### 2.1 Advisors and Challengers are deliberately toothless
 
-Advisors advise; they do not act. This is enforced in configuration, not by convention.
+**Advisor** and **Challenger** roles advise; they do not act. This is enforced in configuration, not by convention. (Phase 3 **Builder** lanes use explicit `role_overrides.builder` profiles inside contained worktrees via `triad/dispatcher.py`.)
 
 - **Claude** runs with `--tools=`, `--strict-mcp-config`, an empty MCP config, and `--disable-slash-commands` (`triad/advisors.json:16-25`). `ANTHROPIC_API_KEY` is denied (`triad/advisors.json:10`).
 - **Codex** runs `--ignore-user-config`, `-s read-only`, anchored at `{triad_dir}`, with a long list of `--disable` flags for plugins, multi-agent, tool suggestions, image generation, browser, hooks, and more (`triad/advisors.json:77-121`). `OPENAI_API_KEY` and `CODEX_API_KEY` are denied (`triad/advisors.json:59`).
@@ -143,8 +143,8 @@ These are the owner's own recorded runs, using a "reply OK" probe with input = i
 | Technique | Before → after | Saving |
 | --- | --- | --- |
 | Claude shipped flags (`--tools= --strict-mcp-config --mcp-config empty`) | 61,893 → 14,652 | **−76%** |
-| `+ --setting-sources ""` (not shipped at the time) | → 2,936 | −95% vs baseline |
-| `+ short --system-prompt` (not shipped) | → 594 | −99% vs baseline |
+| `+ --setting-sources ""` (not shipped at the time of measurement; `--setting-sources=` added in Phase A) | → 2,936 | −95% vs baseline |
+| `+ short --system-prompt` (not shipped at the time of measurement; later shipped in `triad/advisors.json`) | → 594 | −99% vs baseline |
 | Codex `--ignore-user-config` | 15,547 → 16,105 | ~0% (noise) |
 | Diff sanitizer over 251 commits × 4 repos | 1,724,633 → 1,217,724 | **−29.4%** |
 
@@ -158,7 +158,7 @@ Follow-up (after fixes pushed):
 
 Diff sanitizer split: **lossless** (lockfile/minified/binary) −7.2%; **lossy** (>500-line hunk truncation) −22.2%.
 
-**Interpretation.** The real, reproducible saving from the shipped MCP stripping is roughly **76%**, not 99.8%. The 99.8% figure requires `--setting-sources ""` *and* a short system prompt, which were measured but not shipped. A 76% reduction on advisor overhead is a strong result and stands on its own; the larger number should be retired or explicitly qualified.
+**Interpretation.** The real, reproducible saving from the shipped MCP stripping is roughly **76%**, not 99.8%. The 99.8% figure required `--setting-sources ""` *and* a short `--system-prompt` (`--system-prompt` was already shipped in `triad/advisors.json`; `--setting-sources=` was added in Phase A). A 76% reduction on advisor overhead is a strong result and stands on its own; the larger number should be retired or explicitly qualified.
 
 ### 4.2 Estimated
 
@@ -168,7 +168,7 @@ Diff sanitizer split: **lossless** (lockfile/minified/binary) −7.2%; **lossy**
 
 ### 4.3 Unverified
 
-- **`docs/ARCHITECTURE.md:36-37`:** "avoids injecting 370+ tools and reduces token usage from ~304,000 tokens to under ~500 tokens." The audit explicitly states this **did not reproduce** (baseline measured ~62k, shipped flags landed ~15k). This line should be corrected to the measured figures.
+- **`docs/ARCHITECTURE.md` (fixed in `47babd2`) & `docs/BLUEPRINT.md` (cleaned up in Phase A):** The unverified "~304,000 → under ~500" claim was retired in favor of the measured 2026-10-06 figures (~62k → ~15k, and 674 tokens after follow-up fixes).
 - **"2×–3× effective subscription capacity"** (stack audit, §3): plausible direction, no before/after measurement.
 - **"87.5% defect catch rate / 12.5% false positive"**: the README itself now flags these as unverified (no results file in the repo).
 
@@ -180,7 +180,7 @@ These are the findings that matter most, because they are the difference between
 
 ### 5.1 Compaction clips message prefixes instead of preserving meaning
 
-`compact_history` summarizes older turns by taking each message, flattening it, and truncating to 180 characters, keeping only the last 25 summary lines (`triad/agent/runtime.py:526-581`). `_trim_oversized_tool_outputs` clips large tool outputs to a 2,000 + 800 character head/tail (`triad/agent/runtime.py:545-552`).
+`compact_history` summarizes older turns by taking each message, flattening it, and truncating to 180 characters, keeping only the last 25 summary lines (`triad/agent/runtime.py`, `compact_history`). `_trim_oversized_tool_outputs` clips large tool outputs to a 2,000 + 800 character head/tail (`triad/agent/runtime.py`, `_trim_oversized_tool_outputs`).
 
 **Risk:** an acceptance criterion or a critical constraint stated later in a long message can be dropped entirely, and the model will not know it was ever there. The summary does not record *what was omitted*, so nothing signals the loss.
 
@@ -347,7 +347,7 @@ Optimize **cost per accepted, verified task**. A stronger model that finishes co
 
 Then, in order:
 
-1. **Correct the public claims.** Fix `docs/ARCHITECTURE.md:36-37` to the measured figures (≈76% on shipped flags; 674-token advisor call after fixes). Retire "304k → 500."
+1. **Correct the public claims.** *(Done: `ARCHITECTURE.md` fixed in `47babd2`; `BLUEPRINT.md` cleaned up in Phase A.)*
 2. **Make compaction semantic.** Structured checkpoint + retrieval reference, not prefix clipping.
 3. **Record what a review did not see.** Verdicts must state coverage limits.
 4. **Count the primary tier.** Capture usage on `_call_tier_primary`, or mark it explicitly unknown.
@@ -363,8 +363,8 @@ Then, in order:
 - **All-time totals disagree:** the stack audit headline says 29.5B, the body says 30.37B. Reconcile before quoting.
 - **OpenCode output row** lists `865,987 (+1.27M reas)` under a column labelled "Output (incl. Reasoning)". Pick one convention.
 - **API cache pricing ≠ subscription quota math.** The audit's counterfactual is useful as a *value* estimate, not as a statement of how quotas are computed.
-- **`advisors.json` display names** still say "Claude 3.7 Sonnet" while runs used newer defaults; the label is cosmetic but misleading in audit output.
-- **`--setting-sources ""` and short `--system-prompt`** measured well but are not shipped. Decide deliberately whether to ship them, given they change advisor behaviour.
+- **Stale `"Claude 3.7 Sonnet"` strings** live in `triad/triad_engine.py` help/docstrings and `triad/tests/test_circuit.py` (`triad/advisors.json` already uses `"Claude Code (Claude Subscription)"`).
+- **`--setting-sources=""`** was added to the read-only Claude profile in `triad/advisors.json` in Phase A alongside `GLOSSARY.md` and `docs/adr/0001`–`0005`.
 
 ---
 
@@ -376,11 +376,11 @@ Then, in order:
 | `triad/advisor_manager.py` (300-379, 1293-1405, 1445-1493) | Token-source labelling; char/3.5 estimation; two-session cap; cache lookup/store |
 | `triad/response_cache.py` (24-26, 76-105, 197-284) | 7-day TTL, 50 MiB cap, key composition, LRU, atomic writes |
 | `triad/agent/tracker.py` (36-39, 198-220) | Rolling-window constants; chars//4 savings estimate |
-| `triad/agent/runtime.py` (64, 459-466, 526-581) | History cap; tool-output truncation; prefix-clipping compaction |
+| `triad/agent/runtime.py` (`_call_tier_primary`, `_trim_oversized_tool_outputs`, `compact_history`) | History cap; tool-output truncation; prefix-clipping compaction; primary-tier usage gap |
 | `triad/competition.py` (53-57, 69-125) | 30k brief threshold; Antigravity condensation; Nous tiebreaker |
 | `triad/guard.py` (25-50, 143-175, 219-276) | Deny lists; metered prefixes; billing validation; env stripping |
 | `triad/decision_log.py` (206-251) | Append-only schema and locking |
-| `docs/ARCHITECTURE.md` (36-37) | The unverified 304k → 500 claim |
+| `docs/ARCHITECTURE.md` & `docs/BLUEPRINT.md` | Retired `304k → 500` claim (replaced with measured 2026-10-06 figures) |
 | `projects/token-audits/2026-10-06_opus-5.5.md`, `..._sonnet-5.md` | Measured savings; the 76% figure; the post-fix 674-token advisor call |
 | `OneDrive/Desktop/token_usage_and_cost_analysis.md` (2026-12-06) | Stack-wide volume, cache-read share, subscription-vs-API economics, four telemetry leaks |
 

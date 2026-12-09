@@ -1,12 +1,15 @@
 # Tag: `routing`
 
-[← index](../REPO_TAGS.md) · 26 files
+[← index](../REPO_TAGS.md) · 29 files
 
 | File | Links | Queries |
 | --- | --- | --- |
-| `docs/OPERATING_PARAMETERS.md` | `AGENTS.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` | `what are the agent operating parameters`<br>`how should an agent conserve tokens and route work`<br>`when must an agent ask before acting` |
-| `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` | `what would make triad competitive`<br>`how are tokens measured and estimated`<br>`what are the known limits of context compaction` |
+| `docs/adr/0002-deterministic-risk-and-coverage-verdicts.md` | `GLOSSARY.md`<br>`triad/blind_review.py`<br>`triad/procutil.py`<br>`triad/protected_paths.txt` | `how are high-risk changes classified`<br>`what do verdict states mean`<br>`how are verdicts bound to code` |
+| `docs/adr/0004-proof-based-adversarial-council.md` | `GLOSSARY.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`docs/adr/0003-execution-sandbox-boundary.md` | `how does the challenger and judge proof loop work`<br>`when is a defect proven` |
+| `docs/OPERATING_PARAMETERS.md` | `AGENTS.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` | `what are the agent operating parameters`<br>`how should an agent conserve tokens and route work`<br>`when must an agent ask before acting` |
+| `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `GLOSSARY.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` | `what would make triad competitive`<br>`how are tokens measured and estimated`<br>`what are the known limits of context compaction` |
 | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/cli/doctor.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` | `how would zero-PAYG routing be enforced`<br>`what is the phased plan for adding new agent CLIs`<br>`what must be fixed before the router work starts` |
+| `GLOSSARY.md` | `AGENTS.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md` | `what do triad domain terms mean`<br>`difference between provider and role`<br>`what is a verdict or run journal` |
 | `HERMES_HANDOFF_2026-10-27.md` | `triad/agent/router.py`<br>`triad/agent/runtime.py`<br>`docs/ARCHITECTURE.md` | `when did the agent stop using ollama`<br>`what does RouteLLM classify`<br>`which advisor signed off` |
 | `README.md` | `triad/triad_engine.py`<br>`triad/advisors.json`<br>`docs/ARCHITECTURE.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`bin/triad` | `what does the triad do`<br>`which commands does the CLI expose`<br>`how is zero incremental cost enforced` |
 | `triad/advisor_manager.py` | `triad/advisors.json`<br>`triad/circuit.py`<br>`triad/triad_engine.py` | `which advisor runs for this task`<br>`how does the cascade order work`<br>`what happens when an advisor is unhealthy`<br>`how is a free tier preferred` |

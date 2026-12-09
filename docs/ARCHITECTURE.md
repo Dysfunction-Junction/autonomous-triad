@@ -1,32 +1,35 @@
 # Architectural Specification: Autonomous Multi-Agent Triad
 **Tags:** engine, advisor, protocol-contract, review
-**Links:** triad/triad_engine.py, triad/server.py, docs/BLUEPRINT.md
+**Links:** GLOSSARY.md, docs/OPERATING_PARAMETERS.md, docs/adr/0001-split-decision-run-usage-records.md, triad/triad_engine.py, triad/guard.py, triad/server.py, docs/BLUEPRINT.md
 **Queries:** "how do the advisors talk to each other", "what are the invariant rules", "how is a prompt classified"
 
 ## 1. System Topology & Communication
 
 ```
 +-------------------------------------------------------------------------+
-|                               Antigravity                               |
-|              (Executive Engine / High-Context Shield / CLI)             |
+|                        Autonomous Triad (v3.3.0)                        |
+|        Zero-PAYG Router · Canonical Lanes · PWA Control Plane (/app)    |
 +------------------------------------+------------------------------------+
                                      |
            +-------------------------+-------------------------+
            |                                                   |
            v                                                   v
 +------------------------+                           +--------------------+
-|  Advisory Council      |                           |   Hermes Agent     |
-|  - Claude Code (Pro)   |                           |   - Android Relay  |
-|  - OpenAI Codex (Plus) |                           |   - Nous Portal    |
+|  Subscription Lanes    |                           | Free & Local Lanes |
+|  - Claude / Codex      |                           | - Nous (:free)     |
+|  - Grok / Antigravity  |                           | - llama-server     |
+|  (triad/guard.py)      |                           |   (:8080)          |
 +------------------------+                           +--------------------+
            |                                                   |
            v                                                   v
 +------------------------+                           +--------------------+
-| Local Ground Truth     |                           | Local Memory Hub   |
-| - tsc --noEmit         |                           | - PiecesOS (:39300)|
-| - Vitest / Jest Suites |                           | - Mem0 Semantic DB |
+|  Contained Execution   |                           | Records (trace_id) |
+|  - Worktree Dispatch   |                           | - Decision Record  |
+|  - Blind Cross-Vendor  |                           | - Usage / Strikes  |
 +------------------------+                           +--------------------+
 ```
+
+See [GLOSSARY.md](../GLOSSARY.md) for canonical **Provider** and **Role** definitions (`Advisor`, `Builder`, `Challenger`, `Judge`), and [docs/adr/](adr/) for accepted and proposed architectural decisions. (PiecesOS `:39300` is retired/disabled.)
 
 ## 2. Invariant Rules
 
@@ -39,8 +42,8 @@
 3. **High-Availability Zero-Downtime Failover:**
    When Claude Code returns a session limit or error, the bridge automatically routes the identical prompt to OpenAI Codex (`gpt-6-astra`), returning an authoritative response without user intervention.
 
-4. **Zero Incremental Cost:**
-   No metered API tokens are used. Only existing flat-rate subscriptions (Claude Pro, ChatGPT Plus) and free/local services (Nous free portal, PiecesOS, Ollama) are utilized.
+4. **Zero Incremental Cost (Deny-by-Default Guard):**
+   `triad/guard.py` strips metered API keys (`GLOBAL_DENY_API_KEYS`) and base-URL overrides (`GLOBAL_DENY_BASE_URLS`), blocks metered model prefixes, and fails closed on unknown billing in `triad/advisors.json` (schema v3). Only flat-rate subscriptions, `:free` tiers, and local compute (`llama-server :8080`) are permitted by default.
 
 ## 3. Unified Intent Engine & Autonomous Routing
 

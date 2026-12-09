@@ -167,6 +167,61 @@ class TestGitWorktreeIsolation(unittest.TestCase):
         self.assertEqual(Path.cwd().resolve(), original_cwd)
         self.assertFalse(target_path.exists())
 
+    def test_concurrent_isolated_worktree_without_cd_preserves_cwd(self):
+        """Concurrent cd=False worktrees + run_in_worktree never mutate process CWD."""
+        import concurrent.futures
+        from triad.worktree import run_in_worktree
+
+        original_cwd = Path.cwd().resolve()
+
+        def _worker(idx: int):
+            with isolated_worktree(REPO_ROOT, prefix=f"triad-test-nocd-{idx}", cd=False) as wt:
+                res = run_in_worktree(wt, ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(Path(res.stdout.strip()).resolve(), wt.resolve())
+                self.assertEqual(Path.cwd().resolve(), original_cwd)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(_worker, (1, 2)))
+        self.assertEqual(Path.cwd().resolve(), original_cwd)
+
+    def test_concurrent_isolated_worktree_cd_mode_serializes_cleanly(self):
+        """Concurrent cd=True worktrees serialize via _CWD_LOCK and restore original CWD."""
+        import concurrent.futures
+
+        original_cwd = Path.cwd().resolve()
+
+        def _worker(idx: int):
+            with isolated_worktree(REPO_ROOT, prefix=f"triad-test-cdlock-{idx}", cd=True) as wt:
+                self.assertEqual(Path.cwd().resolve(), wt.resolve())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(_worker, (1, 2)))
+        self.assertEqual(Path.cwd().resolve(), original_cwd)
+
+    def test_create_worktree_disables_git_hooks(self):
+        """create_worktree passes -c core.hooksPath= so repo post-checkout hooks never run."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "hook-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "README.md").write_text("hi", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            marker = repo / "hook-ran.txt"
+            hook = repo / ".git" / "hooks" / "post-checkout"
+            hook.write_text(f"#!/bin/sh\necho ran > '{marker.as_posix()}'\n", encoding="utf-8")
+            subprocess.run(["git", "config", "core.hooksPath", ".git/hooks"], cwd=str(repo), capture_output=True, check=True)
+
+            wt = create_worktree(repo, prefix="triad-test-nohook")
+            try:
+                self.assertFalse(marker.exists(), "post-checkout hook must not execute during create_worktree")
+            finally:
+                remove_worktree(wt, force=True, repo_path=repo)
+
     def test_remove_worktree_with_readonly_files(self):
         """Verify remove_worktree handles Windows read-only file attributes cleanly."""
         wt = create_worktree(REPO_ROOT, prefix="triad-test-ro")

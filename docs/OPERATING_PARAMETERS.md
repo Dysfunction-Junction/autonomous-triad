@@ -1,13 +1,13 @@
 # Agent Operating Parameters
 
 **Tags:** cost, routing, verification, ops-runbook, advisor
-**Links:** AGENTS.md, docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md, triad/guard.py, triad/advisors.json, triad/decision_log.py
+**Links:** AGENTS.md, GLOSSARY.md, docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md, docs/adr/0001-split-decision-run-usage-records.md, triad/guard.py, triad/advisors.json, triad/decision_log.py
 **Queries:** "what are the agent operating parameters", "how should an agent conserve tokens and route work", "when must an agent ask before acting"
 
 **Adopted:** 2026-12-08
 **Applies to:** any coding agent working in this ecosystem (Oz, Claude Code, Codex, Antigravity, Muse, Kimi).
 
-These are the rules from this repository and the shared `AGENTS.md` that proved genuinely effective, efficient, and useful in practice. They are the defaults an agent should operate under without being told each time. Where a rule and the code disagree, the code wins; then correct the rule.
+These are the rules from this repository and the shared `C:\Users\micha\AGENTS.md` that proved genuinely effective, efficient, and useful in practice. They are the defaults an agent should operate under without being told each time. Where a rule and the code disagree, the code wins; then correct the rule.
 
 ---
 
@@ -33,7 +33,7 @@ These are the rules from this repository and the shared `AGENTS.md` that proved 
 
 1. **Route by specialty and cognitive level.** Send each task to the best-suited specialist. On failure, fall back to the next most capable specialist. Do not over-favor a single vendor.
 2. **Preserve expensive-model quota.** Reserve high-cost models (Claude and similar) for architecture, hard invariants, deep or risky work, and critical reviews. Send routine, mechanical, and large-context work to cheaper or free specialists.
-3. **Advisors advise; they do not act.** Keep advisors tool-free and MCP-free. Files change only through the harness's own code paths.
+3. **Advisors advise; they do not act.** Keep **Advisor** and **Challenger** surfaces tool-free and MCP-free. **Builder** edits happen only in contained worktree lanes through the harness's own code paths.
 4. **Respect the session cap.** At most two live advisor sessions. Never bypass the cap with parallel direct CLI calls.
 5. **Fail closed on billing and secrets.** Deny metered API keys and base-URL overrides by default; strip secrets before any cloud call.
 6. **Progressive assurance.** Routine work gets deterministic checks; normal work gets one independent reviewer; high-risk or disputed work gets the full council; unresolved or over-budget work stops and asks a human.
@@ -51,7 +51,7 @@ These are the rules from this repository and the shared `AGENTS.md` that proved 
 1. **Commit without asking.** Push a feature branch of the owner's own repository without asking.
 2. **Ask before:** pushing to `main`/`master`, deleting data, force-pushing, deploying to production, spending money, or publishing outside this machine.
 3. **Leave other repos alone** unless named, even on a "commit everything" request.
-4. **Commit first, then record the decision.** Append a decision-ledger block (intent, reasoning, touches, verification) and link the commit to the block in both directions.
+4. **Commit first, then append the Decision Record.** Commit on the feature branch, then append a Decision Record block (`intent`, `reasoning`, `touches`, `verification`, `commit` SHA) to `decision_log.py` without amending.
 5. **Claim paths before substantive work**, release when done, and respect other agents' live claims.
 6. **Prefer small seals.** One thing finished on `main` with a ledger line and one live probe passed beats many half-finished fronts. Cap the number of open fronts.
 7. **Resume after interruption.** Re-check state, then continue. Do not ask, and do not restart.

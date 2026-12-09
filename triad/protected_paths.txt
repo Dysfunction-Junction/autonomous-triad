@@ -1,3 +1,7 @@
+# Tags: morphogenetic, ops-runbook, protocol-contract
+# Links: triad/morphogenetic.py, triad/guard.py, triad/egress.py, triad/advisors.json
+# Queries: "which paths are protected from self-healing", "what files may agents not modify"
+
 # SH-0 protected safety paths (owner decision D12, 2026-11-12).
 # Read by MorphogeneticEngine._is_protected_target in morphogenetic.py.
 # One repo-relative POSIX path per line. Blank lines and "#" comments are ignored.
@@ -13,6 +17,13 @@ triad/triad_engine.py
 triad/morphogenetic.py
 triad/advisor_manager.py
 triad/guard.py
+triad/egress.py
+triad/advisors.json
+triad/empty-mcp.json
+triad/profiles.py
+triad/dispatcher.py
+triad/blind_review.py
+triad/worktree.py
 triad/protected_paths.txt
 triad/ts_verify/
 packages/allowlist/

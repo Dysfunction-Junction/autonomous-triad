@@ -9,6 +9,10 @@ Verifies:
 - `--apply-verified` applies self-healing patches cleanly
 """
 
+# Tags: cli, worktree, verification, test-fixture
+# Links: triad/cli/hook.py, triad/worktree.py, triad/triad_engine.py
+# Queries: "how are git hooks and isolated worktrees tested"
+
 import argparse
 import pytest
 import io
@@ -6204,15 +6208,27 @@ exit 0
             )
             subprocess.run(["git", "commit", "-m", "add submodule"], cwd=str(main_repo), capture_output=True, check=True)
 
-            # Create candidate worktree
-            wt_path = create_worktree(main_repo, branch_or_commit="HEAD")
+            # Default create_worktree must NOT auto-init submodules
+            wt_default = create_worktree(main_repo, branch_or_commit="HEAD")
+            try:
+                self.assertFalse((Path(wt_default) / "vendor" / "sub" / "sub_file.txt").exists())
+            finally:
+                remove_worktree(wt_default, force=True, repo_path=main_repo)
+
+            # Explicit opt-in initializes submodules
+            wt_path = create_worktree(main_repo, branch_or_commit="HEAD", init_submodules=True, allow_file_protocol=True)
             try:
                 wt = Path(wt_path)
                 sub_file = wt / "vendor" / "sub" / "sub_file.txt"
-                self.assertTrue(sub_file.exists(), "Submodule file must be initialized and present in candidate worktree!")
+                self.assertTrue(sub_file.exists(), "Submodule file must be initialized and present when init_submodules=True!")
                 self.assertEqual(sub_file.read_text(encoding="utf-8"), "submodule content")
             finally:
                 remove_worktree(wt_path, force=True, repo_path=main_repo)
+
+            # Opt-in without allow_file_protocol fails loudly on file:// submodule instead of silently ignoring
+            with self.assertRaises(RuntimeError):
+                wt_fail = create_worktree(main_repo, branch_or_commit="HEAD", init_submodules=True, allow_file_protocol=False)
+                remove_worktree(wt_fail, force=True, repo_path=main_repo)
 
     def test_two_pass_store_provisioning_order_independence(self):
         """[Codex R14 Finding 6] Verify store directory provisioning resolves forward links regardless of enumeration order."""

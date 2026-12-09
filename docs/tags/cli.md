@@ -1,6 +1,6 @@
 # Tag: `cli`
 
-[← index](../REPO_TAGS.md) · 30 files
+[← index](../REPO_TAGS.md) · 31 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -33,4 +33,5 @@
 | `triad/pwa/icons/icon.svg` | `triad/pwa/manifest.json`<br>`triad/pwa/index.html` | `where is the Triad PWA vector icon defined` |
 | `triad/pwa/index.html` | `triad/pwa/app.css`<br>`triad/pwa/app.js`<br>`triad/pwa/manifest.json` | `what is the Triad PWA control plane shell HTML structure` |
 | `triad/pwa/sw.js` | `triad/pwa/index.html`<br>`triad/pwa/manifest.json` | `how does the Triad PWA cache app shell assets and bypass auth JSON routes` |
+| `triad/tests/test_hook.py` | `triad/cli/hook.py`<br>`triad/worktree.py`<br>`triad/triad_engine.py` | `how are git hooks and isolated worktrees tested` |
 | `triad/triad_engine.py` | `triad/advisor_manager.py`<br>`triad/intent_engine.py`<br>`bin/triad` | `where is the command surface defined`<br>`how does review dispatch to advisors`<br>`what does the engine do with a gate result` |
