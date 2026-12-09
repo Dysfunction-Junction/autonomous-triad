@@ -191,10 +191,26 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
         if not content and reasoning:
             content = f"[Model Thought]:\n{reasoning}"
         usage = data.get("usage") or {}
-        self._last_usage = (
-            int(usage.get("prompt_tokens") or 0),
-            int(usage.get("completion_tokens") or 0),
+        ptok_raw = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        ctok_raw = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        has_nonzero_usage = (
+            (ptok_raw is not None or ctok_raw is not None)
+            and (int(ptok_raw or 0) > 0 or int(ctok_raw or 0) > 0 or not content)
         )
+        if has_nonzero_usage:
+            self._last_usage = (
+                int(ptok_raw or 0),
+                int(ctok_raw or 0),
+            )
+            self._last_token_source = "reported"
+        else:
+            prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+            self._last_usage = (
+                int(round(prompt_chars / 3.5)),
+                int(round(len(str(content)) / 3.5)),
+            )
+            self._last_token_source = "estimated"
+        self._last_cached_tokens = 0
         return content
 
     def _call_tier_primary(self, messages: List[Dict[str, str]]) -> str:
@@ -210,19 +226,47 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             conversation_text += f"\n--- {role} ---\n{content}\n"
         conversation_text += "\nAssistant response:\n"
         try:
-            from triad.advisor_manager import query_configured_advisor
+            from triad.advisor_manager import (
+                clear_last_advisor_usage,
+                get_last_advisor_usage,
+                query_configured_advisor,
+            )
             from triad.procutil import is_failed_advisor_response
         except ImportError:
-            from advisor_manager import query_configured_advisor
+            from advisor_manager import (
+                clear_last_advisor_usage,
+                get_last_advisor_usage,
+                query_configured_advisor,
+            )
             from procutil import is_failed_advisor_response
+        clear_last_advisor_usage()
         text = query_configured_advisor("claude", conversation_text, mode="passthrough")
         if is_failed_advisor_response(text):
+            clear_last_advisor_usage()
             text = query_configured_advisor("codex", conversation_text, mode="passthrough")
         if is_failed_advisor_response(text):
             lowered = text.lower()
             if _RATE_LIMIT_PHRASE in lowered or "usage limit" in lowered or "429" in lowered:
                 raise RuntimeError(f"RATE_LIMIT: {text[:200]}")
             raise RuntimeError(f"CLI Error: {text[:200]}")
+
+        adv_usage = get_last_advisor_usage()
+        if adv_usage is not None:
+            self._last_usage = (
+                int(adv_usage.get("input_tokens") or 0),
+                int(adv_usage.get("output_tokens") or 0),
+            )
+            self._last_token_source = str(adv_usage.get("token_source") or "estimated")
+            self._last_cached_tokens = int(adv_usage.get("cached_tokens") or 0)
+            self._last_primary_model = str(adv_usage.get("model") or adv_usage.get("advisor") or "")
+        else:
+            self._last_usage = (
+                int(round(len(conversation_text) / 3.5)),
+                int(round(len(text.strip()) / 3.5)),
+            )
+            self._last_token_source = "estimated"
+            self._last_cached_tokens = 0
+            self._last_primary_model = ""
         return text.strip()
 
     def _nous_candidate_models(self, decision: RoutingDecision) -> List[str]:
@@ -271,6 +315,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
                     model=nous_model,
                     prompt_tokens=ptok,
                     completion_tokens=ctok,
+                    token_source=getattr(self, "_last_token_source", "estimated"),
                 )
                 return text
             except Exception as candidate_exc:
@@ -309,6 +354,7 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             model="qwen3:1.7b",
             prompt_tokens=ptok,
             completion_tokens=ctok,
+            token_source="not_metered",
         )
         return text
 
@@ -339,7 +385,16 @@ Lead with the direct answer, command, or file path first. Be concise, surgical, 
             try:
                 if tier == ModelTier.TIER_1_PRIMARY:
                     text = self._call_tier_primary(messages)
-                    self.tracker.record_request(provider="primary", model=decision.model_name)
+                    ptok, ctok = getattr(self, "_last_usage", (0, 0))
+                    served_model = getattr(self, "_last_primary_model", "") or decision.model_name
+                    self.tracker.record_request(
+                        provider="primary",
+                        model=served_model,
+                        prompt_tokens=ptok,
+                        completion_tokens=ctok,
+                        token_source=getattr(self, "_last_token_source", "estimated"),
+                        cached_tokens=getattr(self, "_last_cached_tokens", 0),
+                    )
                     return text, tier
                 if tier == ModelTier.TIER_2_CLOUD_FREE:
                     return self._call_tier_cloud_free(decision, messages, on_status), tier

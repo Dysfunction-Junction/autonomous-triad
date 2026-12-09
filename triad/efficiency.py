@@ -12,13 +12,15 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 try:
+    from triad.advisor_manager import _UNAVAILABLE_STATUSES
     from triad.paths import state_dir
     from triad.strikes import load_strikes, strikes_file_path
 except ImportError:
+    from advisor_manager import _UNAVAILABLE_STATUSES  # type: ignore
     from paths import state_dir  # type: ignore
     from strikes import load_strikes, strikes_file_path  # type: ignore
 
-_TOKEN_SOURCES = ("reported", "estimated", "not_metered")
+_TOKEN_SOURCES = ("reported", "estimated", "not_metered", "unavailable")
 _TS_FORMATS = ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -111,10 +113,12 @@ def _entry_token_source(entry: Dict[str, Any]) -> str:
     src = str(entry.get("token_source") or "").strip().lower()
     if src in _TOKEN_SOURCES:
         return src
-    if any(isinstance(entry.get(k), int) for k in ("input_tokens", "output_tokens")):
+    if any(isinstance(entry.get(k), int) and not isinstance(entry.get(k), bool) for k in ("input_tokens", "output_tokens")):
         return "reported"
     if str(entry.get("billing") or "").strip().lower() == "local":
         return "not_metered"
+    if str(entry.get("status") or "").strip().lower() in _UNAVAILABLE_STATUSES:
+        return "unavailable"
     return "estimated"
 
 

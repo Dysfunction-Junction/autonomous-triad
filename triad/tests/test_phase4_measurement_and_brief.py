@@ -225,6 +225,70 @@ class TestExtendedLedgerAndEfficiency(unittest.TestCase):
             self.assertTrue(rows_after[-1]["cache_hit"])
             self.assertEqual(rows_after[-1]["token_source"], "reported")
 
+    def test_unavailable_source_and_failover_attempt_parent_linking(self):
+        from triad.advisor_manager import _run_auto_failover_advisors
+        from triad.efficiency import compute_efficiency_report
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            calls_log = state_dir / "logs" / "advisor_calls.jsonl"
+            with patch.dict(os.environ, {"TRIAD_STATE_DIR": str(state_dir), "TRIAD_TELEMETRY": "1"}), \
+                 patch("triad.advisor_manager._LEGACY_CALL_LOGS", ()):
+                # Non-local error/timeout/limit without reported tokens -> unavailable (0 fabricated tokens)
+                record_advisor_call(
+                    "claude", "review_diff", 1.5, "timeout", prompt_chars=700,
+                    vendor="anthropic", billing="subscription", model="claude-sonnet",
+                )
+                # Reported call with rate table -> only this contributes to estimated_cost_usd
+                record_advisor_call(
+                    "codex", "review_diff", 1.0, "ok", prompt_chars=350,
+                    vendor="openai", billing="subscription", model="gpt-test",
+                    input_tokens=1000, output_tokens=500, cached_tokens=0,
+                )
+                # Estimated call -> excluded from estimated_cost_usd
+                record_advisor_call(
+                    "claude", "review_diff", 1.0, "ok", prompt_chars=700, output_chars=350,
+                    vendor="anthropic", billing="subscription", model="gpt-test",
+                )
+
+                rows = load_advisor_calls(calls_log)
+                self.assertEqual(rows[0]["token_source"], "unavailable")
+                self.assertEqual(rows[0]["input_tokens"], 0)
+                self.assertEqual(rows[0]["output_tokens"], 0)
+                self.assertTrue(rows[0]["call_id"])
+
+                report = compute_efficiency_report(
+                    log_path=calls_log,
+                    rate_table={"gpt-test": {"input_per_1m": 2.0, "output_per_1m": 4.0, "cached_per_1m": 0.0}},
+                )
+                self.assertEqual(report["totals"]["tokens"]["unavailable"]["calls"], 1)
+                self.assertAlmostEqual(report["totals"]["estimated_cost_usd"], 0.004, places=6)
+
+                # Failover attempt & shared parent_call_id
+                seen = []
+
+                def _fake_exec(adv, *a, **kw):
+                    seen.append((adv["name"], kw.get("parent_call_id"), kw.get("attempt")))
+                    if adv["name"] == "claude":
+                        return "[Error: timeout]"
+                    return "OK"
+
+                advs = [
+                    {"name": "claude", "display_name": "Claude", "vendor": "anthropic", "billing": "subscription"},
+                    {"name": "codex", "display_name": "Codex", "vendor": "openai", "billing": "subscription"},
+                ]
+                ready = {"claude": (True, "ok"), "codex": (True, "ok")}
+                with patch("triad.advisor_manager._execute_single_advisor", side_effect=_fake_exec), \
+                     patch("triad.advisor_manager.is_circuit_open", return_value=False), \
+                     patch("triad.advisor_manager.check_advisor_zero_payg", return_value=(True, None, {})):
+                    ans, _, _ = _run_auto_failover_advisors(advs, ready, "hi", None, None, "general", 30, False, None)
+                self.assertIn("OK", ans)
+                self.assertEqual(len(seen), 2)
+                self.assertIsNotNone(seen[0][1])
+                self.assertEqual(seen[0][1], seen[1][1])
+                self.assertEqual([seen[0][2], seen[1][2]], [1, 2])
+
     def test_cmd_rewrite_honors_explicit_zero_limits(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

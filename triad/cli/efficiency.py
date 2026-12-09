@@ -21,11 +21,13 @@ def _format_token_summary(tokens: Dict[str, Any]) -> str:
     rep = tokens["reported"]
     est = tokens["estimated"]
     nm = tokens["not_metered"]
+    unav = tokens.get("unavailable") or {"calls": 0}
     return (
         f"total={tokens['total']} "
         f"(reported={rep['input']}+{rep['output']}/cached={rep['cached']}, "
         f"estimated={est['input']}+{est['output']}, "
-        f"not_metered={nm['calls']} calls)"
+        f"not_metered={nm['calls']} calls, "
+        f"unavailable={unav['calls']} calls)"
     )
 
 
