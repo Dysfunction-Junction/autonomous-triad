@@ -82,7 +82,7 @@ The **Autonomous Multi-Agent Triad** establishes an asymmetric, collaborative tr
 ## 3. The Zero-Token MCP Stripper Engine
 
 ### The Problem
-When invoking coding CLIs (`claude`, `codex`) from an agentic orchestrator, tools configured in user configuration files (e.g. `claude_desktop_config.json`, `~/.codex/config.json`) are injected automatically into the model's system prompt. In developer environments with comprehensive tool suites (filesystem, Git, Home Assistant, Slack, Docker, GitHub, Google Drive), over 370 tools are injected on every call, burning **~304,000 tokens** before the model even reads the developer's single question. This immediately triggers rate limits and degrades reasoning quality.
+When invoking coding CLIs (`claude`, `codex`) from an agentic orchestrator, tools configured in user configuration files (e.g. `claude_desktop_config.json`, `~/.codex/config.json`) can be injected automatically into the model's system prompt. In developer environments with comprehensive tool suites, this baseline overhead burns **~62,000 input tokens** before the model even reads the developer's single question, triggering rate limits and degrading reasoning quality.
 
 ### The Solution: Strip & Isolate
 The Triad enforces Zero-Token MCP Stripping on all external CLI calls:
@@ -99,7 +99,7 @@ cmd = [
 
 By passing a verified empty JSON configuration and ignoring user settings:
 - MCP tool injection drops from **370+ tools to 0 tools**.
-- Input token footprint drops from **~304,000 tokens to under ~500 tokens** (99.83% token reduction).
+- Measured 2026-10-06 (`projects/token-audits/`): shipped MCP-stripping flags cut a Claude advisor call from **~62k to ~15k input tokens (−76%)**, and follow-up fixes brought the same call to **674 tokens**.
 - Response latency drops from **12-25 seconds to 1.8-3.5 seconds**.
 - The 5-hour rolling session limit is extended by orders of magnitude.
 
@@ -208,9 +208,9 @@ Bear House Classic exposes the Triad state through:
 | Dimension | Monolithic Agent Approach | Autonomous Triad Approach |
 |---|---|---|
 | **Incremental API Cost** | Hundreds of dollars/month in metered API tokens | **$0.00** (Flat-rate Pro/Plus + Local daemons) |
-| **Token Bloat** | ~304,000 tokens of MCP tool definitions per call | **<500 tokens** via Zero-Token MCP Stripper |
+| **Token Bloat** | ~62,000+ tokens of MCP/config overhead per call | **~15k (−76%)** on shipped flags; **674 tokens** after follow-up fixes |
 | **Intent Latency** | 3–8 seconds via LLM function calling | **<0.5 milliseconds** via Deterministic Classifier |
-| **Workspace Safety** | Mutates working directory in-place; risky rollbacks | **100% Isolated** Ephemeral Git Worktrees |
+| **Workspace Safety** | Mutates working directory in-place; risky rollbacks | **Isolated Ephemeral Git Worktrees** (shared `.git` store; see `docs/adr/0003-execution-sandbox-boundary.md`) |
 | **Windows Reliability** | Frequent `PermissionError` & locked process hangs | **Hardened** NTFS attribute clear, GC flush & `taskkill /T` |
 | **Advisory Redundancy** | Single point of failure; hard stop on rate limits | **Dual-Advisor Competition** + Zero-Downtime Failover |
 | **Mobile Integration** | Desktop-only; disconnected from mobile device | **Ambient Mesh** via Port 8789, 8787 Proxy, & Port 8766 Relay |

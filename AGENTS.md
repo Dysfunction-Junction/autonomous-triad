@@ -1,6 +1,6 @@
 # Agent index
 **Tags:** ops-runbook, protocol-contract, sync, advisor
-**Links:** README.md, docs/ARCHITECTURE.md, triad/advisors.json
+**Links:** README.md, docs/OPERATING_PARAMETERS.md, GLOSSARY.md, docs/ARCHITECTURE.md, triad/advisors.json
 **Queries:** "which checkout is canonical for triad", "how does packages/triad relate to this repo", "which port does triad listen on"
 
 This file is a map. It names checkouts, ports, and the file to open. It does not describe behavior. If a line here and the code disagree, the code wins; then correct this file's path or port.
@@ -30,7 +30,11 @@ Mesh launch id `autonomous-triad`, port 8789, runner `python`, script `triad.ser
 | Path | Open when the question is about |
 |---|---|
 | [`README.md`](README.md) | overview and CLI. Confirm advisor names and flags in code before repeating them. |
-| [`triad/advisors.json`](triad/advisors.json) | which advisors exist, their display names, binaries, and priority |
+| [`docs/OPERATING_PARAMETERS.md`](docs/OPERATING_PARAMETERS.md) | operating rules (cost, routing, verification, push governance, communication) |
+| [`GLOSSARY.md`](GLOSSARY.md) | canonical domain vocabulary (Provider, Roles, Records, Verdicts) |
+| [`docs/adr/`](docs/adr/) | accepted and proposed architectural decisions (see directory) |
+| [`triad/protected_paths.txt`](triad/protected_paths.txt) | SH-0 safety paths forbidden to self-healing edits |
+| [`triad/advisors.json`](triad/advisors.json) | which providers exist, their display names, binaries, roles, and priority |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | topology writeup. Treat it as a spec, then check `triad/` |
 | [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) | longer design notes |
 | [`pyproject.toml`](pyproject.toml) | package metadata and tool entry points |

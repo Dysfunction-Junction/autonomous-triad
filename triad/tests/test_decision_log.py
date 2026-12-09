@@ -1,5 +1,9 @@
 """Regression tests for the shared SQLite decision-ledger writer lock."""
 
+# Tags: ledger, verification, test-fixture
+# Links: triad/decision_log.py
+# Queries: "how is the decision log writer lock tested"
+
 import sqlite3
 from pathlib import Path
 import subprocess

@@ -1,9 +1,10 @@
 # Tag: `docker`
 
-[← index](../REPO_TAGS.md) · 10 files
+[← index](../REPO_TAGS.md) · 11 files
 
 | File | Links | Queries |
 | --- | --- | --- |
+| `docs/adr/0003-execution-sandbox-boundary.md` | `triad/worktree.py`<br>`triad/dispatcher.py`<br>`docs/adr/0004-proof-based-adversarial-council.md` | `why is a git worktree not a security sandbox`<br>`what is required before running challenger snippets` |
 | `scripts/prepare_bench_env.py` | `triad/bench/docker_harness.py`<br>`triad/bench/swebench_runner.py` | `how is the benchmark environment pinned`<br>`which instances are in the slice` |
 | `triad/bench/docker_harness.py` | `triad/bench/swebench_runner.py`<br>`scripts/prepare_bench_env.py` | `how is a repo-native test run in docker`<br>`what is the cache key`<br>`which mounts are allowed` |
 | `triad/bench/swebench_runner.py` | `triad/bench/docker_harness.py`<br>`triad/bench/swebench_instances.json` | `how is a SWE-bench instance checked out`<br>`which instances are verified` |
