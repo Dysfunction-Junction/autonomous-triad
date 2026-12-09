@@ -192,7 +192,7 @@ async function refreshEfficiency() {
   renderKpiCards(kpiBox, [
     { label: "Total Calls", value: String(tot.calls), sub: `${Math.round(tot.success_rate * 100)}% success · ${tot.cache_hits} cache hits` },
     { label: "Reported Tokens", value: String(tok.reported.input + tok.reported.output), sub: `cached=${tok.reported.cached}` },
-    { label: "Estimated Tokens", value: String(tok.estimated.input + tok.estimated.output), sub: `${tok.not_metered.calls} not_metered calls` },
+    { label: "Estimated Tokens", value: String(tok.estimated.input + tok.estimated.output), sub: `${tok.not_metered.calls} not_metered, ${(tok.unavailable && tok.unavailable.calls) || 0} unavailable` },
     { label: "Task Strikes", value: String(rep.strikes.total), sub: `stopped=${rep.strikes.stopped_tasks}` },
   ]);
   renderStatsRows(byId("eff-advisors"), rep.by_advisor, tot.calls);

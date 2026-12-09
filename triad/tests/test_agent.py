@@ -449,3 +449,57 @@ def test_savings_telemetry_and_architect_handoff(monkeypatch):
             runtime.history.append({"role": "user", "content": f"extra2 {i} " + ("w" * 400)})
         comp2 = runtime.compact_history(keep_recent=4)
         assert comp2["chars_before"] > comp2["chars_after"]
+
+
+def test_primary_tier_records_reported_and_estimated_usage(monkeypatch):
+    from triad.advisor_manager import record_advisor_call
+    from triad.agent.router import ModelTier, RoutingDecision
+    from triad.agent.runtime import AgentRuntime
+    from triad.agent.tracker import RollingWindowTracker
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        runtime = AgentRuntime(workspace_root=Path(tmpdir))
+        runtime.tracker = RollingWindowTracker(Path(tmpdir) / "usage_ledger.json")
+        decision = RoutingDecision(ModelTier.TIER_1_PRIMARY, "claude-sonnet", 0.9, 0.9, "primary", [])
+
+        # 1. Reported usage propagated via advisor_manager thread-local
+        def fake_query_reported(adv_name, conv_text, mode="passthrough"):
+            record_advisor_call(
+                adv_name, mode, 0.5, "ok", prompt_chars=len(conv_text),
+                input_tokens=321, output_tokens=45, cached_tokens=100,
+            )
+            return "PRIMARY_OK"
+
+        monkeypatch.setattr("triad.advisor_manager.query_configured_advisor", fake_query_reported)
+        out, tier = runtime._dispatch_waterfall(decision, [{"role": "user", "content": "hi"}])
+        assert out == "PRIMARY_OK"
+        assert tier == ModelTier.TIER_1_PRIMARY
+
+        # 2. Fallback estimate when query_configured_advisor is a plain mock without record_advisor_call
+        monkeypatch.setattr("triad.advisor_manager.query_configured_advisor", lambda *a, **k: "MOCK_PLAIN")
+        out2, _ = runtime._dispatch_waterfall(decision, [{"role": "user", "content": "hello world"}])
+        assert out2 == "MOCK_PLAIN"
+
+        stats = runtime.tracker.get_window_stats("primary")
+        assert stats["total_turns"] == 2
+        assert stats["total_tokens"] > 366
+        assert stats["by_token_source"]["reported"]["turns"] == 1
+        assert stats["by_token_source"]["reported"]["tokens"] == 366
+        assert stats["by_token_source"]["estimated"]["turns"] == 1
+        assert stats["by_token_source"]["estimated"]["tokens"] > 0
+
+
+def test_local_tier_records_not_metered(monkeypatch):
+    from triad.agent.router import ModelTier, RoutingDecision
+    from triad.agent.runtime import AgentRuntime
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        runtime = AgentRuntime(workspace_root=Path(tmpdir))
+        decision = RoutingDecision(ModelTier.TIER_3_LOCAL, "qwen3:1.7b", 0.5, 0.5, "local", [])
+        monkeypatch.setattr(runtime, "_call_http_openai_compatible", lambda **k: "LOCAL_OK")
+        recorded = []
+        monkeypatch.setattr(runtime.tracker, "record_request", lambda **k: recorded.append(k))
+        out, tier = runtime._dispatch_waterfall(decision, [{"role": "user", "content": "ping"}])
+        assert out == "LOCAL_OK"
+        assert tier == ModelTier.TIER_3_LOCAL
+        assert recorded[0]["token_source"] == "not_metered"

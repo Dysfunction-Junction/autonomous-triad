@@ -130,7 +130,9 @@ class RollingWindowTracker:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         task_type: str = "interactive",
-        status: str = "success"
+        status: str = "success",
+        token_source: str = "estimated",
+        cached_tokens: int = 0,
     ) -> None:
         with self._ledger_lock():
             data = self._load_ledger()
@@ -140,7 +142,9 @@ class RollingWindowTracker:
                 "model": model,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
+                "cached_tokens": int(cached_tokens or 0),
                 "total_tokens": prompt_tokens + completion_tokens,
+                "token_source": str(token_source or "estimated"),
                 "task_type": task_type,
                 "status": status,
             }
@@ -173,16 +177,33 @@ class RollingWindowTracker:
 
         total_turns = len(window_requests)
         total_tokens = sum(r.get("total_tokens", 0) for r in window_requests)
+        reported_tokens = sum(
+            int(r.get("total_tokens") or 0)
+            for r in window_requests
+            if str(r.get("token_source") or "").strip().lower() == "reported"
+        )
 
         turn_utilization = total_turns / MAX_PRIMARY_TURNS_PER_WINDOW
-        token_utilization = total_tokens / MAX_PRIMARY_TOKENS_PER_WINDOW
+        token_utilization = reported_tokens / MAX_PRIMARY_TOKENS_PER_WINDOW
         max_utilization = max(turn_utilization, token_utilization)
+
+        by_token_source: Dict[str, Dict[str, int]] = {
+            src: {"turns": 0, "tokens": 0}
+            for src in ("reported", "estimated", "not_metered", "unavailable")
+        }
+        for req in window_requests:
+            src = str(req.get("token_source") or "estimated").strip().lower()
+            if src not in by_token_source:
+                src = "estimated"
+            by_token_source[src]["turns"] += 1
+            by_token_source[src]["tokens"] += int(req.get("total_tokens") or 0)
 
         return {
             "provider": provider,
             "window_seconds": window_seconds,
             "total_turns": total_turns,
             "total_tokens": total_tokens,
+            "by_token_source": by_token_source,
             "utilization": round(max_utilization, 3),
             "soft_limit_reached": max_utilization >= DEFAULT_SOFT_LIMIT,
             "is_cooling_down": self.is_cooling_down(provider),

@@ -22,6 +22,7 @@ import time
 import tempfile
 import shutil
 import threading
+import uuid
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -300,11 +301,26 @@ def _telemetry_enabled() -> bool:
 TOKEN_SOURCE_REPORTED = "reported"
 TOKEN_SOURCE_ESTIMATED = "estimated"
 TOKEN_SOURCE_NOT_METERED = "not_metered"
+TOKEN_SOURCE_UNAVAILABLE = "unavailable"
 _VALID_TOKEN_SOURCES = frozenset({
     TOKEN_SOURCE_REPORTED,
     TOKEN_SOURCE_ESTIMATED,
     TOKEN_SOURCE_NOT_METERED,
+    TOKEN_SOURCE_UNAVAILABLE,
 })
+_UNAVAILABLE_STATUSES = frozenset({"error", "timeout", "limit"})
+_LAST_CALL_USAGE = threading.local()
+
+
+def clear_last_advisor_usage() -> None:
+    """Clear the thread-local last advisor usage summary."""
+    _LAST_CALL_USAGE.value = None
+
+
+def get_last_advisor_usage() -> Optional[Dict[str, Any]]:
+    """Return a copy of the most recent advisor call's usage summary on this thread."""
+    val = getattr(_LAST_CALL_USAGE, "value", None)
+    return dict(val) if isinstance(val, dict) else None
 
 
 def _extract_reported_usage_from_dict(usage: Any) -> Dict[str, int]:
@@ -343,25 +359,30 @@ def _extract_cli_reported_usage(raw_text: str) -> Dict[str, int]:
     return {}
 
 
-def _choose_token_source(meta: Dict[str, Any], in_tok: Any, out_tok: Any) -> str:
+def _choose_token_source(meta: Dict[str, Any], in_tok: Any, out_tok: Any, status: str = "ok") -> str:
     explicit_src = str(meta.get("token_source") or "").strip().lower()
     if explicit_src in _VALID_TOKEN_SOURCES:
         return explicit_src
-    if isinstance(in_tok, int) or isinstance(out_tok, int):
+    if (isinstance(in_tok, int) and not isinstance(in_tok, bool)) or (
+        isinstance(out_tok, int) and not isinstance(out_tok, bool)
+    ):
         return TOKEN_SOURCE_REPORTED
     if str(meta.get("billing") or "").strip().lower() == "local":
         return TOKEN_SOURCE_NOT_METERED
+    if str(status or "").strip().lower() in _UNAVAILABLE_STATUSES:
+        return TOKEN_SOURCE_UNAVAILABLE
     return TOKEN_SOURCE_ESTIMATED
 
 
 def _resolve_ledger_token_fields(
     meta: Dict[str, Any],
     prompt_chars: int,
+    status: str = "ok",
 ) -> Dict[str, Any]:
     in_tok = meta.get("input_tokens")
     out_tok = meta.get("output_tokens")
     cached_tok = meta.get("cached_tokens")
-    source = _choose_token_source(meta, in_tok, out_tok)
+    source = _choose_token_source(meta, in_tok, out_tok, status=status)
 
     output_chars = max(0, int(meta.get("output_chars") or 0))
     if source == TOKEN_SOURCE_ESTIMATED:
@@ -407,6 +428,8 @@ def _advisor_call_meta(
     task: Optional[str] = None,
     role: Optional[str] = None,
     worktree_dir: Optional[Union[str, Path]] = None,
+    parent_call_id: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> Dict[str, Any]:
     meta: Dict[str, Any] = {
         "lane": task or "",
@@ -420,6 +443,10 @@ def _advisor_call_meta(
         meta["model"] = model
     if advisor.get("_routed_effort"):
         meta["effort"] = advisor.get("_routed_effort")
+    if parent_call_id:
+        meta["parent_call_id"] = parent_call_id
+    if attempt is not None:
+        meta["attempt"] = int(attempt)
     return meta
 
 
@@ -443,9 +470,10 @@ def _build_telemetry_record(
     prompt_chars: int,
     merged_meta: Dict[str, Any],
 ) -> Dict[str, Any]:
-    token_fields = _resolve_ledger_token_fields(merged_meta, prompt_chars)
+    token_fields = _resolve_ledger_token_fields(merged_meta, prompt_chars, status=status)
     record: Dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "call_id": str(merged_meta.get("call_id") or uuid.uuid4().hex[:12]),
         "advisor": advisor_name,
         "mode": mode,
         "status": status,
@@ -453,7 +481,11 @@ def _build_telemetry_record(
         "prompt_chars": prompt_chars,
         **token_fields,
     }
-    for key in ("lane", "role", "model", "effort", "vendor", "billing", "strike", "output_chars", "cache_hit", "repo"):
+    for key in (
+        "lane", "role", "model", "effort", "vendor", "billing",
+        "strike", "output_chars", "cache_hit", "repo",
+        "parent_call_id", "attempt", "trace_id",
+    ):
         val = merged_meta.get(key)
         if val is not None and val != "":
             record[key] = val
@@ -476,11 +508,26 @@ def record_advisor_call(
 
     Best-effort and silent; disable with TRIAD_TELEMETRY=0.
     """
-    if not _telemetry_enabled():
-        return
     merged_meta: Dict[str, Any] = dict(call_meta or {})
     merged_meta.update(fields)
-    record = _build_telemetry_record(advisor_name, mode, elapsed_seconds, status, prompt_chars, merged_meta)
+    try:
+        record = _build_telemetry_record(advisor_name, mode, elapsed_seconds, status, prompt_chars, merged_meta)
+        _LAST_CALL_USAGE.value = {
+            "advisor": record.get("advisor") or advisor_name,
+            "model": record.get("model") or "",
+            "input_tokens": int(record.get("input_tokens") or 0),
+            "output_tokens": int(record.get("output_tokens") or 0),
+            "cached_tokens": int(record.get("cached_tokens") or 0),
+            "token_source": record.get("token_source") or TOKEN_SOURCE_ESTIMATED,
+            "status": record.get("status") or status,
+            "call_id": record.get("call_id") or "",
+            "parent_call_id": record.get("parent_call_id"),
+            "attempt": record.get("attempt"),
+        }
+    except Exception:
+        return
+    if not _telemetry_enabled():
+        return
     try:
         path = write_state_file("logs/advisor_calls.jsonl")
         _seed_legacy_calls_log(path)
@@ -1224,6 +1271,8 @@ def _execute_single_advisor_raw(
     task: Optional[str] = None,
     role: Optional[str] = None,
     worktree_dir: Optional[Union[str, Path]] = None,
+    parent_call_id: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> str:
     """Execute a single advisor using its declared configuration."""
     advisor = effective_advisor(advisor, role=role)
@@ -1271,7 +1320,10 @@ def _execute_single_advisor_raw(
         env = _build_advisor_env(advisor, task)
         return _spawn_and_wait_advisor(
             cmd, env, input_mode, output_mode, full_prompt, temp_out_path, advisor_name, display_name, mode, timeout,
-            call_meta=_advisor_call_meta(advisor, task=task, role=role, worktree_dir=worktree_dir),
+            call_meta=_advisor_call_meta(
+                advisor, task=task, role=role, worktree_dir=worktree_dir,
+                parent_call_id=parent_call_id, attempt=attempt,
+            ),
         )
     finally:
         _unlink_if_exists(temp_out_path)
@@ -1504,6 +1556,8 @@ def _execute_single_advisor(
     *,
     task: Optional[str] = None,
     use_cache: bool = True,
+    parent_call_id: Optional[str] = None,
+    attempt: Optional[int] = None,
 ) -> str:
     adv_name = str(advisor.get("name", "")).lower()
     _is_test = str(advisor.get("role", "")).lower() == "test" or adv_name == "mock"
@@ -1511,14 +1565,15 @@ def _execute_single_advisor(
     if _is_test:
         start_time = time.time()
         result = _execute_single_advisor_raw(
-            advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout
+            advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout,
+            parent_call_id=parent_call_id, attempt=attempt,
         )
     else:
         if use_cache:
             cache_key, cached = _lookup_cached_advisor_response(advisor, adv_name, mode, task, prompt, diff, context)
             if cached is not None:
                 hit_meta = {
-                    **_advisor_call_meta(advisor, task=task),
+                    **_advisor_call_meta(advisor, task=task, parent_call_id=parent_call_id, attempt=attempt),
                     "cache_hit": True,
                     "input_tokens": 0,
                     "output_tokens": 0,
@@ -1535,7 +1590,8 @@ def _execute_single_advisor(
             with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=slot_budget):
                 start_time = time.time()
                 result = _execute_single_advisor_raw(
-                    advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout
+                    advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout,
+                    parent_call_id=parent_call_id, attempt=attempt,
                 )
         except SessionSlotUnavailable as exc:
             return f"[Error: session slot unavailable: {exc}]"
@@ -1621,12 +1677,18 @@ def _run_auto_failover_advisors(
 ) -> Tuple[Optional[str], List[str], List[str]]:
     fail_notes: List[str] = []
     skipped: List[str] = []
+    parent_call_id = uuid.uuid4().hex[:12]
+    attempt_idx = 0
     for adv in advisors:
         if not _preflight_auto_advisor(adv, ready_map, skipped):
             continue
+        attempt_idx += 1
         name = str(adv.get("name") or "unknown")
         adv_timeout = _effective_adv_timeout(adv, timeout)
-        res = _execute_single_advisor(adv, prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout, track_circuit=track_circuit, task=task)
+        res = _execute_single_advisor(
+            adv, prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout,
+            track_circuit=track_circuit, task=task, parent_call_id=parent_call_id, attempt=attempt_idx,
+        )
         if not is_failed_advisor_response(res):
             if fail_notes or skipped:
                 prior = "; ".join(fail_notes + skipped)
