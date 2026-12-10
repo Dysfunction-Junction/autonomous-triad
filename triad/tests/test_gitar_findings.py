@@ -4,12 +4,14 @@
 # Links: triad/verdicts.py, triad/dispatcher.py, triad/triad_engine.py
 # Queries: "which builder bypass flags are banned", "which paths count as auth risk"
 
+import argparse
 import subprocess
 
 import pytest
 
-from triad import dispatcher
+from triad import dispatcher, triad_engine
 from triad.advisor_manager import SessionSlotUnavailable
+from triad.dispatcher import ADVISOR_ERROR_STATUSES, classify_advisor_response
 from triad.verdicts import classify_diff_risk
 
 
@@ -22,6 +24,8 @@ def test_lookalike_words_are_routine(path):
     "src/auth.py", "api/gmail-oauth-callback.ts", "src/authMiddleware.ts", "lib/authentication/x.py",
     "app/permissions.py", "api/_tokens.ts", "pkg/route_guard.py", "api/JWTVerify.ts", "api/oauthcallback.ts",
     "billing/stripe_webhook.py", "src/payments.ts",
+    "src/authmiddleware.ts", "lib/auth0.ts", "app/refreshtoken.py", "app/sessionstore.py",
+    "api/stripewebhook.py", "api/jwtverify.ts",
 ])
 def test_security_and_billing_paths_stay_high_risk(path):
     assert classify_diff_risk([path], protected_paths=[])["high_risk"] is True
@@ -47,6 +51,50 @@ def test_busy_session_slots_become_an_advisor_error(monkeypatch, tmp_path):
     monkeypatch.setattr(dispatcher.GLOBAL_MODEL_SESSION_LIMITER, "acquire", busy)
     out = dispatcher._invoke_builder_backend({}, "p", tmp_path, "sandbox", "standard", 1, dispatcher.DispatchHooks())
     assert out.startswith("[Error: session slot unavailable")
+    assert classify_advisor_response(out) in ADVISOR_ERROR_STATUSES
+
+
+@pytest.mark.parametrize("command", ["gate", "auto"])
+def test_cli_submodule_flags_parse(command):
+    extra = ["do it"] if command == "auto" else []
+    args = triad_engine.build_parser().parse_args(
+        [command, *extra, "--worktree", "--init-submodules", "--allow-file-protocol"]
+    )
+    assert args.init_submodules is True
+    assert args.allow_file_protocol is True
+
+
+def test_worktree_run_passes_submodule_flags_through(monkeypatch, tmp_path):
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_isolated_worktree(*_a, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    real_lazy = triad_engine._lazy
+    fakes = {
+        "isolated_worktree": fake_isolated_worktree,
+        "sanitize_worktree_env": lambda env, *a: env,
+        "clean_git_env": lambda **_k: {},
+    }
+    monkeypatch.setattr(triad_engine, "_lazy", lambda name: fakes.get(name) or real_lazy(name))
+    monkeypatch.setattr(triad_engine, "_check_apply_verified_safety", lambda *a: None)
+    monkeypatch.setattr(
+        triad_engine, "_resolve_isolated_worktree_plan",
+        lambda *a: (None, None, "a" * 40, False, None),
+    )
+    args = argparse.Namespace(init_submodules=True, allow_file_protocol=True, apply_verified=False)
+    with pytest.raises(Stop):
+        triad_engine._run_in_isolated_worktree(
+            args, None, repo_root=tmp_path, prefix="t", require_index=False, runner=None,
+            error_label="e", phase_label="p", nm_phase_label="n", enforce_clean_explicit_ref=False,
+            pause_commit_after_apply=False, notify_async=False,
+        )
+    assert seen["init_submodules"] is True
+    assert seen["allow_file_protocol"] is True
 
 
 def test_git_failure_becomes_a_structured_attempt_failure(monkeypatch):

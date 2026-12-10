@@ -33,12 +33,16 @@ _PROTECTED_PATHS_FILE = Path(__file__).resolve().parent / "protected_paths.txt"
 _TRUNC_RE = re.compile(r"^\[\.\.\. (\d+) lines? truncated to protect LLM context \.\.\.\]$", re.MULTILINE)
 _DELETED_RE = re.compile(r"^\[(\d+) lines deleted\]$", re.MULTILINE)
 
-# Matched against whole path words, so "urls.py", "author" and "tokenizer" stay routine.
-_AUTH_SECURITY_WORD_RE = re.compile(
-    r"oauth\w*|auth(?:n|z|s|ed|entication|enticate|enticator|orization|orize|orizer)?"
-    r"|jwts?|sessions?|permissions?|rls|secrets?|crypto(?:graphy)?|tokens?|guards?|egress"
+_AUTH_SECURITY_TOKENS = (
+    "auth", "oauth", "jwt", "session", "permission", "rls",
+    "secret", "crypto", "token", "guard", "egress",
 )
-_BILLING_WORD_RE = re.compile(r"billing|stripe|payments?")
+_BILLING_TOKENS = ("billing", "stripe", "payment")
+# Words that contain a token by accident. Anything not listed here stays high-risk (fail closed).
+_BENIGN_WORDS = frozenset({
+    "urls", "curl", "curls", "author", "authors", "authored", "authorship",
+    "tokenize", "tokenizer", "tokenizers", "safeguard", "safeguards",
+})
 _PATH_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+\d*|\d+")
 _CONFIG_FILENAMES = frozenset({"advisors.json", "protected_paths.txt", "empty-mcp.json"})
 
@@ -117,9 +121,10 @@ def _classify_single_path(norm_path: str, protected_entries: Sequence[str]) -> O
     if "/migrations/" in f"/{low}" or low.endswith(".sql"):
         return "migration_schema"
     words = [w.lower() for w in _PATH_WORD_RE.findall(norm_path)]
-    if any(_AUTH_SECURITY_WORD_RE.fullmatch(w) for w in words):
+    words = [w for w in words if w not in _BENIGN_WORDS]
+    if any(tok in w for w in words for tok in _AUTH_SECURITY_TOKENS):
         return "auth_security"
-    if any(_BILLING_WORD_RE.fullmatch(w) for w in words):
+    if any(tok in w for w in words for tok in _BILLING_TOKENS):
         return "billing_payments"
     return None
 
