@@ -70,6 +70,7 @@ BANNED_BUILDER_FLAGS = frozenset({
     "--full-auto",
 })
 
+_SLOT_BUSY_PREFIX = "[Error: session slot unavailable"
 VALID_CONTAINMENT_MODES = ("auto", "docker", "sandbox")
 _SCOPED_SANDBOX_FLAGS = frozenset({"-s", "--sandbox"})
 _SCOPED_TOOLS_FLAGS = frozenset({"--allowedtools", "--allowed-tools"})
@@ -133,6 +134,9 @@ def _extract_banned_flag(flags: Sequence[Any]) -> Optional[str]:
     for token in tokens:
         head = token.split("=", 1)[0].lower()
         if head in BANNED_BUILDER_FLAGS:
+            return token
+    for token in tokens:
+        if "danger-full-access" in token.lower():
             return token
     if _has_value_flag(tokens, frozenset({"--permission-mode"}), lambda v: v.strip("\"'") == "bypasspermissions"):
         return "--permission-mode bypassPermissions"
@@ -358,10 +362,13 @@ def _invoke_builder_backend(
                 worktree_dir=wt_path,
             )
     except SessionSlotUnavailable as exc:
-        return f"[Error: session slot unavailable: {exc}]"
+        return f"{_SLOT_BUSY_PREFIX}: {exc}]"
 
 
-def _record_builder_circuit(builder: Dict[str, Any], kind: str) -> None:
+def _record_builder_circuit(builder: Dict[str, Any], kind: str, response: str = "") -> None:
+    # A busy local session slot says nothing about the builder's health.
+    if response.startswith(_SLOT_BUSY_PREFIX):
+        return
     name = str(builder.get("name") or "")
     if not name or str(builder.get("role") or "").lower() == "test":
         return
@@ -412,7 +419,7 @@ def _run_single_builder_attempt(
             builder, builder_prompt, wt_path, backend, lane, options.timeout, hooks,
         )
         out_kind = classify_advisor_response(raw_out)
-        _record_builder_circuit(builder, out_kind)
+        _record_builder_circuit(builder, out_kind, raw_out)
         if out_kind in ADVISOR_ERROR_STATUSES:
             return _attempt_failure(out_kind, raw_out, advisor_failure=True)
 
@@ -478,14 +485,19 @@ def _run_single_builder_attempt(
 
 
 def _run_builder_attempt_safely(**kwargs: Any) -> Dict[str, Any]:
-    """Turn a failed git command into a structured attempt failure instead of a traceback."""
+    """Turn a failed git or worktree command into a structured failure instead of a traceback.
+
+    It is an infrastructure failure, so it must not count as a task strike.
+    """
     try:
         return _run_single_builder_attempt(**kwargs)
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or b"")
+    except (subprocess.CalledProcessError, RuntimeError) as exc:
+        detail = getattr(exc, "stderr", None) or b""
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")
-        return _attempt_failure("gate_failed", f"Git command failed in builder worktree: {exc} {detail}".strip())
+        return _attempt_failure(
+            "error", f"Git command failed in builder worktree: {exc} {detail}".strip(), advisor_failure=True,
+        )
 
 
 def _make_dispatch_result(

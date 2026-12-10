@@ -43,7 +43,7 @@ _BENIGN_WORDS = frozenset({
     "urls", "curl", "curls", "author", "authors", "authored", "authorship",
     "tokenize", "tokenizer", "tokenizers", "safeguard", "safeguards",
 })
-_PATH_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+\d*|\d+")
+_BENIGN_WORD_RE = re.compile(rf"(?<![a-z])(?:{'|'.join(sorted(_BENIGN_WORDS))})(?![a-z])")
 _CONFIG_FILENAMES = frozenset({"advisors.json", "protected_paths.txt", "empty-mcp.json"})
 
 
@@ -120,11 +120,10 @@ def _classify_single_path(norm_path: str, protected_entries: Sequence[str]) -> O
         return "ci_hooks"
     if "/migrations/" in f"/{low}" or low.endswith(".sql"):
         return "migration_schema"
-    words = [w.lower() for w in _PATH_WORD_RE.findall(norm_path)]
-    words = [w for w in words if w not in _BENIGN_WORDS]
-    if any(tok in w for w in words for tok in _AUTH_SECURITY_TOKENS):
+    scan = _BENIGN_WORD_RE.sub(" ", low)
+    if any(tok in scan for tok in _AUTH_SECURITY_TOKENS):
         return "auth_security"
-    if any(tok in w for w in words for tok in _BILLING_TOKENS):
+    if any(tok in scan for tok in _BILLING_TOKENS):
         return "billing_payments"
     return None
 

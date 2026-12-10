@@ -26,6 +26,8 @@ def test_lookalike_words_are_routine(path):
     "billing/stripe_webhook.py", "src/payments.ts",
     "src/authmiddleware.ts", "lib/auth0.ts", "app/refreshtoken.py", "app/sessionstore.py",
     "api/stripewebhook.py", "api/jwtverify.ts",
+    "api/JWTverify.ts", "src/JWTs.ts", "src/AUTHhandler.py", "src/OAUTHcallback.ts",
+    "src/SESSIONstore.ts", "lib/RLSpolicy.ts", "app/SECRETstore.py", "src/APITOKENs.ts", "api/_urlSafety.ts",
 ])
 def test_security_and_billing_paths_stay_high_risk(path):
     assert classify_diff_risk([path], protected_paths=[])["high_risk"] is True
@@ -35,6 +37,9 @@ def test_security_and_billing_paths_stay_high_risk(path):
     ["--dangerously-bypass-approvals-and-sandbox"],
     ["--permission-mode", "bypassPermissions"],
     ["--permission-mode=bypassPermissions"],
+    ["-s", "danger-full-access"],
+    ["--sandbox=danger-full-access"],
+    ["-c", "sandbox_mode=danger-full-access"],
 ])
 def test_vendor_bypass_flags_are_banned(flags):
     assert dispatcher._extract_banned_flag(["-s", "workspace-write", *flags])
@@ -104,5 +109,24 @@ def test_git_failure_becomes_a_structured_attempt_failure(monkeypatch):
     monkeypatch.setattr(dispatcher, "_run_single_builder_attempt", boom)
     result = dispatcher._run_builder_attempt_safely()
     assert result["ok"] is False
-    assert result["failure_kind"] == "gate_failed"
+    assert result["advisor_failure"] is True
     assert "bad object" in result["summary"]
+
+
+def test_worktree_runtime_error_is_structured_too(monkeypatch):
+    def boom(**_kwargs):
+        raise RuntimeError("Failed to create git worktree")
+
+    monkeypatch.setattr(dispatcher, "_run_single_builder_attempt", boom)
+    assert dispatcher._run_builder_attempt_safely()["advisor_failure"] is True
+
+
+def test_busy_slot_does_not_trip_the_builder_circuit(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(dispatcher, "record_failure", lambda *a, **k: recorded.append(a))
+    dispatcher._record_builder_circuit(
+        {"name": "codex"}, "timeout", "[Error: session slot unavailable: both slots busy]",
+    )
+    assert recorded == []
+    dispatcher._record_builder_circuit({"name": "codex"}, "timeout", "[Error: timed out]")
+    assert len(recorded) == 1
