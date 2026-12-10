@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 try:
     from triad.advisor_manager import (
         GLOBAL_MODEL_SESSION_LIMITER,
+        SessionSlotUnavailable,
         _execute_single_advisor_raw,
         effective_advisor,
         get_advisors,
@@ -38,6 +39,7 @@ try:
 except ImportError:
     from advisor_manager import (  # type: ignore
         GLOBAL_MODEL_SESSION_LIMITER,
+        SessionSlotUnavailable,
         _execute_single_advisor_raw,
         effective_advisor,
         get_advisors,
@@ -62,11 +64,14 @@ BANNED_BUILDER_FLAGS = frozenset({
     "--yolo",
     "-y",
     "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
     "--skip-permissions",
     "--no-sandbox",
     "--full-auto",
 })
 
+_SLOT_BUSY_PREFIX = "[Error: session slot unavailable"
+_TERMINAL_STAGE_STATUS = {"review": "reviewer_unavailable", "infra": "worktree_failed"}
 VALID_CONTAINMENT_MODES = ("auto", "docker", "sandbox")
 _SCOPED_SANDBOX_FLAGS = frozenset({"-s", "--sandbox"})
 _SCOPED_TOOLS_FLAGS = frozenset({"--allowedtools", "--allowed-tools"})
@@ -126,11 +131,16 @@ class DispatchHooks:
 
 
 def _extract_banned_flag(flags: Sequence[Any]) -> Optional[str]:
-    for raw in flags:
-        token = str(raw or "").strip()
+    tokens = [str(raw or "").strip() for raw in flags]
+    for token in tokens:
         head = token.split("=", 1)[0].lower()
         if head in BANNED_BUILDER_FLAGS:
             return token
+    for token in tokens:
+        if "danger-full-access" in token.lower():
+            return token
+    if _has_value_flag(tokens, frozenset({"--permission-mode"}), lambda v: v.strip("\"'") == "bypasspermissions"):
+        return "--permission-mode bypassPermissions"
     return None
 
 
@@ -330,30 +340,36 @@ def _invoke_builder_backend(
     timeout: int,
     hooks: DispatchHooks,
 ) -> str:
-    with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=timeout):
-        if hooks.builder_executor is not None:
-            return hooks.builder_executor(
+    try:
+        with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=timeout):
+            if hooks.builder_executor is not None:
+                return hooks.builder_executor(
+                    builder,
+                    builder_prompt,
+                    worktree_path=wt_path,
+                    role="builder",
+                    containment=backend,
+                    timeout=timeout,
+                )
+            if backend == "docker":
+                return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner)
+            return _execute_single_advisor_raw(
                 builder,
                 builder_prompt,
-                worktree_path=wt_path,
-                role="builder",
-                containment=backend,
+                mode="passthrough",
                 timeout=timeout,
+                task=lane,
+                role="builder",
+                worktree_dir=wt_path,
             )
-        if backend == "docker":
-            return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner)
-        return _execute_single_advisor_raw(
-            builder,
-            builder_prompt,
-            mode="passthrough",
-            timeout=timeout,
-            task=lane,
-            role="builder",
-            worktree_dir=wt_path,
-        )
+    except SessionSlotUnavailable as exc:
+        return f"{_SLOT_BUSY_PREFIX}: {exc}]"
 
 
-def _record_builder_circuit(builder: Dict[str, Any], kind: str) -> None:
+def _record_builder_circuit(builder: Dict[str, Any], kind: str, response: str = "") -> None:
+    # A busy local session slot says nothing about the builder's health.
+    if response.startswith(_SLOT_BUSY_PREFIX):
+        return
     name = str(builder.get("name") or "")
     if not name or str(builder.get("role") or "").lower() == "test":
         return
@@ -404,7 +420,7 @@ def _run_single_builder_attempt(
             builder, builder_prompt, wt_path, backend, lane, options.timeout, hooks,
         )
         out_kind = classify_advisor_response(raw_out)
-        _record_builder_circuit(builder, out_kind)
+        _record_builder_circuit(builder, out_kind, raw_out)
         if out_kind in ADVISOR_ERROR_STATUSES:
             return _attempt_failure(out_kind, raw_out, advisor_failure=True)
 
@@ -467,6 +483,23 @@ def _run_single_builder_attempt(
             "risk": review_res.get("risk"),
             "coverage": review_res.get("coverage"),
         }
+
+
+def _run_builder_attempt_safely(**kwargs: Any) -> Dict[str, Any]:
+    """Turn a failed git or worktree command into a structured failure instead of a traceback.
+
+    It is an infrastructure failure, so it must not count as a task strike.
+    """
+    try:
+        return _run_single_builder_attempt(**kwargs)
+    except (subprocess.CalledProcessError, RuntimeError) as exc:
+        detail = getattr(exc, "stderr", None) or b""
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        return _attempt_failure(
+            "error", f"Git command failed in builder worktree: {exc} {detail}".strip(),
+            advisor_failure=True, stage="infra",
+        )
 
 
 def _make_dispatch_result(
@@ -677,7 +710,7 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
     ctx["vendor"] = get_advisor_vendor(builder)
     ctx["backend"] = backend
 
-    attempt = _run_single_builder_attempt(
+    attempt = _run_builder_attempt_safely(
         repo_root=state.repo_root,
         ref=state.ref,
         builder=builder,
@@ -709,10 +742,12 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
             return done
 
     if attempt["advisor_failure"]:
-        if attempt.get("stage") == "review":
+        # These failures do not depend on the builder, so trying another one cannot help.
+        terminal_status = _TERMINAL_STAGE_STATUS.get(str(attempt.get("stage")))
+        if terminal_status:
             return _make_dispatch_result(
                 ok=False,
-                status="reviewer_unavailable",
+                status=terminal_status,
                 strikes=state.strikes,
                 builder=ctx["builder"],
                 vendor=ctx["vendor"],
@@ -720,7 +755,7 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
                 containment=ctx["backend"],
                 reviews=ctx["reviews"],
                 decision_block_id=ctx["block_id"],
-                summary=str(attempt.get("summary") or "Blind reviewer unavailable"),
+                summary=str(attempt.get("summary") or terminal_status),
             )
         state.tried_on_advisor_error.add(ctx["builder"])
         return None
