@@ -30,9 +30,7 @@ VALID_VERDICTS = frozenset({
 })
 
 _PROTECTED_PATHS_FILE = Path(__file__).resolve().parent / "protected_paths.txt"
-_DIFF_HDR_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)\s*$")
 _TRUNC_RE = re.compile(r"^\[\.\.\. (\d+) lines? truncated to protect LLM context \.\.\.\]$", re.MULTILINE)
-_OMITTED_RE = re.compile(r"^\[Diff omitted:\s*(.+?)\s*\(", re.MULTILINE)
 _DELETED_RE = re.compile(r"^\[(\d+) lines deleted\]$", re.MULTILINE)
 
 _AUTH_SECURITY_TOKENS = (
@@ -53,15 +51,23 @@ def normalize_repo_path(path: str) -> str:
     return norm.lstrip("/")
 
 
+def _parse_diff_git_header(line: str) -> Optional[str]:
+    if not line.startswith("diff --git a/"):
+        return None
+    rest = line[len("diff --git a/"):].rstrip()
+    if " b/" not in rest:
+        return None
+    a_part, b_part = rest.split(" b/", 1)
+    cand = normalize_repo_path(b_part or a_part)
+    return cand or None
+
+
 def extract_diff_paths(diff_text: str) -> List[str]:
     """Return deduplicated normalized paths from ``diff --git`` headers in order."""
     seen: set[str] = set()
     ordered: List[str] = []
     for line in (diff_text or "").splitlines():
-        m = _DIFF_HDR_RE.match(line)
-        if not m:
-            continue
-        cand = normalize_repo_path(m.group(2) or m.group(1))
+        cand = _parse_diff_git_header(line)
         if cand and cand not in seen:
             seen.add(cand)
             ordered.append(cand)
@@ -149,13 +155,20 @@ def _split_diff_chunks(diff_text: str) -> Dict[str, str]:
         if not clean.startswith("diff --git "):
             continue
         first_line = clean.splitlines()[0]
-        m = _DIFF_HDR_RE.match(first_line)
-        if not m:
-            continue
-        path = normalize_repo_path(m.group(2) or m.group(1))
+        path = _parse_diff_git_header(first_line)
         if path:
             chunks[path] = clean
     return chunks
+
+
+def _extract_omitted_reason(chunk: str) -> Optional[str]:
+    for line in chunk.splitlines():
+        if line.startswith("[Diff omitted:"):
+            body = line[len("[Diff omitted:"):]
+            if "(" in body:
+                body = body.split("(", 1)[0]
+            return body.strip()
+    return None
 
 
 def _is_mode_or_rename_only(chunk: str) -> bool:
@@ -183,9 +196,9 @@ def _classify_sanitized_chunk(
     if san_chunk is None:
         state["omitted_files"].append({"path": path, "reason": "truncated_global_budget"})
         return
-    omitted_m = _OMITTED_RE.search(san_chunk)
-    if omitted_m:
-        state["omitted_files"].append({"path": path, "reason": omitted_m.group(1).strip()})
+    omitted_reason = _extract_omitted_reason(san_chunk)
+    if omitted_reason is not None:
+        state["omitted_files"].append({"path": path, "reason": omitted_reason})
         return
     trunc_m = _TRUNC_RE.search(san_chunk)
     if trunc_m:
@@ -332,6 +345,21 @@ def record_verdict(
     return record
 
 
+def _parse_verdict_line(raw: str, repo_norm: str) -> Optional[Dict[str, Any]]:
+    line = raw.strip()
+    if not line:
+        return None
+    try:
+        item = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(item, dict):
+        return None
+    if repo_norm and str(item.get("repo") or "").strip().lower() != repo_norm:
+        return None
+    return item
+
+
 def load_verdicts(
     *,
     log_path: Optional[Union[str, Path]] = None,
@@ -347,18 +375,9 @@ def load_verdicts(
     try:
         with open(target, "r", encoding="utf-8", errors="replace") as fh:
             for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                if repo_norm and str(item.get("repo") or "").strip().lower() != repo_norm:
-                    continue
-                rows.append(item)
+                item = _parse_verdict_line(raw, repo_norm)
+                if item is not None:
+                    rows.append(item)
     except OSError:
         return []
     if limit > 0:
