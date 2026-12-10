@@ -1,6 +1,6 @@
 # Tag: `test-fixture`
 
-[← index](../REPO_TAGS.md) · 30 files
+[← index](../REPO_TAGS.md) · 31 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -33,4 +33,5 @@
 | `triad/tests/test_sync_manager.py` | `triad/sync_manager.py` | `what does a sync produce`<br>`how are custom advisors preserved` |
 | `triad/tests/test_synthesis_trim.py` | `triad/competition.py` | `how are cited hunks extracted`<br>`what is trimmed from synthesis`<br>`what counts as unanimous` |
 | `triad/tests/test_triage.py` | `triad/cli/review.py` | `which docs are pre-filtered`<br>`how is local llama risk triage tested` |
+| `triad/tests/test_verdicts.py` | `triad/verdicts.py`<br>`triad/blind_review.py`<br>`triad/server.py` | `how are risk classification, coverage manifests, and verdicts tested` |
 | `triad/tests/test_worktree.py` | `triad/worktree.py` | `how is isolation tested`<br>`is cleanup asserted` |

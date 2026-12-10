@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `feat/phase-a-rules-security-and-domain-model` · commit `47babd2` · 146 tracked files.
+> Source: `git ls-files` · branch `feat/v4-slice2-risk-coverage-verdicts` · commit `2442ce1` · 148 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 145 / 146 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 147 / 148 files carry a tag header (99.3%). 1 untagged.
 
 ## How to read this
 
@@ -165,11 +165,13 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_sync_manager.py` | `sync`<br>`test-fixture` | `triad/sync_manager.py` |
 | `triad/tests/test_synthesis_trim.py` | `review`<br>`advisor`<br>`test-fixture` | `triad/competition.py` |
 | `triad/tests/test_triage.py` | `triage`<br>`local-llm`<br>`test-fixture` | `triad/cli/review.py` |
+| `triad/tests/test_verdicts.py` | `review`<br>`verification`<br>`test-fixture` | `triad/verdicts.py`<br>`triad/blind_review.py`<br>`triad/server.py` |
 | `triad/tests/test_worktree.py` | `worktree`<br>`test-fixture` | `triad/worktree.py` |
 | `triad/triad_engine.py` | `engine`<br>`cli`<br>`review`<br>`verification` | `triad/advisor_manager.py`<br>`triad/intent_engine.py`<br>`bin/triad` |
 | `triad/ts_verify/__init__.py` | `docker`<br>`morphogenetic`<br>`verification` | `triad/docker_runner.py`<br>`triad/ts_verify/Dockerfile`<br>`triad/ts_verify/verify-ts` |
 | `triad/ts_verify/Dockerfile` | `docker`<br>`verification` | `triad/ts_verify/__init__.py`<br>`triad/ts_verify/verify-ts` |
 | `triad/ts_verify/verify-ts` | `docker`<br>`verification` | `triad/ts_verify/__init__.py`<br>`triad/ts_verify/Dockerfile` |
+| `triad/verdicts.py` | `review`<br>`verification`<br>`routing`<br>`protocol-contract` | `docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/blind_review.py`<br>`triad/protected_paths.txt` |
 | `triad/worktree.py` | `worktree`<br>`patching`<br>`verification` | `triad/patching.py`<br>`triad/cli/hook.py` |
 
 ## Tags
@@ -196,16 +198,16 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
 | `ops-runbook` | 38 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
-| `protocol-contract` | 15 | [tags/protocol-contract.md](tags/protocol-contract.md) |
-| `review` | 22 | [tags/review.md](tags/review.md) |
-| `routing` | 29 | [tags/routing.md](tags/routing.md) |
+| `protocol-contract` | 16 | [tags/protocol-contract.md](tags/protocol-contract.md) |
+| `review` | 24 | [tags/review.md](tags/review.md) |
+| `routing` | 30 | [tags/routing.md](tags/routing.md) |
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
-| `test-fixture` | 30 | [tags/test-fixture.md](tags/test-fixture.md) |
+| `test-fixture` | 31 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 43 | [tags/verification.md](tags/verification.md) |
+| `verification` | 45 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 11 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

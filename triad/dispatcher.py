@@ -448,8 +448,9 @@ def _run_single_builder_attempt(
                 reviews=reviews,
             )
         if not review_res["approved"]:
+            fail_kind = str(review_res.get("failure_kind") or "review_rejected")
             return _attempt_failure(
-                "review_rejected",
+                fail_kind,
                 "\n".join(review_res.get("reasons") or ["Blind review rejected patch"]),
                 diff=diff_text,
                 reviews=reviews,
@@ -462,6 +463,9 @@ def _run_single_builder_attempt(
             "summary": "Verified by gate and blind cross-vendor review",
             "diff": diff_text,
             "reviews": reviews,
+            "verdict": review_res.get("verdict"),
+            "risk": review_res.get("risk"),
+            "coverage": review_res.get("coverage"),
         }
 
 

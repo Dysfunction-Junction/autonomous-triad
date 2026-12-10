@@ -1,6 +1,6 @@
 # Tag: `protocol-contract`
 
-[← index](../REPO_TAGS.md) · 15 files
+[← index](../REPO_TAGS.md) · 16 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -19,3 +19,4 @@
 | `triad/protected_paths.txt` | `triad/morphogenetic.py`<br>`triad/guard.py`<br>`triad/egress.py`<br>`triad/advisors.json` | `which paths are protected from self-healing`<br>`what files may agents not modify` |
 | `triad/server.py` | `triad/triad_engine.py`<br>`triad/intent_engine.py`<br>`AGENTS.md` | `which port does the daemon listen on`<br>`which routes does it expose`<br>`how does a phone or mesh call it` |
 | `triad/tests/test_server.py` | `triad/server.py` | `which routes are covered`<br>`how is the daemon started in tests` |
+| `triad/verdicts.py` | `docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/blind_review.py`<br>`triad/protected_paths.txt` | `how are high-risk paths classified`<br>`how is a coverage limit manifest built`<br>`how are review verdicts resolved and persisted` |

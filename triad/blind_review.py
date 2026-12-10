@@ -27,6 +27,14 @@ try:
     from triad.egress import sanitize_egress
     from triad.guard import check_advisor_zero_payg, get_advisor_roles, get_advisor_vendor
     from triad.procutil import classify_advisor_response, is_approved_verdict, strip_diff_bloat
+    from triad.verdicts import (
+        VERDICT_INCONCLUSIVE,
+        build_coverage_manifest,
+        classify_diff_risk,
+        extract_diff_paths,
+        record_verdict,
+        resolve_review_verdict,
+    )
 except ImportError:
     from advisor_manager import (  # type: ignore
         GLOBAL_MODEL_SESSION_LIMITER,
@@ -45,6 +53,14 @@ except ImportError:
     from egress import sanitize_egress  # type: ignore
     from guard import check_advisor_zero_payg, get_advisor_roles, get_advisor_vendor  # type: ignore
     from procutil import classify_advisor_response, is_approved_verdict, strip_diff_bloat  # type: ignore
+    from verdicts import (  # type: ignore
+        VERDICT_INCONCLUSIVE,
+        build_coverage_manifest,
+        classify_diff_risk,
+        extract_diff_paths,
+        record_verdict,
+        resolve_review_verdict,
+    )
 
 ADVISOR_ERROR_STATUSES = frozenset({"limit", "timeout", "empty", "error"})
 
@@ -191,6 +207,31 @@ def _execute_single_blind_reviewer(
         )
 
 
+def _persist_blind_verdict(
+    *,
+    repo_root: Optional[Path],
+    effective_lane: str,
+    risk: Dict[str, Any],
+    coverage: Dict[str, Any],
+    resolved: Dict[str, Any],
+    reviews: List[Dict[str, Any]],
+) -> None:
+    record_verdict({
+        "repo": repo_root.name if repo_root else "",
+        "lane": effective_lane,
+        "verdict": resolved["verdict"],
+        "approved": resolved["approved"],
+        "high_risk": bool(risk.get("high_risk")),
+        "risk_reasons": list(risk.get("reasons") or []),
+        "coverage_complete": bool(coverage.get("complete", True)),
+        "total_files": int(coverage.get("total_files") or 0),
+        "omitted_count": len(coverage.get("omitted_files") or []),
+        "truncated_count": len(coverage.get("truncated_files") or []),
+        "warning": resolved.get("warning"),
+        "reviewers": [r.get("reviewer") for r in reviews if r.get("reviewer")],
+    })
+
+
 def run_blind_review(
     builder_advisor: Dict[str, Any],
     brief: str,
@@ -205,17 +246,35 @@ def run_blind_review(
     executor_fn: Optional[Callable[..., str]] = None,
 ) -> Dict[str, Any]:
     """Run blind cross-vendor review against a builder's sanitized diff and brief."""
+    raw_diff = diff_text or ""
+    risk = classify_diff_risk(extract_diff_paths(raw_diff))
+    effective_lane = "deep_risky" if risk["high_risk"] else lane
+    sanitized_diff = strip_diff_bloat(sanitize_egress(raw_diff, root=repo_root))
+    coverage = build_coverage_manifest(raw_diff, sanitized_diff)
+
     reviewers, notes = select_blind_reviewers(
         builder_advisor,
-        lane=lane,
+        lane=effective_lane,
         config_path=config_path,
         advisors=advisors,
         readiness_fn=readiness_fn,
     )
     if not reviewers:
+        resolved = resolve_review_verdict(
+            reviewers_approved=False, reviewer_error=True, risk=risk, coverage=coverage,
+        )
+        _persist_blind_verdict(
+            repo_root=repo_root, effective_lane=effective_lane,
+            risk=risk, coverage=coverage, resolved=resolved, reviews=[],
+        )
         return {
             "approved": False,
             "status": "unavailable",
+            "verdict": resolved["verdict"],
+            "warning": resolved["warning"],
+            "effective_lane": effective_lane,
+            "risk": risk,
+            "coverage": coverage,
             "advisor_failure": True,
             "failure_kind": "error",
             "reasons": notes,
@@ -241,9 +300,21 @@ def run_blind_review(
             "response": raw_resp,
         })
         if kind in ADVISOR_ERROR_STATUSES:
+            resolved = resolve_review_verdict(
+                reviewers_approved=False, reviewer_error=True, risk=risk, coverage=coverage,
+            )
+            _persist_blind_verdict(
+                repo_root=repo_root, effective_lane=effective_lane,
+                risk=risk, coverage=coverage, resolved=resolved, reviews=reviews,
+            )
             return {
                 "approved": False,
                 "status": "advisor_error",
+                "verdict": resolved["verdict"],
+                "warning": resolved["warning"],
+                "effective_lane": effective_lane,
+                "risk": risk,
+                "coverage": coverage,
                 "advisor_failure": True,
                 "failure_kind": kind,
                 "reasons": [f"Reviewer '{rev.get('name')}' failed ({kind}): {raw_resp[:240]}"],
@@ -251,25 +322,36 @@ def run_blind_review(
             }
 
     rejected = [r for r in reviews if not r["approved"]]
+    resolved = resolve_review_verdict(
+        reviewers_approved=not rejected, reviewer_error=False, risk=risk, coverage=coverage,
+    )
+    _persist_blind_verdict(
+        repo_root=repo_root, effective_lane=effective_lane,
+        risk=risk, coverage=coverage, resolved=resolved, reviews=reviews,
+    )
     if rejected:
         reasons = [
             f"Reviewer '{r['reviewer']}' ({r['vendor']}) rejected: {r['response'][:240]}"
             for r in rejected
         ]
-        return {
-            "approved": False,
-            "status": "rejected",
-            "advisor_failure": False,
-            "failure_kind": "review_rejected",
-            "reasons": reasons,
-            "reviews": reviews,
-        }
+        failure_kind: Optional[str] = "review_rejected"
+    elif resolved["verdict"] == VERDICT_INCONCLUSIVE:
+        reasons = [str(resolved.get("warning") or "High-risk change has incomplete diff coverage.")]
+        failure_kind = "review_inconclusive"
+    else:
+        reasons = []
+        failure_kind = None
 
     return {
-        "approved": True,
-        "status": "approved",
+        "approved": resolved["approved"],
+        "status": resolved["status"],
+        "verdict": resolved["verdict"],
+        "warning": resolved["warning"],
+        "effective_lane": effective_lane,
+        "risk": risk,
+        "coverage": coverage,
         "advisor_failure": False,
-        "failure_kind": None,
-        "reasons": [],
+        "failure_kind": failure_kind,
+        "reasons": reasons,
         "reviews": reviews,
     }

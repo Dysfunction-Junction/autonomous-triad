@@ -124,7 +124,7 @@ class TestPwaAssetsAndServerIntegration(unittest.TestCase):
 
             # Unauthenticated sensitive endpoints fail closed
             with patch("triad.server.SERVER_TOKEN", ""):
-                for ep in ("/efficiency", "/strikes", "/profiles", "/decision-log", "/doctor?strict=1"):
+                for ep in ("/efficiency", "/strikes", "/profiles", "/decision-log", "/verdicts", "/doctor?strict=1"):
                     st, _, _ = self._raw_get(ep)
                     self.assertEqual(st, 401, ep)
 
@@ -179,6 +179,10 @@ class TestPwaAssetsAndServerIntegration(unittest.TestCase):
                 st_dec, _, raw_dec = self._raw_get("/decision-log?limit=5", headers=auth)
                 self.assertEqual(st_dec, 200)
                 self.assertGreaterEqual(len(json.loads(raw_dec.decode("utf-8"))["entries"]), 1)
+
+                st_ver, _, raw_ver = self._raw_get("/verdicts?limit=5", headers=auth)
+                self.assertEqual(st_ver, 200)
+                self.assertIn("verdicts", json.loads(raw_ver.decode("utf-8")))
 
                 st_doc, _, raw_doc = self._raw_get("/doctor?probe=0&strict=1", headers=auth)
                 self.assertEqual(st_doc, 200)
