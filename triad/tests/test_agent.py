@@ -458,6 +458,9 @@ def test_primary_tier_records_reported_and_estimated_usage(monkeypatch):
     from triad.agent.tracker import RollingWindowTracker
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        # Keep the fake telemetry rows out of the developer's real ~/.triad ledger.
+        monkeypatch.setenv("TRIAD_STATE_DIR", str(Path(tmpdir) / "state"))
+        monkeypatch.setattr("triad.advisor_manager._LEGACY_CALL_LOGS", ())
         runtime = AgentRuntime(workspace_root=Path(tmpdir))
         runtime.tracker = RollingWindowTracker(Path(tmpdir) / "usage_ledger.json")
         decision = RoutingDecision(ModelTier.TIER_1_PRIMARY, "claude-sonnet", 0.9, 0.9, "primary", [])

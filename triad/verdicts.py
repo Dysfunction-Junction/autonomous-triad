@@ -33,11 +33,13 @@ _PROTECTED_PATHS_FILE = Path(__file__).resolve().parent / "protected_paths.txt"
 _TRUNC_RE = re.compile(r"^\[\.\.\. (\d+) lines? truncated to protect LLM context \.\.\.\]$", re.MULTILINE)
 _DELETED_RE = re.compile(r"^\[(\d+) lines deleted\]$", re.MULTILINE)
 
-_AUTH_SECURITY_TOKENS = (
-    "auth", "oauth", "jwt", "session", "permission", "rls",
-    "secret", "crypto", "token", "guard", "egress",
+# Matched against whole path words, so "urls.py", "author" and "tokenizer" stay routine.
+_AUTH_SECURITY_WORD_RE = re.compile(
+    r"oauth\w*|auth(?:n|z|s|ed|entication|enticate|enticator|orization|orize|orizer)?"
+    r"|jwts?|sessions?|permissions?|rls|secrets?|crypto(?:graphy)?|tokens?|guards?|egress"
 )
-_BILLING_TOKENS = ("billing", "stripe", "payment")
+_BILLING_WORD_RE = re.compile(r"billing|stripe|payments?")
+_PATH_WORD_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+\d*|\d+")
 _CONFIG_FILENAMES = frozenset({"advisors.json", "protected_paths.txt", "empty-mcp.json"})
 
 
@@ -114,9 +116,10 @@ def _classify_single_path(norm_path: str, protected_entries: Sequence[str]) -> O
         return "ci_hooks"
     if "/migrations/" in f"/{low}" or low.endswith(".sql"):
         return "migration_schema"
-    if any(tok in low for tok in _AUTH_SECURITY_TOKENS):
+    words = [w.lower() for w in _PATH_WORD_RE.findall(norm_path)]
+    if any(_AUTH_SECURITY_WORD_RE.fullmatch(w) for w in words):
         return "auth_security"
-    if any(tok in low for tok in _BILLING_TOKENS):
+    if any(_BILLING_WORD_RE.fullmatch(w) for w in words):
         return "billing_payments"
     return None
 

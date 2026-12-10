@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 try:
     from triad.advisor_manager import (
         GLOBAL_MODEL_SESSION_LIMITER,
+        SessionSlotUnavailable,
         _execute_single_advisor_raw,
         effective_advisor,
         get_advisors,
@@ -38,6 +39,7 @@ try:
 except ImportError:
     from advisor_manager import (  # type: ignore
         GLOBAL_MODEL_SESSION_LIMITER,
+        SessionSlotUnavailable,
         _execute_single_advisor_raw,
         effective_advisor,
         get_advisors,
@@ -62,6 +64,7 @@ BANNED_BUILDER_FLAGS = frozenset({
     "--yolo",
     "-y",
     "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
     "--skip-permissions",
     "--no-sandbox",
     "--full-auto",
@@ -126,11 +129,13 @@ class DispatchHooks:
 
 
 def _extract_banned_flag(flags: Sequence[Any]) -> Optional[str]:
-    for raw in flags:
-        token = str(raw or "").strip()
+    tokens = [str(raw or "").strip() for raw in flags]
+    for token in tokens:
         head = token.split("=", 1)[0].lower()
         if head in BANNED_BUILDER_FLAGS:
             return token
+    if _has_value_flag(tokens, frozenset({"--permission-mode"}), lambda v: v.strip("\"'") == "bypasspermissions"):
+        return "--permission-mode bypassPermissions"
     return None
 
 
@@ -330,27 +335,30 @@ def _invoke_builder_backend(
     timeout: int,
     hooks: DispatchHooks,
 ) -> str:
-    with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=timeout):
-        if hooks.builder_executor is not None:
-            return hooks.builder_executor(
+    try:
+        with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=timeout):
+            if hooks.builder_executor is not None:
+                return hooks.builder_executor(
+                    builder,
+                    builder_prompt,
+                    worktree_path=wt_path,
+                    role="builder",
+                    containment=backend,
+                    timeout=timeout,
+                )
+            if backend == "docker":
+                return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner)
+            return _execute_single_advisor_raw(
                 builder,
                 builder_prompt,
-                worktree_path=wt_path,
-                role="builder",
-                containment=backend,
+                mode="passthrough",
                 timeout=timeout,
+                task=lane,
+                role="builder",
+                worktree_dir=wt_path,
             )
-        if backend == "docker":
-            return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner)
-        return _execute_single_advisor_raw(
-            builder,
-            builder_prompt,
-            mode="passthrough",
-            timeout=timeout,
-            task=lane,
-            role="builder",
-            worktree_dir=wt_path,
-        )
+    except SessionSlotUnavailable as exc:
+        return f"[Error: session slot unavailable: {exc}]"
 
 
 def _record_builder_circuit(builder: Dict[str, Any], kind: str) -> None:
@@ -467,6 +475,17 @@ def _run_single_builder_attempt(
             "risk": review_res.get("risk"),
             "coverage": review_res.get("coverage"),
         }
+
+
+def _run_builder_attempt_safely(**kwargs: Any) -> Dict[str, Any]:
+    """Turn a failed git command into a structured attempt failure instead of a traceback."""
+    try:
+        return _run_single_builder_attempt(**kwargs)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"")
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        return _attempt_failure("gate_failed", f"Git command failed in builder worktree: {exc} {detail}".strip())
 
 
 def _make_dispatch_result(
@@ -677,7 +696,7 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
     ctx["vendor"] = get_advisor_vendor(builder)
     ctx["backend"] = backend
 
-    attempt = _run_single_builder_attempt(
+    attempt = _run_builder_attempt_safely(
         repo_root=state.repo_root,
         ref=state.ref,
         builder=builder,

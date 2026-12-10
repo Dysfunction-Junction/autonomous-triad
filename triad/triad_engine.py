@@ -607,7 +607,11 @@ def _run_in_isolated_worktree(
     validated_tree: Optional[str] = None
     base_tree = ""
 
-    with _lazy("isolated_worktree")(repo_root, branch_or_commit=ref_to_use, prefix=prefix, cd=True, env=isolated_env) as wt:
+    with _lazy("isolated_worktree")(
+        repo_root, branch_or_commit=ref_to_use, prefix=prefix, cd=True, env=isolated_env,
+        init_submodules=getattr(args, "init_submodules", False),
+        allow_file_protocol=getattr(args, "allow_file_protocol", False),
+    ) as wt:
         print(f"[Triad Worktree] Active in: {wt}")
         isolated_env = _lazy("sanitize_worktree_env")(isolated_env, repo_root, wt)
         base_tree = _materialize_candidate_in_worktree(
@@ -1781,6 +1785,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_auto.add_argument("--cached", "--staged", action="store_true", help="Review staged changes if routing to review")
     p_auto.add_argument("--head", action="store_true", help="Review the most recent commit (HEAD~1..HEAD) if routing to review")
     p_auto.add_argument("--worktree", "-w", action="store_true", help="Execute in an isolated ephemeral git worktree")
+    p_auto.add_argument("--init-submodules", action="store_true", help="With --worktree: initialize git submodules (off by default; only for repos you trust)")
+    p_auto.add_argument("--allow-file-protocol", action="store_true", help="With --init-submodules: allow submodules from local file paths")
     p_auto.add_argument("--ref", default="HEAD", help="Git ref/branch/commit to base ephemeral worktree on (default: HEAD)")
     p_auto.add_argument("--apply-verified", action="store_true", help="Apply passing self-healing patches back to parent working tree")
     p_auto.add_argument("--test-timeout", type=int, default=600, help="Test runner timeout in seconds (default 600)")
@@ -1839,6 +1845,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--targeted", action="store_true", help="Auto-resolve targeted test pattern from changed files")
     p_gate.add_argument("--parallel", action="store_true", help="Execute test suite in parallel using pytest-xdist when available")
     p_gate.add_argument("--worktree", "-w", action="store_true", help="Execute pre-commit gate in an isolated ephemeral git worktree")
+    p_gate.add_argument("--init-submodules", action="store_true", help="With --worktree: initialize git submodules (off by default; only for repos you trust)")
+    p_gate.add_argument("--allow-file-protocol", action="store_true", help="With --init-submodules: allow submodules from local file paths")
     p_gate.add_argument("--ref", default="HEAD", help="Git ref/branch/commit to base ephemeral worktree on (default: HEAD)")
     p_gate.add_argument("--apply-verified", action="store_true", help="Apply passing self-healing patches back to parent working tree")
 
