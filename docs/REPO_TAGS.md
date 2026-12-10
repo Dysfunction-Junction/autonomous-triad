@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `feat/v4-slice2-risk-coverage-verdicts` · commit `2442ce1` · 148 tracked files.
+> Source: `git ls-files` · branch `fix/gitar-sonar-findings` · commit `638f1c7` · 149 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 147 / 148 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 148 / 149 files carry a tag header (99.3%). 1 untagged.
 
 ## How to read this
 
@@ -144,6 +144,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_docker_harness.py` | `bench`<br>`docker`<br>`verification`<br>`test-fixture` | `triad/bench/docker_harness.py` |
 | `triad/tests/test_docker_runner.py` | `docker`<br>`verification`<br>`test-fixture` | `triad/docker_runner.py` |
 | `triad/tests/test_egress.py` | `egress`<br>`test-fixture` | `triad/egress.py` |
+| `triad/tests/test_gitar_findings.py` | `verification`<br>`review`<br>`protocol-contract` | `triad/verdicts.py`<br>`triad/dispatcher.py`<br>`triad/triad_engine.py` |
 | `triad/tests/test_hook.py` | `cli`<br>`worktree`<br>`verification`<br>`test-fixture` | `triad/cli/hook.py`<br>`triad/worktree.py`<br>`triad/triad_engine.py` |
 | `triad/tests/test_intent_engine.py` | `intent`<br>`routing`<br>`test-fixture` | `triad/intent_engine.py` |
 | `triad/tests/test_lazy_connectors.py` | `advisor`<br>`routing`<br>`cost`<br>`verification` | `triad/paths.py`<br>`triad/advisor_manager.py`<br>`triad/triad_engine.py`<br>`triad/cli/doctor.py` |
@@ -198,8 +199,8 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
 | `ops-runbook` | 38 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
-| `protocol-contract` | 16 | [tags/protocol-contract.md](tags/protocol-contract.md) |
-| `review` | 24 | [tags/review.md](tags/review.md) |
+| `protocol-contract` | 17 | [tags/protocol-contract.md](tags/protocol-contract.md) |
+| `review` | 25 | [tags/review.md](tags/review.md) |
 | `routing` | 30 | [tags/routing.md](tags/routing.md) |
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
@@ -207,7 +208,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `test-fixture` | 31 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 45 | [tags/verification.md](tags/verification.md) |
+| `verification` | 46 | [tags/verification.md](tags/verification.md) |
 | `worktree` | 11 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog

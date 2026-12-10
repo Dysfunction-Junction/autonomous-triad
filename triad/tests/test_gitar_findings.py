@@ -121,6 +121,26 @@ def test_worktree_runtime_error_is_structured_too(monkeypatch):
     assert dispatcher._run_builder_attempt_safely()["advisor_failure"] is True
 
 
+def test_worktree_failure_stops_dispatch_with_the_real_error(monkeypatch, tmp_path):
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"]):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    attempts = []
+
+    def boom(**_kwargs):
+        attempts.append(1)
+        raise RuntimeError("Failed to create git worktree: bad ref")
+
+    monkeypatch.setattr(dispatcher, "_run_single_builder_attempt", boom)
+    monkeypatch.setattr(
+        dispatcher, "_select_contained_builder",
+        lambda *a, **k: ({"name": "codex"}, "sandbox", []),
+    )
+    state_ctx = dispatcher.run_builder_dispatch("p", repo_path=tmp_path, state_dir_override=tmp_path / "state")
+    assert state_ctx["status"] == "worktree_failed"
+    assert "bad ref" in state_ctx["summary"]
+    assert len(attempts) == 1
+
+
 def test_busy_slot_does_not_trip_the_builder_circuit(monkeypatch):
     recorded = []
     monkeypatch.setattr(dispatcher, "record_failure", lambda *a, **k: recorded.append(a))

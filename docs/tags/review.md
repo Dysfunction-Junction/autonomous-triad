@@ -1,6 +1,6 @@
 # Tag: `review`
 
-[← index](../REPO_TAGS.md) · 24 files
+[← index](../REPO_TAGS.md) · 25 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -22,6 +22,7 @@
 | `triad/prompt_rewriter.py` | `triad/intent_engine.py`<br>`triad/prw.py` | `how is a rough prompt expanded`<br>`what does the rewriter add before a review` |
 | `triad/tests/test_competition.py` | `triad/competition.py` | `how is concurrent dual-advisor output synthesised`<br>`what if one advisor fails` |
 | `triad/tests/test_diff_bloat.py` | `triad/advisor_manager.py`<br>`triad/patching.py` | `how is diff bloat stripped`<br>`is stripping idempotent`<br>`how are docs classified` |
+| `triad/tests/test_gitar_findings.py` | `triad/verdicts.py`<br>`triad/dispatcher.py`<br>`triad/triad_engine.py` | `which builder bypass flags are banned`<br>`which paths count as auth risk` |
 | `triad/tests/test_phase3_builder_dispatch.py` | `triad/dispatcher.py`<br>`triad/blind_review.py`<br>`triad/strikes.py`<br>`triad/cli/dispatch.py` | `how does builder containment ban --yolo`<br>`when does strike 2 stop tasks and log to decision_log` |
 | `triad/tests/test_prompt_rewriter.py` | `triad/prompt_rewriter.py` | `what does the rewriter add`<br>`are short prompts expanded` |
 | `triad/tests/test_synthesis_trim.py` | `triad/competition.py` | `how are cited hunks extracted`<br>`what is trimmed from synthesis`<br>`what counts as unanimous` |

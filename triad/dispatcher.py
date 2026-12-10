@@ -71,6 +71,7 @@ BANNED_BUILDER_FLAGS = frozenset({
 })
 
 _SLOT_BUSY_PREFIX = "[Error: session slot unavailable"
+_TERMINAL_STAGE_STATUS = {"review": "reviewer_unavailable", "infra": "worktree_failed"}
 VALID_CONTAINMENT_MODES = ("auto", "docker", "sandbox")
 _SCOPED_SANDBOX_FLAGS = frozenset({"-s", "--sandbox"})
 _SCOPED_TOOLS_FLAGS = frozenset({"--allowedtools", "--allowed-tools"})
@@ -496,7 +497,8 @@ def _run_builder_attempt_safely(**kwargs: Any) -> Dict[str, Any]:
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")
         return _attempt_failure(
-            "error", f"Git command failed in builder worktree: {exc} {detail}".strip(), advisor_failure=True,
+            "error", f"Git command failed in builder worktree: {exc} {detail}".strip(),
+            advisor_failure=True, stage="infra",
         )
 
 
@@ -740,10 +742,12 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
             return done
 
     if attempt["advisor_failure"]:
-        if attempt.get("stage") == "review":
+        # These failures do not depend on the builder, so trying another one cannot help.
+        terminal_status = _TERMINAL_STAGE_STATUS.get(str(attempt.get("stage")))
+        if terminal_status:
             return _make_dispatch_result(
                 ok=False,
-                status="reviewer_unavailable",
+                status=terminal_status,
                 strikes=state.strikes,
                 builder=ctx["builder"],
                 vendor=ctx["vendor"],
@@ -751,7 +755,7 @@ def _run_dispatch_cycle(state: _DispatchState) -> Optional[Dict[str, Any]]:
                 containment=ctx["backend"],
                 reviews=ctx["reviews"],
                 decision_block_id=ctx["block_id"],
-                summary=str(attempt.get("summary") or "Blind reviewer unavailable"),
+                summary=str(attempt.get("summary") or terminal_status),
             )
         state.tried_on_advisor_error.add(ctx["builder"])
         return None
