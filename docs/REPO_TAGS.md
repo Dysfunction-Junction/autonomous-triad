@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `fix/gitar-sonar-findings` · commit `638f1c7` · 149 tracked files.
+> Source: `git ls-files` · branch `fix/unseen-files-never-approved` · commit `6b26b0b` · 151 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 148 / 149 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 150 / 151 files carry a tag header (99.3%). 1 untagged.
 
 ## How to read this
 
@@ -102,6 +102,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/cli/sync.py` | `cli`<br>`sync`<br>`ops-runbook` | `triad/sync_manager.py` |
 | `triad/competition.py` | `advisor`<br>`review`<br>`cost` | `triad/advisor_manager.py`<br>`triad/triad_engine.py` |
 | `triad/decision_log.py` | `ledger`<br>`ops-runbook` | `AGENTS.md`<br>`triad/claims.py` |
+| `triad/diff_paths.py` | `review`<br>`protocol-contract` | `triad/verdicts.py`<br>`triad/egress.py` |
 | `triad/dispatcher.py` | `routing`<br>`worktree`<br>`verification`<br>`patching`<br>`review` | `triad/router.py`<br>`triad/strikes.py`<br>`triad/blind_review.py`<br>`triad/worktree.py`<br>`triad/patching.py`<br>`triad/docker_runner.py` |
 | `triad/docker_runner.py` | `docker`<br>`verification` | `triad/morphogenetic.py`<br>`triad/bench/docker_harness.py` |
 | `triad/efficiency.py` | `ledger`<br>`cost`<br>`advisor`<br>`routing` | `triad/advisor_manager.py`<br>`triad/strikes.py`<br>`triad/cli/efficiency.py`<br>`triad/cli/ledger.py` |
@@ -134,6 +135,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/sync_manager.py` | `sync`<br>`ops-runbook` | `triad/paths.py`<br>`triad/cli/sync.py` |
 | `triad/tests/__init__.py` | `test-fixture`<br>`verification` | `pyproject.toml` |
 | `triad/tests/_isolated_repo.py` | `test-fixture`<br>`worktree` | `triad/tests/test_worktree.py`<br>`triad/worktree.py` |
+| `triad/tests/conftest.py` | `test-fixture` | `triad/paths.py`<br>`triad/advisor_manager.py`<br>`triad/circuit.py` |
 | `triad/tests/test_advisor_manager.py` | `advisor`<br>`failover`<br>`test-fixture` | `triad/advisor_manager.py` |
 | `triad/tests/test_agent.py` | `agent`<br>`routing`<br>`cost`<br>`test-fixture` | `triad/agent/router.py`<br>`triad/agent/runtime.py` |
 | `triad/tests/test_circuit.py` | `advisor`<br>`failover`<br>`test-fixture` | `triad/circuit.py` |
@@ -199,13 +201,13 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
 | `ops-runbook` | 38 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
-| `protocol-contract` | 17 | [tags/protocol-contract.md](tags/protocol-contract.md) |
-| `review` | 25 | [tags/review.md](tags/review.md) |
+| `protocol-contract` | 18 | [tags/protocol-contract.md](tags/protocol-contract.md) |
+| `review` | 26 | [tags/review.md](tags/review.md) |
 | `routing` | 30 | [tags/routing.md](tags/routing.md) |
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
-| `test-fixture` | 31 | [tags/test-fixture.md](tags/test-fixture.md) |
+| `test-fixture` | 32 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
 | `verification` | 46 | [tags/verification.md](tags/verification.md) |
