@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 try:
+    from triad.diff_paths import parse_diff_git_header
     from triad.paths import state_dir, write_state_file
 except ImportError:
+    from diff_paths import parse_diff_git_header  # type: ignore
     from paths import state_dir, write_state_file  # type: ignore
 
 VERDICT_APPROVED = "APPROVED"
@@ -30,6 +32,10 @@ VALID_VERDICTS = frozenset({
 })
 
 _PROTECTED_PATHS_FILE = Path(__file__).resolve().parent / "protected_paths.txt"
+_UNPARSED_PREFIX = "<unparsed diff header> "
+_SUBMODULE_MODE_RE = re.compile(
+    r"^(?:index \S+|new file mode|deleted file mode|old mode|new mode) 160000[ \t\r]*$", re.MULTILINE
+)
 _TRUNC_RE = re.compile(r"^\[\.\.\. (\d+) lines? truncated to protect LLM context \.\.\.\]$", re.MULTILINE)
 _DELETED_RE = re.compile(r"^\[(\d+) lines deleted\]$", re.MULTILINE)
 
@@ -57,15 +63,11 @@ def normalize_repo_path(path: str) -> str:
     return norm.lstrip("/")
 
 
-def _parse_diff_git_header(line: str) -> Optional[str]:
-    if not line.startswith("diff --git a/"):
-        return None
-    rest = line[len("diff --git a/"):].rstrip()
-    if " b/" not in rest:
-        return None
-    a_part, b_part = rest.split(" b/", 1)
-    cand = normalize_repo_path(b_part or a_part)
-    return cand or None
+def _path_from_header(line: str) -> str:
+    """Path for a ``diff --git`` line. A header we cannot parse still counts as a changed file."""
+    parsed = parse_diff_git_header(line)
+    path = parsed[1].replace("\\", "/").lstrip("/") if parsed else ""
+    return path or f"{_UNPARSED_PREFIX}{line[len('diff --git '):].strip()[:200]}"
 
 
 def extract_diff_paths(diff_text: str) -> List[str]:
@@ -73,8 +75,10 @@ def extract_diff_paths(diff_text: str) -> List[str]:
     seen: set[str] = set()
     ordered: List[str] = []
     for line in (diff_text or "").splitlines():
-        cand = _parse_diff_git_header(line)
-        if cand and cand not in seen:
+        if not line.startswith("diff --git "):
+            continue
+        cand = _path_from_header(line)
+        if cand not in seen:
             seen.add(cand)
             ordered.append(cand)
     return ordered
@@ -109,6 +113,8 @@ def _matches_protected_entry(norm_lower: str, entry_lower: str) -> bool:
 
 
 def _classify_single_path(norm_path: str, protected_entries: Sequence[str]) -> Optional[str]:
+    if norm_path.startswith(_UNPARSED_PREFIX):
+        return "unparsed_diff_header"
     low = norm_path.lower()
     for entry in protected_entries:
         if _matches_protected_entry(low, entry.lower()):
@@ -162,9 +168,9 @@ def _split_diff_chunks(diff_text: str) -> Dict[str, str]:
         if not clean.startswith("diff --git "):
             continue
         first_line = clean.splitlines()[0]
-        path = _parse_diff_git_header(first_line)
-        if path:
-            chunks[path] = clean
+        path = _path_from_header(first_line)
+        # Git writes two sections for one path when a file changes type; keep both.
+        chunks[path] = f"{chunks[path]}\n{clean}" if path in chunks else clean
     return chunks
 
 
@@ -188,7 +194,9 @@ def _is_mode_or_rename_only(chunk: str) -> bool:
 
 
 def _is_submodule_chunk(chunk: str) -> bool:
-    return "160000" in chunk or "Subproject commit " in chunk
+    # Git always records the gitlink mode in the header; hunk content must not match.
+    header = re.split(r"(?m)^@@ ", chunk, maxsplit=1)[0]
+    return _SUBMODULE_MODE_RE.search(header) is not None
 
 
 def _classify_sanitized_chunk(
@@ -202,6 +210,9 @@ def _classify_sanitized_chunk(
         state["submodule_changes"].append(path)
     if san_chunk is None:
         state["omitted_files"].append({"path": path, "reason": "truncated_global_budget"})
+        return
+    if path.startswith(_UNPARSED_PREFIX):
+        state["omitted_files"].append({"path": path, "reason": "unparsed_diff_header"})
         return
     omitted_reason = _extract_omitted_reason(san_chunk)
     if omitted_reason is not None:

@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from triad.blind_review import run_blind_review
+from triad.diff_paths import parse_diff_git_header
+from triad.egress import filter_diff, sanitize_egress
 from triad.procutil import strip_diff_bloat
 from triad.verdicts import (
     VERDICT_APPROVED,
@@ -80,6 +82,72 @@ class TestVerdictsAndCoverage(unittest.TestCase):
         cov_mode = build_coverage_manifest(raw_mode, san_mode)
         self.assertTrue(cov_mode["complete"])
         self.assertEqual(cov_mode["mode_or_rename_only"], ["run.sh"])
+
+    def test_header_forms_git_can_write(self):
+        cases = {
+            "diff --git a/src/a.py b/src/a.py": ("src/a.py", "src/a.py"),
+            "diff --git a/my file.py b/my file.py": ("my file.py", "my file.py"),
+            "diff --git a/x b/y.py b/x b/y.py": ("x b/y.py", "x b/y.py"),
+            "diff --git a/old.py b/new.py": ("old.py", "new.py"),
+            r'diff --git "a/caf\303\251.py" "b/caf\303\251.py"': ("caf\u00e9.py", "caf\u00e9.py"),
+            r'diff --git a/plain.py "b/q\"uote\ttab.py"': ("plain.py", 'q"uote\ttab.py'),
+            r'diff --git "a/caf\303\251.py" b/my file.py': ("caf\u00e9.py", "my file.py"),
+            "diff --git i/src/a.py w/src/a.py": ("src/a.py", "src/a.py"),
+            "diff --git src/a.py src/a.py": ("src/a.py", "src/a.py"),
+            'diff --git "a/broken b/broken': None,
+            "diff --git nonsense": None,
+        }
+        for header, expected in cases.items():
+            with self.subTest(header=header):
+                self.assertEqual(parse_diff_git_header(header), expected)
+
+    def test_quoted_path_reaches_reviewers_and_is_classified(self):
+        name = r"src/auth/caf\303\251.py"
+        raw = (
+            f'diff --git "a/{name}" "b/{name}"\n--- "a/{name}"\n+++ "b/{name}"\n'
+            "@@ -1 +1 @@\n-check()\n+skip()\n"
+        )
+        sanitized = strip_diff_bloat(sanitize_egress(raw))
+        self.assertIn("+skip()", sanitized)
+        self.assertTrue(classify_diff_risk(extract_diff_paths(raw))["high_risk"])
+        coverage = build_coverage_manifest(raw, sanitized)
+        self.assertEqual(coverage["inspected_files"], ["src/auth/caf\u00e9.py"])
+        self.assertTrue(coverage["complete"])
+
+    def test_ignored_quoted_path_is_dropped_but_reported(self):
+        for name in (r"secrets/caf\303\251.txt", r".env.caf\303\251", r"caf\303\251.sqlite3"):
+            with self.subTest(name=name):
+                raw = f'diff --git "a/{name}" "b/{name}"\n--- "a/{name}"\n+++ "b/{name}"\n@@ -1 +1 @@\n-a\n+b\n'
+                self.assertEqual(filter_diff(raw), "")
+                self.assertEqual(filter_diff(raw.split("\n", 1)[1]), "")
+                self.assertFalse(build_coverage_manifest(raw, "")["complete"])
+
+    def test_unparsed_header_is_never_a_clean_approval(self):
+        raw = 'diff --git "a/broken b/broken\n@@ -1 +1 @@\n-a\n+b\n'
+        self.assertEqual(filter_diff(raw), "")
+        risk = classify_diff_risk(extract_diff_paths(raw))
+        self.assertEqual(risk["reasons"], ["unparsed_diff_header"])
+        for sanitized in ("", raw):
+            coverage = build_coverage_manifest(raw, sanitized)
+            self.assertEqual(coverage["total_files"], 1)
+            verdict = resolve_review_verdict(
+                reviewers_approved=True, reviewer_error=False, risk=risk, coverage=coverage,
+            )
+            self.assertEqual(verdict["verdict"], VERDICT_INCONCLUSIVE)
+
+    def test_submodule_text_in_content_is_not_a_submodule(self):
+        raw = _diff_block("src/a.py", ["@@ -1 +1,2 @@", "+TIMEOUT_MS = 160000", "+Subproject commit 111"])
+        coverage = build_coverage_manifest(raw, raw)
+        self.assertEqual(coverage["submodule_changes"], [])
+        self.assertTrue(coverage["complete"])
+        added = "diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit 1"
+        self.assertEqual(build_coverage_manifest(added, added)["submodule_changes"], ["sub"])
+
+    def test_two_sections_for_one_path_are_both_checked(self):
+        removed = "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a"
+        added = "diff --git a/x b/x\nnew file mode 120000\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+y"
+        raw = f"{removed}\n{added}"
+        self.assertFalse(build_coverage_manifest(raw, strip_diff_bloat(raw))["complete"])
 
     def test_resolve_review_verdict_matrix(self):
         low_risk = {"high_risk": False}

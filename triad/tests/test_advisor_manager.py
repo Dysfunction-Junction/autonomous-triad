@@ -108,8 +108,8 @@ class TestAdvisorManager(unittest.TestCase):
         self.assertIn("characters", resp)
 
     @unittest.skipUnless(
-        shutil.which("claude"),
-        "requires a local, authenticated Claude Code CLI on PATH -- not available in CI",
+        os.environ.get("TRIAD_LIVE_TESTS") == "1" and shutil.which("claude"),
+        "live call: set TRIAD_LIVE_TESTS=1 and have an authenticated Claude Code CLI on PATH",
     )
     def test_query_configured_advisor_claude(self):
         """Verify live querying of Claude Code advisor."""
