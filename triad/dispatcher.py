@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -17,16 +18,21 @@ try:
     from triad.advisor_manager import (
         GLOBAL_MODEL_SESSION_LIMITER,
         SessionSlotUnavailable,
+        _advisor_call_meta,
         _execute_single_advisor_raw,
+        _format_nonzero_advisor_exit,
         effective_advisor,
+        expand_advisor_routes,
         get_advisors,
+        is_test_advisor,
+        record_advisor_call,
     )
     from triad.blind_review import ADVISOR_ERROR_STATUSES, run_blind_review
     from triad.circuit import record_failure, record_success
     from triad.docker_runner import DockerRunner, IsolationUnavailable
     from triad.guard import get_advisor_roles, get_advisor_vendor
     from triad.patching import apply_verified_patch_to_workspace, capture_parent_state
-    from triad.procutil import classify_advisor_response, clean_git_env
+    from triad.procutil import advisor_limit_class, classify_advisor_response, clean_git_env
     from triad.router import select_route
     from triad.strikes import (
         MAX_TASK_STRIKES,
@@ -40,16 +46,21 @@ except ImportError:
     from advisor_manager import (  # type: ignore
         GLOBAL_MODEL_SESSION_LIMITER,
         SessionSlotUnavailable,
+        _advisor_call_meta,
         _execute_single_advisor_raw,
+        _format_nonzero_advisor_exit,
         effective_advisor,
+        expand_advisor_routes,
         get_advisors,
+        is_test_advisor,
+        record_advisor_call,
     )
     from blind_review import ADVISOR_ERROR_STATUSES, run_blind_review  # type: ignore
     from circuit import record_failure, record_success  # type: ignore
     from docker_runner import DockerRunner, IsolationUnavailable  # type: ignore
     from guard import get_advisor_roles, get_advisor_vendor  # type: ignore
     from patching import apply_verified_patch_to_workspace, capture_parent_state  # type: ignore
-    from procutil import classify_advisor_response, clean_git_env  # type: ignore
+    from procutil import advisor_limit_class, classify_advisor_response, clean_git_env  # type: ignore
     from router import select_route  # type: ignore
     from strikes import (  # type: ignore
         MAX_TASK_STRIKES,
@@ -309,18 +320,29 @@ def _run_docker_builder(
     wt_path: Path,
     timeout: int,
     docker_runner: Optional[DockerRunner],
+    *,
+    lane: Optional[str] = None,
 ) -> str:
-    profile = str(effective_advisor(builder, role="builder").get("docker_profile") or "").strip()
+    eff = effective_advisor(builder, role="builder")
+    profile = str(eff.get("docker_profile") or "").strip()
     if not profile:
         return f"[Error: docker builder '{builder.get('name')}' lacks docker_profile]"
 
     prompt_file = wt_path / _PROMPT_SIDECAR_NAME
     try:
         prompt_file.write_text(builder_prompt, encoding="utf-8")
+        started = time.monotonic()
         res = (docker_runner or DockerRunner()).run(workspace=wt_path, profile=profile, timeout=timeout)
+        name = str(eff.get("name") or "unknown")
+        meta = _advisor_call_meta(eff, role="builder", task=lane, worktree_dir=wt_path)
         if res.returncode == 0:
+            record_advisor_call(name, "passthrough", time.monotonic() - started,
+                                classify_advisor_response(res.stdout), len(builder_prompt), call_meta=meta)
             return res.stdout
-        return f"[Error from docker builder (exit {res.returncode})]: {res.stderr or res.stdout}"
+        return _format_nonzero_advisor_exit(
+            res.returncode, "", res.stderr, name, str(eff.get("display_name") or name), "passthrough",
+            builder_prompt, started, call_meta=meta, limit_patterns=eff.get("_limit_patterns"), stdout=res.stdout,
+        )
     except (IsolationUnavailable, subprocess.TimeoutExpired, OSError) as exc:
         return f"[Error: docker containment failed ({type(exc).__name__}): {exc}]"
     finally:
@@ -352,7 +374,7 @@ def _invoke_builder_backend(
                     timeout=timeout,
                 )
             if backend == "docker":
-                return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner)
+                return _run_docker_builder(builder, builder_prompt, wt_path, timeout, hooks.docker_runner, lane=lane)
             return _execute_single_advisor_raw(
                 builder,
                 builder_prompt,
@@ -366,17 +388,20 @@ def _invoke_builder_backend(
         return f"{_SLOT_BUSY_PREFIX}: {exc}]"
 
 
-def _record_builder_circuit(builder: Dict[str, Any], kind: str, response: str = "") -> None:
+def _record_builder_circuit(builder: Dict[str, Any], kind: str, response: str = "",
+                            call_start_time: Optional[float] = None) -> None:
     # A busy local session slot says nothing about the builder's health.
     if response.startswith(_SLOT_BUSY_PREFIX):
         return
-    name = str(builder.get("name") or "")
-    if not name or str(builder.get("role") or "").lower() == "test":
+    name = str(builder.get("route_id") or builder.get("name") or "")
+    if not name or is_test_advisor(builder):
         return
     if kind == "ok":
-        record_success(name, track_circuit=True)
+        record_success(name, call_start_time=call_start_time)
     elif kind in ADVISOR_ERROR_STATUSES:
-        record_failure(name, kind, track_circuit=True)
+        record_failure(name, advisor_limit_class(response) or kind, call_start_time=call_start_time,
+                       quota_pool=builder.get("quota_pool"), reset_at=getattr(response, "reset_at", None),
+                       classes=builder.get("_cooldown_classes"))
 
 
 def _attempt_failure(
@@ -416,11 +441,12 @@ def _run_single_builder_attempt(
     git_env = clean_git_env(base_env=options.env)
     builder_prompt = _build_builder_prompt(prompt, context, prior_summary)
     with isolated_worktree(repo_root, branch_or_commit=ref, prefix="triad-dispatch", env=git_env) as wt_path:
+        call_start = time.time()
         raw_out = _invoke_builder_backend(
             builder, builder_prompt, wt_path, backend, lane, options.timeout, hooks,
         )
         out_kind = classify_advisor_response(raw_out)
-        _record_builder_circuit(builder, out_kind, raw_out)
+        _record_builder_circuit(builder, out_kind, raw_out, call_start_time=call_start)
         if out_kind in ADVISOR_ERROR_STATUSES:
             return _attempt_failure(out_kind, raw_out, advisor_failure=True)
 
@@ -566,7 +592,8 @@ def _plan_builder_candidates(
             ordered_names.append(fb_name)
     if not ordered_names:
         return []
-    by_name = {str(a.get("name") or ""): a for a in get_advisors(config_path=config_path)}
+    by_name = {a["name"]: a for a in expand_advisor_routes(get_advisors(config_path=config_path))
+               if a.get("_native_route") and a.get("enabled")}
     return [_apply_routed_overrides(by_name[n], selected, sel_name) for n in ordered_names if n in by_name]
 
 

@@ -5,6 +5,7 @@
 # Queries: "where are multi-host routing acceptance tests"
 
 import json
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,8 +15,9 @@ from time import sleep
 
 import pytest
 
-from triad import advisor_manager as am, circuit, competition
+from triad import advisor_manager as am, circuit, competition, dispatcher, router
 from triad.blind_review import select_blind_reviewers
+from triad.cli import doctor
 from triad.guard import GLOBAL_DENY_ENV, SCHEMA_VERSION_CURRENT, check_advisor_zero_payg
 from triad.procutil import advisor_limit_class, classify_advisor_response, explicit_host_error, scan_advisor_limit
 
@@ -374,3 +376,256 @@ def test_7_global_session_cap_wraps_live_attempts_in_both_tiers(env, monkeypatch
     assert all(result.endswith("ok") for result in results)
     assert active == 0 and peak == 2
     assert sorted(attempts) == sorted(["primary", "tier1_same_family", "tier2_cross_family"] * 3)
+
+
+@pytest.mark.parametrize("backend", ["sandbox", "docker"])
+def test_f1_f7_f9_f10_builder_weekly_limit_uses_native_route_pool_and_reset(env, monkeypatch, backend):
+    now = datetime(2027, 1, 4, tzinfo=timezone.utc).timestamp()
+    reset_at = datetime(2027, 1, 5, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(circuit.time, "time", lambda: now)
+    message = "weekly limit; resets at 2027-01-05T00:00:00Z (UTC)"
+    pool = "pool_fixture_builder"
+    cfg = _config(env)
+    codex = next(a for a in cfg["advisors"] if a["name"] == "codex")
+    codex["docker_profile"] = "fixture"
+    codex["role_overrides"]["builder"]["execution_flags"] = [
+        "-c", f"import sys; print('  benign warning  ', file=sys.stderr); print({message!r}); sys.exit(1)",
+    ]
+    env[0].write_text(json.dumps(cfg), encoding="utf-8")
+    env[1].write_text(json.dumps({"advisors": [{"name": "codex", "routes": [
+        {"route_id": "codex:codex", "quota_pool": pool},
+    ]}]}), encoding="utf-8")
+    (builder,) = dispatcher._plan_builder_candidates({"selected": {"name": "codex"}}, env[0])
+
+    @contextmanager
+    def fixture_worktree(*_args, **_kwargs):
+        yield env[0].parent
+
+    class FixtureDockerRunner(dispatcher.DockerRunner):
+        def run(self, *, workspace, profile, timeout):
+            assert workspace == env[0].parent and profile == "fixture" and timeout == 10
+            return subprocess.CompletedProcess(["fixture"], 1, stdout=message, stderr="  benign warning  ")
+
+    monkeypatch.setattr(dispatcher, "isolated_worktree", fixture_worktree)
+    result = dispatcher._run_single_builder_attempt(
+        repo_root=env[0].parent, ref="HEAD", builder=builder, backend=backend, prompt="fixture",
+        context=None, prior_summary="", lane="coding", config_path=env[0],
+        options=dispatcher.DispatchOptions(timeout=10), hooks=dispatcher.DispatchHooks(docker_runner=FixtureDockerRunner({})),
+    )
+    assert result["advisor_failure"] and result["failure_kind"] == "limit"
+    assert result["summary"].endswith(f"benign warning\n{message}")
+    snapshot = circuit.snapshot_circuits()
+    for section, key in (("routes", "codex:codex"), ("pools", pool)):
+        entry = snapshot[section][key]
+        assert (entry["limit_class"], entry["until"], entry["reset_at_source"]) == (
+            "weekly_limit", reset_at, "parsed_reset_at",
+        )
+    assert "pool_codex_default" not in snapshot["pools"]
+    (row,) = _rows(env)
+    fields = ("route_id", "host", "host_vendor", "model_vendor", "model_family", "quota_pool", "role", "limit_class")
+    assert tuple(row[key] for key in fields) == ("codex:codex", "codex", "openai", "openai", "codex", pool, "builder", "weekly_limit")
+
+
+def test_f1_native_callers_honor_pool_only_breaker(env, monkeypatch):
+    agy = next(a for a in _tracked()["advisors"] if a["name"] == "antigravity")
+    pool = "renamed_gemini"
+    agy["routes"][0]["quota_pool"] = pool
+    circuit.record_failure("other:gemini", "weekly_limit", quota_pool=pool)
+    monkeypatch.setattr(competition, "get_advisors", lambda **_: [agy])
+    for module in (competition, router, doctor):
+        monkeypatch.setattr(module, "advisor_is_ready", lambda *_: pytest.fail("quota pool should block before readiness"))
+    assert not competition._advisor_ready_by_name("antigravity")
+    assert router._evaluate_candidate(agy, "long_context", "advisor", 0) == (None, "circuit open")
+    assert not doctor._advisor_is_usable(agy, set(), {}, {}, {})
+
+
+@pytest.mark.parametrize("second_host", [False, True])
+def test_f2_f5_long_context_stays_on_tracked_gemini_with_two_overlay_routes(env, second_host):
+    _config(env, alternate=_script("Claude must not win long-context ranking"))
+    _enable(env)
+    overlay = json.loads(env[1].read_text(encoding="utf-8"))
+    if second_host:
+        overlay["advisors"].append({"name": "gemini-cli", "vendor": "google", "model_family": "gemini",
+                                    "billing": "local", "binary_path": sys.executable, "model": None, "priority": 0})
+        env[1].write_text(json.dumps(overlay), encoding="utf-8")
+        assert am.get_active_advisor("gemini-cli", env[0])["_alternate_route"]
+    gemini = am.get_active_advisor("antigravity:gemini", env[0])
+    assert gemini["model"] is None and not gemini["_alternate_route"]
+    claude_via_agy = am.get_active_advisor("antigravity:claude", env[0])
+    assert claude_via_agy["strengths"] == am.get_active_advisor("claude", env[0])["strengths"]
+    assert "antigravity OK" in _query(env, task="long_context")
+    assert [row["route_id"] for row in _rows(env)] == ["antigravity:gemini"]
+
+
+def test_f2_alternate_uses_explicit_strengths_or_neutral_without_native_family():
+    host = {"name": "host", "vendor": "host-vendor", "strengths": {"long_context": 1.0}, "routes": [
+        {"route_id": "host:foreign", "model_family": "foreign", "model_vendor": "foreign-vendor"},
+        {"route_id": "host:explicit", "model_family": "explicit", "model_vendor": "other-vendor",
+         "strengths": {"long_context": 0.7}},
+    ]}
+    neutral, explicit = am.expand_advisor_routes([host])
+    assert am._advisor_lane_strength(neutral, "long_context") == 0.5
+    assert am._advisor_lane_strength(explicit, "long_context") == 0.7
+
+
+@pytest.mark.parametrize("failure", ["returned", "raised"])
+def test_f3_competition_tries_next_independent_judge(env, monkeypatch, failure):
+    _config(env)
+    hosts = am.get_advisors(env[0]) + [
+        {"name": "top", "vendor": "top-vendor", "billing": "local", "strengths": {"judge": 1.0}},
+        {"name": "builder", "vendor": "builder-vendor", "billing": "local", "strengths": {"judge": 1.1}},
+        {"name": "overridden", "vendor": "other-vendor", "billing": "local", "strengths": {"judge": 1.2},
+         "role_overrides": {"judge": {"model_vendor": "builder-vendor"}}},
+    ]
+    monkeypatch.setattr(competition, "get_advisors", lambda **_: hosts)
+    monkeypatch.setattr(competition, "advisor_is_ready", lambda adv: (True, ""))
+    attempts = []
+
+    def query(name, _prompt, *, role=None, **kwargs):
+        if role != "judge":
+            return f"{name} review"
+        attempts.append(name)
+        assert kwargs["builder_vendor"] == "builder-vendor"
+        if name == "top":
+            if failure == "raised":
+                raise RuntimeError("judge unavailable")
+            return "[Error: judge unavailable]"
+        return "Independent adjudication"
+
+    monkeypatch.setattr(competition, "query_configured_advisor", query)
+    result = competition.query_competition_council("fixture", builder_vendor="builder-vendor", allow_degraded_peer_judge=True)
+    assert attempts == ["top", "antigravity"]
+    assert (result["judge"], result["status"], result["quorum_met"]) == ("antigravity", "ok", True)
+    assert result["synthesis"] == "Independent adjudication"
+
+
+def test_f3_peer_override_defaults_off_stays_degraded_and_excludes_builder(env, monkeypatch):
+    _config(env)
+    hosts = am.get_advisors(env[0])
+    monkeypatch.delenv("TRIAD_COMPETITION_DEGRADED_PEER_JUDGE", raising=False)
+    monkeypatch.setattr(competition, "get_advisors", lambda **_: hosts)
+    monkeypatch.setattr(competition, "advisor_is_ready", lambda adv: (adv["name"] != "third", ""))
+    judges = []
+
+    def query(name, _prompt, *, role=None, **kwargs):
+        assert name != "antigravity"
+        if role == "judge":
+            judges.append(name)
+            assert kwargs["builder_vendor"] == "google"
+            return "Peer adjudication"
+        return f"{name} review"
+
+    monkeypatch.setattr(competition, "query_configured_advisor", query)
+    strict = competition.query_competition_council("fixture", builder_vendor="google")
+    assert strict["status"] == "error" and "No independent judge" in strict["synthesis"] and not judges
+    monkeypatch.setenv("TRIAD_COMPETITION_DEGRADED_PEER_JUDGE", "1")
+    degraded = competition.query_competition_council("fixture", builder_vendor="google")
+    assert judges == ["claude"] and degraded["judge"] == "claude"
+    assert degraded["status"] == "degraded" and degraded["degraded_peer_judge"]
+    assert not degraded["quorum_met"] and degraded["verdict"] is None
+    assert degraded["synthesis"].startswith("[Competition Degraded:")
+    persisted = env[2].with_name("council_sessions.jsonl")
+    assert json.loads(persisted.read_text(encoding="utf-8").splitlines()[-1]) == degraded
+    hosts.append({"name": "third", "vendor": "third-vendor", "billing": "local", "strengths": {"judge": 1.0}})
+    offline = competition.query_competition_council("fixture", builder_vendor="google")
+    assert offline["status"] == "error" and len(judges) == 1
+
+
+def test_f4_read_only_doctor_and_tracked_force_probe_bypass_circuit_and_cache(env, monkeypatch):
+    _config(env)
+    route, pool = "claude:claude", "pool_claude_default"
+    circuit.record_failure(route, "weekly_limit", quota_pool=pool)
+    monkeypatch.setattr(am, "_lookup_cached_advisor_response", lambda *_: pytest.fail("probe used cached output"))
+    before = circuit.circuit_state_path().read_bytes()
+    blocked = _query(env, "claude")
+    assert blocked.startswith("[Triad Circuit Open]") and advisor_limit_class(blocked) == "weekly_limit"
+    cfg = {a["name"]: a for a in am.get_advisors(env[0])}
+    assert doctor._collect_claude_section(cfg, True, 10, config_path=env[0])["probe"] == "online"
+    assert circuit.circuit_state_path().read_bytes() == before
+    assert _query(env, "claude", force_probe=True) == "claude OK"
+    assert not circuit.is_circuit_open(route, pool) and not circuit.is_pool_open(pool)
+    assert len(_rows(env)) == 2
+
+
+def test_f4_pool_probe_keeps_newer_failure_and_ignores_older_sibling_completion(env, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(circuit.time, "time", lambda: now)
+    route, pool = "claude:claude", "shared"
+    circuit.record_failure(route, "weekly_limit", call_start_time=now - 10, quota_pool=pool)
+    circuit.record_failure("sibling:claude", "weekly_limit", call_start_time=now - 2, quota_pool=pool)
+    circuit.record_success(route, call_start_time=now - 3, quota_pool=pool, force_probe=True)
+    assert circuit.is_pool_open(pool)
+    circuit.record_failure(route, "weekly_limit", call_start_time=now - 1, quota_pool=pool)
+    circuit.record_success(route, call_start_time=now - 2, quota_pool=pool, force_probe=True)
+    assert circuit.is_circuit_open(route) and circuit.is_pool_open(pool)
+    circuit.record_success(route, call_start_time=now, quota_pool=pool, force_probe=True)
+    circuit.record_failure("late:claude", "weekly_limit", call_start_time=now - 1, quota_pool=pool)
+    assert not circuit.is_circuit_open(route, pool) and not circuit.is_circuit_open("late:claude")
+
+
+def test_f4_auto_force_probe_uses_live_call_when_all_routes_are_open(env, monkeypatch):
+    _config(env)
+    for route in am.expand_advisor_routes(am.get_advisors(env[0], enabled_only=True)):
+        if route["enabled"]:
+            circuit.record_failure(route["route_id"], "weekly_limit", quota_pool=route["quota_pool"])
+    monkeypatch.setattr(am, "_lookup_cached_advisor_response", lambda *_: pytest.fail("force probe used cached output"))
+    result = _query(env, force_probe=True)
+    assert result.startswith("[Advisor Circuit Fallback:")
+    (row,) = _rows(env)
+    assert not circuit.is_circuit_open(row["route_id"], row["quota_pool"])
+
+
+def test_f4_doctor_does_not_report_an_open_error_breaker_as_a_limit(env, monkeypatch):
+    _config(env)
+    for _ in range(2):
+        circuit.record_failure("claude:claude", "error")
+    blocked = _query(env, "claude")
+    assert blocked.startswith("[Triad Circuit Open]") and classify_advisor_response(blocked) == "error"
+    monkeypatch.setattr(doctor, "query_configured_advisor", lambda *_, **__: str(blocked))
+    cfg = {a["name"]: a for a in am.get_advisors(env[0])}
+    probe = doctor._collect_claude_section(cfg, True, 10, config_path=env[0])
+    assert probe["probe"] == "circuit_open"
+    warnings = doctor._collect_doctor_warnings(probe, {"enabled": False}, {"nous_enabled": False}, circuit.snapshot_circuits())
+    assert any("circuit is open (error," in warning for warning in warnings)
+    assert all("session limit" not in warning.lower() for warning in warnings)
+
+
+@pytest.mark.parametrize("message", ["see line 4290", "request id abc429xyz"])
+def test_f6_429_fragments_are_not_rate_limits(env, message):
+    _config(env, codex=_script(message, 1))
+    result = _query(env, "codex")
+    assert classify_advisor_response(result) == "error" and advisor_limit_class(result) is None
+    assert scan_advisor_limit(1, "HTTP status 429", "") == ("rate_limit", None)
+
+
+def test_f7_reset_token_stops_before_trailing_text():
+    expected = datetime(2027, 1, 5, tzinfo=timezone.utc).timestamp()
+    patterns = _tracked()["limit_patterns"]["claude-cli"]
+    for token in ("2027-01-05T00:00:00Z", "2027-01-05T01:00:00+01:00", str(int(expected)), str(int(expected * 1000))):
+        assert scan_advisor_limit(1, f"weekly limit; resets at {token} (UTC)", "", patterns) == ("weekly_limit", expected)
+
+
+def test_f8_local_policy_deep_merges_default_rules_and_honors_scope_and_env(env, monkeypatch):
+    _config(env, primary=_script("fixture weekly cap", 1))
+    env[1].write_text(json.dumps({
+        "limit_patterns": {"claude-cli": {"rules": [{"class": "weekly_limit", "contains": ["fixture weekly cap"]}]}},
+        "cooldown_classes": {"weekly_limit": {"scope": "route", "env_override": "FIXTURE_WEEKLY_SECONDS"},
+                             "rate_limit": {"scope": "pool", "seconds": 19}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("FIXTURE_WEEKLY_SECONDS", "31")
+    monkeypatch.setenv("TRIAD_CIRCUIT_WEEKLY_LIMIT_SECONDS", "99")
+    now = 1_800_000_000
+    monkeypatch.setattr(circuit.time, "time", lambda: now)
+    cfg = am.load_config(env[0])
+    patterns = cfg["limit_patterns"]["claude-cli"]
+    assert patterns["scan_lines"] == 20
+    assert patterns["rules"][0]["reset_at_regex"] == _tracked()["limit_patterns"]["claude-cli"]["rules"][0]["reset_at_regex"]
+    assert scan_advisor_limit(1, "session limit", "", patterns) == ("session_limit", None)
+    assert "agy-cli" in cfg["limit_patterns"]
+    classes = cfg["cooldown_classes"]
+    assert classes["weekly_limit"]["trip_after"] == 1 and classes["session_limit"]["scope"] == "pool"
+    assert advisor_limit_class(_query(env, "claude")) == "weekly_limit"
+    assert circuit.circuit_remaining("claude:claude") == 31
+    assert not circuit.is_pool_open("pool_claude_default")
+    circuit.record_failure("other:claude", "rate_limit", quota_pool="reconfigured", classes=classes)
+    assert circuit.circuit_remaining("sibling:claude", "reconfigured") == 19

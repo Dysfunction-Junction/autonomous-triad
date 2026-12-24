@@ -21,7 +21,7 @@ from typing import Dict, Any, Tuple, List, Optional
 try:
     from triad.advisor_manager import (
         query_configured_advisor, get_advisors, is_test_advisor, advisor_is_ready,
-        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args,
+        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args, effective_advisor,
     )
     from triad.guard import get_advisor_vendor, check_advisor_zero_payg
     from triad.procutil import is_failed_advisor_response, strip_diff_bloat, prepare_synthesis_evidence, is_approved_verdict
@@ -29,7 +29,7 @@ try:
 except ImportError:
     from advisor_manager import (
         query_configured_advisor, get_advisors, is_test_advisor, advisor_is_ready,
-        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args,
+        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args, effective_advisor,
     )
     from guard import get_advisor_vendor, check_advisor_zero_payg
     from procutil import is_failed_advisor_response, strip_diff_bloat, prepare_synthesis_evidence, is_approved_verdict
@@ -62,7 +62,7 @@ def _brief_threshold() -> int:
 def _advisor_ready_by_name(name: str) -> bool:
     for adv in get_advisors():
         if adv.get("name") == name:
-            if not dispatch_allowed(adv) or is_circuit_open(name):
+            if not dispatch_allowed(adv) or is_circuit_open(*advisor_circuit_args(adv)):
                 return False
             return advisor_is_ready(adv)[0]
     return False
@@ -94,7 +94,8 @@ def _maybe_condense_brief(prompt: str, context: Optional[str], diff: str, rem_ti
     return f"[Antigravity Context Brief]:\n{brief.strip()}"
 
 
-def _maybe_nous_tiebreaker(synthesis: str, diff: str, synth_engine: Optional[str], rem_timeout: int) -> str:
+def _maybe_nous_tiebreaker(synthesis: str, diff: str, synth_engine: Optional[str], rem_timeout: int,
+                          *, builder_vendor: Optional[str] = None) -> str:
     """Phase 4.2: Invoke Nous as tiebreaker only on BLOCKER Direct Contradictions."""
     if not synthesis or synth_engine == "nous" or rem_timeout <= 5:
         return synthesis
@@ -121,7 +122,8 @@ def _maybe_nous_tiebreaker(synthesis: str, diff: str, synth_engine: Optional[str
         f"--- DIRECT CONTRADICTIONS ---\n{contradictions[:3000]}\n\n"
         f"{evidence}"
     )
-    tie_resp = query_configured_advisor("nous", tie_prompt, mode="general", timeout=min(45, rem_timeout))
+    tie_resp = query_configured_advisor("nous", tie_prompt, mode="general", timeout=min(45, rem_timeout),
+                                        role="judge", builder_vendor=builder_vendor)
     if is_failed_advisor_response(tie_resp):
         return synthesis
     return f"{synthesis.rstrip()}\n\n### Tiebreaker (Nous)\n{tie_resp.strip()}"
@@ -140,13 +142,14 @@ def _competition_routes() -> List[dict]:
     return expand_advisor_routes(get_advisors(production_only=True))
 
 
-def _eligible_routes(routes: List[dict], excluded_vendors: set[str], excluded_ids: Optional[set[str]] = None) -> List[dict]:
+def _eligible_routes(routes: List[dict], excluded_vendors: set[str], excluded_ids: Optional[set[str]] = None,
+                     *, require_ready: bool = True) -> List[dict]:
     return [adv for adv in routes
             if adv.get("enabled") and adv["route_id"] not in (excluded_ids or ())
             and get_advisor_vendor(adv) not in excluded_vendors
             and (not excluded_vendors or get_advisor_vendor(adv))
             and not is_test_advisor(adv) and dispatch_allowed(adv) and check_advisor_zero_payg(adv)[0]
-            and not is_circuit_open(*advisor_circuit_args(adv)) and advisor_is_ready(adv)[0]]
+            and (not require_ready or (not is_circuit_open(*advisor_circuit_args(adv)) and advisor_is_ready(adv)[0]))]
 
 
 def _by_selector(routes: List[dict]) -> Dict[str, dict]:
@@ -193,15 +196,33 @@ def select_competition_pair(
 
 def select_judge(pair: Tuple[str, str], task: Optional[str] = "judge", *, builder_vendor: Optional[str] = None) -> Optional[str]:
     """Best ready judge outside the competing pair. Strength 0 is excluded by the ranker."""
+    judges, _ = _judge_candidates(pair, _competition_routes(), task, builder_vendor=builder_vendor)
+    return judges[0] if judges else None
+
+
+def _judge_candidates(pair: Tuple[str, str], routes: List[dict], task: Optional[str] = "judge",
+                      *, builder_vendor: Optional[str] = None, allow_degraded_peer_judge: bool = False,
+                      successful_peers: Tuple[str, ...] = ()) -> Tuple[List[str], bool]:
     lane = (task or "judge").strip().lower() or "judge"
-    routes = _competition_routes()
     peers = _by_selector(routes)
     peer_routes = [peers[name.lower()] for name in pair if name.lower() in peers]
-    vendors = {get_advisor_vendor(adv) for adv in peer_routes} | {(builder_vendor or "").strip().lower()}
-    vendors.discard("")
-    pool = _eligible_routes(routes, vendors, {adv["route_id"] for adv in peer_routes})
-    ranked = rank_advisors_for_task(pool, lane)
-    return _route_selector(ranked[0]) if ranked else None
+    builder = (builder_vendor or "").strip().lower()
+    peer_vendors = {get_advisor_vendor(adv) for adv in peer_routes} - {""}
+    excluded = peer_vendors | ({builder} if builder else set())
+    independent = _eligible_routes(routes, excluded, {adv["route_id"] for adv in peer_routes}, require_ready=False)
+    eligible_judges = [adv for adv in _eligible_routes(independent, excluded)
+                       if get_advisor_vendor(effective_advisor(adv, role="judge")) not in excluded | {""}]
+    ranked = rank_advisors_for_task(eligible_judges, lane)
+    if ranked:
+        return [_route_selector(adv) for adv in ranked], False
+    # An offline, cooled-down, or non-judging third vendor does not authorize a peer judge.
+    if not allow_degraded_peer_judge or independent or len(peer_vendors) != 2 or builder in peer_vendors:
+        return [], False
+    successful = [peers[name.lower()] for name in successful_peers if name.lower() in peers]
+    eligible_peers = [adv for adv in _eligible_routes(successful, {builder} if builder else set())
+                      if get_advisor_vendor(effective_advisor(adv, role="judge")) == get_advisor_vendor(adv)]
+    ranked = rank_advisors_for_task(eligible_peers, lane)
+    return [_route_selector(adv) for adv in ranked], bool(ranked)
 
 
 def _label_for(name: str) -> str:
@@ -534,7 +555,7 @@ def _run_concurrent_pair(
     return resp1, resp2
 
 
-def _pick_synth_engine_and_prompt(
+def _build_competition_synth_prompt(
     adv1_name: str,
     adv2_name: str,
     resp1: str,
@@ -543,21 +564,17 @@ def _pick_synth_engine_and_prompt(
     context: Optional[str],
     diff: str,
     adversarial: bool,
-    builder_vendor: Optional[str] = None,
-) -> Tuple[Optional[str], str]:
-    synth_engine = "mock" if adv1_name == adv2_name == "mock" else select_judge((adv1_name, adv2_name), builder_vendor=builder_vendor)
+) -> str:
     if adversarial:
-        synth_prompt = build_adversarial_synthesis_prompt(
+        return build_adversarial_synthesis_prompt(
             prompt, resp1, resp2, context=context, diff=diff,
             blue_label=f"Blue Team ({_label_for(adv1_name)})",
             red_label=f"Red Team ({_label_for(adv2_name)})",
         )
-        return synth_engine, synth_prompt
-    synth_prompt = build_synthesis_prompt(
+    return build_synthesis_prompt(
         prompt, resp1, resp2, context=context, diff=diff,
         adv1_label=_label_for(adv1_name), adv2_label=_label_for(adv2_name),
     )
-    return synth_engine, synth_prompt
 
 
 def _synthesize_competition_result(
@@ -571,35 +588,57 @@ def _synthesize_competition_result(
     context: Optional[str],
     diff: str,
     adversarial: bool,
-    timeout: int,
     deadline: float,
     builder_vendor: Optional[str] = None,
-) -> Tuple[str, Optional[str]]:
+    allow_degraded_peer_judge: bool = False,
+) -> Tuple[str, Optional[str], bool]:
     if failed1 and failed2:
         return (
             f"[Competition Error] Both advisors failed; skipping synthesis.\n{adv1_name}: {resp1}\n{adv2_name}: {resp2}",
             None,
+            False,
         )
     unanimous = None if (adversarial or failed1 or failed2) else _try_unanimous_approved_synthesis(resp1, resp2)
     if unanimous is not None:
-        return unanimous, None
+        return unanimous, None, False
 
-    rem_synth = _remaining_budget(deadline)
-    synth_timeout = max(min(rem_synth if rem_synth > 0 else timeout, 90), 30)
-    synth_engine, synth_prompt = _pick_synth_engine_and_prompt(
-        adv1_name, adv2_name, resp1, resp2, prompt, context, diff, adversarial, builder_vendor
+    mock_pair = adv1_name == adv2_name == "mock" and not builder_vendor
+    routes = [] if mock_pair else _competition_routes()
+    judges, degraded = (["mock"], False) if mock_pair else _judge_candidates(
+        (adv1_name, adv2_name), routes, builder_vendor=builder_vendor,
+        allow_degraded_peer_judge=allow_degraded_peer_judge,
+        successful_peers=tuple(name for name, failed in ((adv1_name, failed1), (adv2_name, failed2)) if not failed),
     )
-    if synth_engine is None:
-        return "[Competition Error] No independent judge available; skipping synthesis.", None
-    synthesis = query_configured_advisor(synth_engine, synth_prompt, mode="general", timeout=synth_timeout)
-    if not is_failed_advisor_response(synthesis) and not (adv1_name == adv2_name == "mock"):
-        lookup = _by_selector(_competition_routes())
-        excluded = {get_advisor_vendor(lookup.get(name.lower(), {})) for name in (adv1_name, adv2_name, synth_engine)}
-        excluded.add((builder_vendor or "").strip().lower())
-        nous = lookup.get("nous", {})
-        if nous and get_advisor_vendor(nous) not in excluded:
-            synthesis = _maybe_nous_tiebreaker(synthesis, diff, synth_engine, _remaining_budget(deadline))
-    return synthesis, synth_engine
+    if not judges:
+        return "[Competition Error] No independent judge available; skipping synthesis.", None, False
+    synth_prompt = _build_competition_synth_prompt(adv1_name, adv2_name, resp1, resp2, prompt, context, diff, adversarial)
+    failures = []
+    for index, judge in enumerate(judges):
+        remaining = _remaining_budget(deadline)
+        if remaining <= 0:
+            failures.append("timeout budget exhausted")
+            break
+        try:
+            synthesis = query_configured_advisor(judge, synth_prompt, mode="general",
+                                                 timeout=min(90, max(1, remaining // (len(judges) - index))),
+                                                 role="judge", builder_vendor=builder_vendor)
+        except Exception as exc:
+            synthesis = f"[Error from {judge}: {exc}]"
+        if is_failed_advisor_response(synthesis):
+            failures.append(f"{judge}: {synthesis[:160]}")
+            continue
+        if degraded:
+            return f"[Competition Degraded: peer judge, no independent adjudication]\n\n{synthesis}", judge, True
+        if not mock_pair:
+            lookup = _by_selector(routes)
+            excluded = {get_advisor_vendor(lookup.get(name.lower(), {})) for name in (adv1_name, adv2_name, judge)}
+            excluded.update({"", (builder_vendor or "").strip().lower()})
+            nous = lookup.get("nous", {})
+            if nous and get_advisor_vendor(effective_advisor(nous, role="judge")) not in excluded:
+                synthesis = _maybe_nous_tiebreaker(synthesis, diff, judge, _remaining_budget(deadline),
+                                                    builder_vendor=builder_vendor)
+        return synthesis, judge, False
+    return f"[Competition Error] All judge attempts failed: {'; '.join(failures)}", None, degraded
 
 
 def _compute_competition_status(failed1: bool, failed2: bool, is_synth_failed: bool) -> str:
@@ -658,6 +697,7 @@ def _build_competition_session(
     quorum_met: bool,
     adversarial: bool,
     pair_task: str,
+    degraded_peer_judge: bool = False,
 ) -> Dict[str, Any]:
     key1 = adv1_name
     key2 = adv2_name if adv2_name != adv1_name else f"{adv2_name}_2"
@@ -665,7 +705,9 @@ def _build_competition_session(
     failed2 = is_failed_advisor_response(resp2)
     is_synth_failed = is_failed_advisor_response(synthesis)
     status = _compute_competition_status(failed1, failed2, is_synth_failed)
-    effective_quorum = quorum_met and not failed1 and not failed2 and not is_synth_failed
+    if status == "ok" and degraded_peer_judge:
+        status = "degraded"
+    effective_quorum = quorum_met and status == "ok"
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "mode": mode,
@@ -679,6 +721,7 @@ def _build_competition_session(
         "status": status,
         "verdict": parse_adversarial_verdict(synthesis) if (adversarial and status == "ok") else None,
         "judge": None if (failed1 and failed2) else synth_engine,
+        "degraded_peer_judge": degraded_peer_judge,
         "pair_task": pair_task,
     }
 
@@ -694,6 +737,7 @@ def query_competition_council(
     task: Optional[str] = None,
     *,
     builder_vendor: Optional[str] = None,
+    allow_degraded_peer_judge: bool = False,
 ) -> Dict[str, Any]:
     """
     Executes two advisors and synthesizes their assessments.
@@ -720,14 +764,15 @@ def query_competition_council(
     if early is not None:
         return early
 
-    synthesis, synth_engine = _synthesize_competition_result(
+    synthesis, synth_engine, degraded_peer_judge = _synthesize_competition_result(
         adv1_name, adv2_name, resp1, resp2,
         is_failed_advisor_response(resp1), is_failed_advisor_response(resp2),
-        prompt, context, diff, adversarial, timeout, deadline, builder_vendor,
+        prompt, context, diff, adversarial, deadline, builder_vendor,
+        allow_degraded_peer_judge or os.environ.get("TRIAD_COMPETITION_DEGRADED_PEER_JUDGE") == "1",
     )
     session_data = _build_competition_session(
         mode, prompt, diff, adv1_name, adv2_name, resp1, resp2,
-        synthesis, synth_engine, start_time, quorum_met, adversarial, pair_task,
+        synthesis, synth_engine, start_time, quorum_met, adversarial, pair_task, degraded_peer_judge,
     )
     _log_competition_session(session_data)
     return session_data

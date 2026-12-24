@@ -41,7 +41,7 @@ try:
     )
     from triad.circuit import (
         is_circuit_open, circuit_remaining, circuit_reason,
-        record_success, record_failure, is_pool_open, default_quota_pool, POOL_LIMIT_CLASSES,
+        record_success, record_failure, is_pool_open, default_quota_pool, default_route_id, failure_uses_pool, LIMIT_CLASSES,
     )
     from triad.guard import check_advisor_zero_payg, strip_metered_env, get_advisor_vendor
 except ImportError:  # flat install (~/.agents/triad) without the package prefix
@@ -57,7 +57,7 @@ except ImportError:  # flat install (~/.agents/triad) without the package prefix
     )
     from circuit import (
         is_circuit_open, circuit_remaining, circuit_reason,
-        record_success, record_failure, is_pool_open, default_quota_pool, POOL_LIMIT_CLASSES,
+        record_success, record_failure, is_pool_open, default_quota_pool, default_route_id, failure_uses_pool, LIMIT_CLASSES,
     )
     from guard import check_advisor_zero_payg, strip_metered_env, get_advisor_vendor
 
@@ -282,7 +282,8 @@ def advisor_is_ready(advisor: Dict[str, Any]) -> Tuple[bool, str]:
     return False, f"binary not found: {resolved}"
 
 
-def _record_circuit_outcome(advisor: Dict[str, Any], text: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
+def _record_circuit_outcome(advisor: Dict[str, Any], text: str, track_circuit: bool = True,
+                            call_start_time: Optional[float] = None, *, force_probe: bool = False) -> None:
     if not track_circuit:
         return
     if is_test_advisor(advisor):
@@ -293,7 +294,7 @@ def _record_circuit_outcome(advisor: Dict[str, Any], text: str, track_circuit: b
     try:
         kind = classify_advisor_response(text)
         if kind == "ok":
-            record_success(name, track_circuit=True, call_start_time=call_start_time)
+            record_success(name, call_start_time=call_start_time, quota_pool=advisor.get("quota_pool"), force_probe=force_probe)
         elif kind in ("limit", "error", "empty", "timeout"):
             record_failure(
                 name, advisor_limit_class(text) or kind, track_circuit=True, call_start_time=call_start_time,
@@ -719,17 +720,25 @@ def expand_advisor_routes(advisors: List[dict]) -> List[dict]:
     """Expand hosts without allowing route priority to establish a primary host."""
     primaries = {"claude": "claude"}
     native_hosts: Dict[str, set[str]] = {}
+    marked: Dict[str, set[str]] = {}
     for host in advisors:
         name = _adv_name(host)
         if not host.get("route_id"):
-            native_hosts.setdefault(_native_family(host), set()).add(name)
+            family = _native_family(host)
+            native_hosts.setdefault(family, set()).add(name)
+            if any(row.get("route_id") == f"{name}:{family}" and row.get("primary") is True
+                   for row in _route_rows(host)):
+                marked.setdefault(family, set()).add(name)
     for family, names in native_hosts.items():
-        if family in names:
+        if len(marked.get(family, ())) == 1:
+            primaries.setdefault(family, next(iter(marked[family])))
+        elif family in names:
             primaries.setdefault(family, family)
         elif len(names) == 1:
             primaries.setdefault(family, next(iter(names)))
 
     routes: Dict[str, dict] = {}
+    alternate_strengths: set[str] = set()
     for advisor in advisors:
         name = _adv_name(advisor)
         if not name:
@@ -763,18 +772,57 @@ def expand_advisor_routes(advisors: List[dict]) -> List[dict]:
                 route["model_vendor"] = (advisor if flat else row).get("model_vendor")
                 # Never inherit a native lane's model selection on an alternate.
                 route.pop("lanes", None)
+                if not flat and "strengths" not in row:
+                    route.pop("strengths", None)
+                    alternate_strengths.add(route_id)
             patterns = advisor.get("_limit_patterns_table") or {}
             ref = route.get("limit_patterns_ref") or route["host"]
             profile = patterns.get(ref) or patterns.get("default") or advisor.get("_limit_patterns")
             route["_limit_patterns"] = profile if isinstance(profile, dict) else None
             routes[route_id] = route
+    for route_id in alternate_strengths:
+        route = routes[route_id]
+        family = route["model_family"]
+        primary = routes.get(f"{primaries.get(family)}:{family}", {})
+        if isinstance(primary.get("strengths"), dict):
+            route["strengths"] = copy.deepcopy(primary["strengths"])
     return list(routes.values())
 
 
 def advisor_circuit_args(advisor: dict) -> tuple:
     if advisor.get("route_id"):
         return (advisor["route_id"], advisor.get("quota_pool"))
-    return (str(advisor.get("name") or "unknown"),)
+    name = _adv_name(advisor) or "unknown"
+    native_id = f"{name}:{_native_family(advisor) or name}"
+    native = next((row for row in _route_rows(advisor) if row.get("route_id") == native_id), {})
+    pool = native.get("quota_pool") or advisor.get("quota_pool")
+    if pool or native_id != default_route_id(name):
+        return (native_id, pool or default_quota_pool(name))
+    return (name,)
+
+
+def _merge_policy(base: Any, overlay: dict) -> dict:
+    """Merge keyed tables recursively; limit rules are keyed by class."""
+    merged = dict(base) if isinstance(base, dict) else {}
+    for key, value in overlay.items():
+        old = merged.get(key)
+        if isinstance(value, dict):
+            merged[key] = _merge_policy(old, value)
+        elif key == "rules" and isinstance(old, list) and isinstance(value, list):
+            rules = list(old)
+            for rule in value:
+                if not isinstance(rule, dict) or not isinstance(rule.get("class"), str):
+                    continue
+                index = next((i for i, entry in enumerate(rules) if isinstance(entry, dict)
+                              and entry.get("class") == rule["class"]), None)
+                if index is None:
+                    rules.append(rule)
+                else:
+                    rules[index] = _merge_policy(rules[index], rule)
+            merged[key] = rules
+        else:
+            merged[key] = value
+    return merged
 
 
 def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Dict[str, str], index_by_canon: Dict[str, int]) -> None:
@@ -857,6 +905,10 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
         except (OSError, ValueError):
             continue
         _merge_overlay_entries(data, o_data, alias_to_canon, index_by_canon)
+        if isinstance(o_data, dict):
+            for field in ("limit_patterns", "cooldown_classes"):
+                if isinstance(o_data.get(field), dict):
+                    data[field] = _merge_policy(data.get(field), o_data[field])
     for host in data["advisors"]:
         if _adv_name(host):
             _normalize_host(host)
@@ -1298,7 +1350,7 @@ def _format_nonzero_advisor_exit(
     host_error: bool = False,
     stdout: str = "",
 ) -> str:
-    err_msg = stderr.strip() or output.strip() or stdout.strip()
+    err_msg = "\n".join(dict.fromkeys(s for stream in (stderr, stdout, output) if (s := stream.strip())))
     limit_class, reset_at = scan_advisor_limit(returncode, stderr, output, limit_patterns, host_error=host_error, stdout=stdout)
     if limit_class:
         record_advisor_call(advisor_name, mode, time.monotonic() - started, "limit", len(full_prompt),
@@ -1721,6 +1773,7 @@ def _execute_single_advisor(
     use_cache: bool = True,
     role: Optional[str] = None,
     respect_circuit: bool = False,
+    force_probe: bool = False,
     parent_call_id: Optional[str] = None,
     attempt: Optional[int] = None,
 ) -> str:
@@ -1736,7 +1789,7 @@ def _execute_single_advisor(
     else:
         if respect_circuit and is_circuit_open(*advisor_circuit_args(advisor)):
             raise RouteInCooldown
-        if use_cache:
+        if use_cache and not force_probe:
             cache_key, cached = _lookup_cached_advisor_response(advisor, adv_name, mode, task, prompt, diff, context)
             if cached is not None:
                 hit_meta = {
@@ -1762,7 +1815,8 @@ def _execute_single_advisor(
                     advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout,
                     parent_call_id=parent_call_id, attempt=attempt, role=role,
                 )
-                _record_circuit_outcome(advisor, result, track_circuit=track_circuit, call_start_time=start_time)
+                _record_circuit_outcome(advisor, result, track_circuit=track_circuit, call_start_time=start_time,
+                                        force_probe=force_probe)
         except SessionSlotUnavailable as exc:
             return f"[Error: session slot unavailable: {exc}]"
     if not _is_test:
@@ -1884,9 +1938,11 @@ def _run_auto_failover_advisors(
                 return AdvisorResponse(wrapped, "ok"), fail_notes, skipped
             return res, fail_notes, skipped
         limit_class = advisor_limit_class(res)
-        if limit_class in POOL_LIMIT_CLASSES and (pool := adv.get("quota_pool")):
+        kind = limit_class or classify_advisor_response(res)
+        if (pool := adv.get("quota_pool")) and failure_uses_pool(kind, adv.get("_cooldown_classes")):
             # Also suppress the pool if persistence is disabled or contended.
-            skipped_pools[pool] = None
+            if limit_class or is_pool_open(pool):
+                skipped_pools[pool] = None
         detail = f"{limit_class}, {int(circuit_remaining(*keys))}s left" if limit_class else " ".join(res.split())[:60]
         fail_notes.append(f"{name}: {detail}")
     return None, fail_notes, skipped
@@ -1927,6 +1983,7 @@ def _probe_or_report_open_circuits(
             {**earliest_adv, "_failover_tier": tier, "_skipped_pools": list(skipped_pools or {})},
             prompt, context=context, diff=diff, mode=mode, timeout=_effective_adv_timeout(earliest_adv, timeout),
             track_circuit=track_circuit, task=task, role=role, parent_call_id=uuid.uuid4().hex[:12], attempt=1,
+            force_probe=True,
         )
         if not is_failed_advisor_response(res):
             return f"[Advisor Circuit Fallback: Preceding advisors in cooldown. Active Advisor: {earliest_adv.get('display_name')}]\n\n{res}"
@@ -1968,8 +2025,8 @@ def query_configured_advisor(
         advisors = expand_advisor_routes(get_advisors(config_path=config_path))
         advisors = [adv for adv in advisors if adv.get("enabled") and dispatch_allowed(adv)
                     and not is_interactive_advisor(adv) and (test_advisors_allowed() or not is_test_advisor(adv))
-                    and _independent_model(adv, role, builder_vendor)
-                    and check_advisor_zero_payg(effective_advisor(adv, role=role))[0]]
+                    and _independent_model(eff := effective_advisor(adv, role=role), role, builder_vendor)
+                    and check_advisor_zero_payg(eff)[0]]
         if not advisors:
             return "[Error: No enabled advisors found in configuration]"
 
@@ -2002,19 +2059,25 @@ def query_configured_advisor(
         return f"[Error: Advisor '{advisor_name}' not found in configuration]"
     if not dispatch_allowed(advisor):
         return f"[Error: {advisor_name} dispatch disabled (TRIAD_GROK=0)]"
-    if not _independent_model(advisor, role, builder_vendor):
+    eff = effective_advisor(advisor, role=role)
+    if not _independent_model(eff, role, builder_vendor):
         return f"[Error: {advisor_name} does not provide an independent review model vendor]"
-    allowed, reason, _ = check_advisor_zero_payg(effective_advisor(advisor, role=role))
+    allowed, reason, _ = check_advisor_zero_payg(eff)
     if not allowed:
         return f"[Error: {reason}]"
 
     named_timeout = _effective_adv_timeout(advisor, timeout)
     try:
         return _execute_single_advisor(advisor, prompt, context=context, diff=diff, mode=mode, timeout=named_timeout,
-                                       track_circuit=track_circuit, task=task, role=role, respect_circuit=not force_probe)
+                                       track_circuit=track_circuit, task=task, role=role,
+                                       respect_circuit=track_circuit and not force_probe, force_probe=force_probe,
+                                       use_cache=track_circuit)
     except RouteInCooldown:
         keys = advisor_circuit_args(advisor)
-        return f"[Triad Circuit Open]: {keys[0]}: {circuit_reason(*keys)}, {int(circuit_remaining(*keys))}s remaining"
+        reason = circuit_reason(*keys)
+        limit_class = "session_limit" if reason == "limit" else reason if reason in LIMIT_CLASSES else None
+        return AdvisorResponse(f"[Triad Circuit Open]: {keys[0]}: {reason}, {int(circuit_remaining(*keys))}s remaining",
+                               "limit" if limit_class else "error", limit_class)
 
 
 if __name__ == "__main__":

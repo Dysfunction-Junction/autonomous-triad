@@ -174,10 +174,19 @@ def _config_int(block: dict, key: str, default: int, minimum: int = 0) -> int:
 def cooldown_seconds(kind: str, classes: Optional[dict] = None) -> int:
     seconds, _, env_name = _COOLDOWN_DEFAULTS[_canonical_kind(kind)]
     block = _class_config(kind, classes)
-    raw = os.environ.get(env_name, "").strip()
+    configured_env = block.get("env_override", env_name)
+    raw = os.environ.get(configured_env, "").strip() if isinstance(configured_env, str) and configured_env else ""
     if raw.isdigit():
         return int(raw)
     return _config_int(block, "seconds", seconds)
+
+
+def failure_uses_pool(kind: str, classes: Optional[dict] = None) -> bool:
+    scope = _class_config(kind, classes).get("scope")
+    if scope in ("route", "pool"):
+        return scope == "pool"
+    return _canonical_kind(kind) in POOL_LIMIT_CLASSES
+
 
 
 def _empty_state() -> dict:
@@ -300,7 +309,8 @@ def circuit_reason(advisor_name: str, quota_pool: Optional[str] = None) -> str:
     return str(reason or entry.get("reason") or "")
 
 
-def record_success(advisor_name: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
+def record_success(advisor_name: str, track_circuit: bool = True, call_start_time: Optional[float] = None,
+                   *, quota_pool: Optional[str] = None, force_probe: bool = False) -> None:
     """Close the circuit and reset the failure streak."""
     if not circuits_enabled() or not advisor_name or not track_circuit:
         return
@@ -328,7 +338,8 @@ def record_success(advisor_name: str, track_circuit: bool = True, call_start_tim
             and prev_fail_start > call_start
         )
         legacy_reset = ":" not in advisor_name and prev.get("reason") == "limit"
-        if _entry_open(prev, now) and (is_stale_for_failure or (prev.get("limit_class") in POOL_LIMIT_CLASSES and not legacy_reset)):
+        preserve_quota = prev.get("limit_class") in POOL_LIMIT_CLASSES and not (legacy_reset or force_probe)
+        if _entry_open(prev, now) and (is_stale_for_failure or preserve_quota):
             return  # A success cannot clear a quota reset deadline or a newer failure.
 
         # If this success started before the last failure, update last_success without clearing failures streak
@@ -352,7 +363,17 @@ def record_success(advisor_name: str, track_circuit: bool = True, call_start_tim
                 "last_failure_start": prev.get("last_failure_start"),
                 "last_call_start": call_start,
             }
-            if legacy_reset:
+            if force_probe:
+                if quota_pool is None and ":" not in advisor_name:
+                    quota_pool = default_quota_pool(advisor_name)
+                pools = data["pools"]
+                pool = pools.get(quota_pool, {})
+                if quota_pool and float(pool.get("last_call_start") or pool.get("last_failure") or 0) <= call_start:
+                    # Keep the watermark so an older failure on a sibling cannot reopen the pool.
+                    pools[quota_pool] = {"state": "closed", "until": 0, "failures": 0,
+                                         "last_success": now, "last_success_start": call_start,
+                                         "last_call_start": call_start}
+            elif legacy_reset:
                 pool = default_quota_pool(advisor_name)
                 if data["pools"].get(pool, {}).get("tripped_by") == key:
                     data["pools"].pop(pool)
@@ -450,12 +471,14 @@ def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, cal
         if call_start_time is not None and last_succ_start > call_start:
             return
 
-        routes[key] = _build_failure_entry(kind, prev, now, call_start, reset_at, classes)
-        if quota_pool and _canonical_kind(kind) in POOL_LIMIT_CLASSES:
+        if quota_pool and failure_uses_pool(kind, classes):
             prior_pool = pools.get(quota_pool, {})
+            if call_start_time is not None and float(prior_pool.get("last_success_start") or 0) > call_start:
+                return
             pool_entry = _build_failure_entry(_canonical_kind(kind), prior_pool, now, call_start, reset_at, classes)
             tripped_by = prior_pool.get("tripped_by") if pool_entry["until"] == prior_pool.get("until") else key
             pools[quota_pool] = {**pool_entry, "tripped_by": tripped_by or key}
+        routes[key] = _build_failure_entry(kind, prev, now, call_start, reset_at, classes)
         _save_unlocked(path, data)
 
 

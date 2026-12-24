@@ -198,6 +198,7 @@
       "routes": [
         {
           "route_id": "antigravity:gemini",
+          "primary": true,
           "model_family": "gemini",
           "model_vendor": "google",
           "quota_pool": "pool_antigravity_default",

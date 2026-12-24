@@ -163,9 +163,18 @@ def advisor_limit_class(text: Optional[str]) -> Optional[str]:
     return None
 
 
+_RESET_TOKEN = re.compile(
+    r"^(?P<token>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{13}|\d{10}(?:\.\d+)?)(?=$|[\s.,;\)\]\"])", re.IGNORECASE,
+)
+
+
 def _parse_reset_at(value: str) -> Optional[float]:
     """Parse an explicit epoch or ISO-8601 reset (naive timestamps are UTC)."""
-    value = value.strip().removesuffix(".")
+    match = _RESET_TOKEN.match(value.strip())
+    if not match:
+        return None
+    value = match["token"].upper()
     try:
         if re.fullmatch(r"\d{10}(?:\.\d+)?", value):
             return float(value)
@@ -210,10 +219,12 @@ def scan_advisor_limit(returncode: int, stderr: str, output: str, patterns: Opti
             markers = rule.get("contains") or ()
             if not isinstance(markers, (list, tuple)):
                 continue
-            if not any(m.lower() in line for line in lowered for m in markers if isinstance(m, str) and m):
+            if not any((re.search(r"\b429\b", line) if m == "429" else m.lower() in line)
+                       for line in lowered for m in markers if isinstance(m, str) and m):
                 continue
             reset_at = None
-            regex = rule.get("reset_at_regex")
+            default_reset = r'(?:resets|try again)\s+(?:(?:at|on)\s+)?([^\r\n"]+)' if kind != "rate_limit" else None
+            regex = rule.get("reset_at_regex", default_reset)
             if isinstance(regex, str):
                 try:
                     for match in re.finditer(regex, "\n".join(lines), re.IGNORECASE):
@@ -253,7 +264,7 @@ def classify_advisor_response(text: Optional[str]) -> str:
     if advisor_limit_class(s):
         return "limit"
     if "triad circuit" in tag:
-        return "limit" if any(k in tag for k in ("cooldown", "limit", "open")) else "error"
+        return "error"  # Untyped breaker notices do not imply a quota failure.
     if "timed out" in tag:
         return "timeout"
     return "error" if _is_error_tag(tag) else "ok"
