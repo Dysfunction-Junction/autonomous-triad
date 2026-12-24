@@ -1,6 +1,6 @@
 # Tag: `protocol-contract`
 
-[← index](../REPO_TAGS.md) · 17 files
+[← index](../REPO_TAGS.md) · 18 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -13,6 +13,7 @@
 | `scripts/repo-tags.mjs` | `docs/TAG_VOCABULARY.md`<br>`docs/REPO_TAGS.md`<br>`.github/workflows/ci.yml` | `how is the tag index generated`<br>`what does the audit reject`<br>`why is a link reported missing` |
 | `triad/__init__.py` | `triad/triad_engine.py`<br>`pyproject.toml` | `what version is the package`<br>`what does importing triad expose` |
 | `triad/cli/mesh.py` | `triad/server.py`<br>`AGENTS.md` | `how do I check mesh health`<br>`which MCP servers are coordinated` |
+| `triad/diff_paths.py` | `triad/verdicts.py`<br>`triad/egress.py` | `how are quoted git diff paths decoded`<br>`what happens to a diff header that cannot be parsed` |
 | `triad/egress.py` | `triad/advisor_manager.py`<br>`triad/nous_bridge.py` | `what is stripped before a cloud call`<br>`which secrets never leave the machine`<br>`what does the redaction cover` |
 | `triad/notifier.py` | `triad/cli/gate.py`<br>`triad/triad_engine.py` | `how does a phone get notified`<br>`what payload does the device receive` |
 | `triad/procutil.py` | `triad/advisor_manager.py`<br>`triad/server.py` | `how is a subprocess timed out`<br>`how is a port probed`<br>`what happens when a binary is missing` |

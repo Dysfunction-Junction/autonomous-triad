@@ -9,6 +9,11 @@ import os
 import re
 from pathlib import Path
 
+try:
+    from triad.diff_paths import parse_diff_git_header, unquote_git_path
+except ImportError:
+    from diff_paths import parse_diff_git_header, unquote_git_path  # type: ignore
+
 DEFAULT_IGNORES = ("eval/", "*.jsonl", "*.db", "*.sqlite*", ".env*", "secrets/")
 _REDACTED = "[REDACTED]"
 
@@ -42,18 +47,21 @@ def ignored_path(path, patterns):
 def _is_ignored_git_block(block, patterns):
     if not block.startswith("diff --git "):
         return False
-    paths = re.findall(r"^(?:--- |\+\+\+ |rename from |rename to )(.+)$", block, re.MULTILINE)
-    header = block.splitlines()[0][len("diff --git ") :]
-    if '"' in header:
-        return True
-    paths.extend(header.split())
+    header = block.splitlines()[0]
+    parsed = parse_diff_git_header(header)
+    if parsed is None:
+        return True  # Unknown path: do not send it. The coverage manifest reports it as omitted.
+    raw_paths = re.findall(r"^(?:--- |\+\+\+ |rename from |rename to )(.+)$", block, re.MULTILINE)
+    paths = [unquote_git_path(path.split("\t", 1)[0].strip()) for path in raw_paths]
+    paths.extend(parsed)
+    paths.extend(token for path in (header[len("diff --git ") :], *parsed) for token in path.split())
     return any(ignored_path(path, patterns) for path in paths)
 
 
 def _is_ignored_unified_section(section, patterns):
     if not section.startswith("--- "):
         return False
-    paths = [line[4:].split("\t", 1)[0] for line in section.splitlines()[:2]]
+    paths = [unquote_git_path(line[4:].split("\t", 1)[0].strip()) for line in section.splitlines()[:2]]
     return any(ignored_path(path, patterns) for path in paths)
 
 
