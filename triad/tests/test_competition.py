@@ -303,6 +303,88 @@ class TestCompetitionMode(unittest.TestCase):
                 self.assertIn("Use option A", res)
                 self.assertEqual(q.call_args.args[0], "nous")
 
+    def test_advisor_skill_diff_file_does_not_read_nontty_stdin(self):
+        import importlib.util
+        import tempfile
+        from unittest.mock import MagicMock, patch
+
+        advisor_path = REPO_ROOT / "skills" / "claude-advisor" / "advisor.py"
+        spec = importlib.util.spec_from_file_location("advisor_nontty", str(advisor_path))
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        advisor_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(advisor_mod)
+
+        fake_stdin = MagicMock()
+        fake_stdin.isatty.return_value = False
+        fake_stdin.read.side_effect = AssertionError("must not read stdin when --diff-file is supplied")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            diff_file = Path(tmpdir) / "sample.diff"
+            diff_file.write_text("diff --git a/x.py b/x.py\n+x = 1\n", encoding="utf-8")
+
+            # 1. --diff-file without positional prompt must not block on non-TTY stdin
+            with patch.object(advisor_mod.sys, "argv", ["advisor.py", "--mode", "review_diff", "--diff-file", str(diff_file), "--engine", "mock"]), \
+                 patch.object(advisor_mod.sys, "stdin", fake_stdin), \
+                 patch.object(advisor_mod, "query_advisor", return_value="VERDICT: APPROVED") as mock_query, \
+                 patch("builtins.print"):
+                advisor_mod.main()
+
+            fake_stdin.read.assert_not_called()
+            mock_query.assert_called_once()
+            self.assertEqual(mock_query.call_args.args[0], "")
+            self.assertIn("+x = 1", mock_query.call_args.kwargs["diff"])
+
+            # 2. Explicit positional prompt alongside --diff-file preserves both
+            with patch.object(advisor_mod.sys, "argv", ["advisor.py", "Focus on locks", "--mode", "review_diff", "--diff-file", str(diff_file), "--engine", "mock"]), \
+                 patch.object(advisor_mod.sys, "stdin", fake_stdin), \
+                 patch.object(advisor_mod, "query_advisor", return_value="VERDICT: APPROVED") as mock_query, \
+                 patch("builtins.print"):
+                advisor_mod.main()
+
+            fake_stdin.read.assert_not_called()
+            self.assertEqual(mock_query.call_args.args[0], "Focus on locks")
+            self.assertIn("+x = 1", mock_query.call_args.kwargs["diff"])
+
+            # 3. Empty --diff-file must exit 1 without reading stdin or invoking any advisor
+            empty_diff = Path(tmpdir) / "empty.diff"
+            empty_diff.write_text("", encoding="utf-8")
+            with patch.object(advisor_mod.sys, "argv", ["advisor.py", "--mode", "review_diff", "--diff-file", str(empty_diff), "--engine", "mock"]), \
+                 patch.object(advisor_mod.sys, "stdin", fake_stdin), \
+                 patch.object(advisor_mod, "query_advisor", return_value="SHOULD NOT RUN") as mock_empty_query, \
+                 patch("builtins.print"):
+                with self.assertRaises(SystemExit) as cm:
+                    advisor_mod.main()
+            self.assertEqual(cm.exception.code, 1)
+            fake_stdin.read.assert_not_called()
+            mock_empty_query.assert_not_called()
+
+        # 4. Piped prompt on stdin without --diff-file still works
+        piped_prompt_stdin = MagicMock()
+        piped_prompt_stdin.isatty.return_value = False
+        piped_prompt_stdin.read.return_value = "Review architecture\n"
+        with patch.object(advisor_mod.sys, "argv", ["advisor.py", "--mode", "architect", "--engine", "mock"]), \
+             patch.object(advisor_mod.sys, "stdin", piped_prompt_stdin), \
+             patch.object(advisor_mod, "query_advisor", return_value="OK") as mock_piped_query, \
+             patch("builtins.print"):
+            advisor_mod.main()
+        piped_prompt_stdin.read.assert_called_once()
+        self.assertEqual(mock_piped_query.call_args.args[0], "Review architecture")
+        self.assertEqual(mock_piped_query.call_args.kwargs["diff"], "")
+
+        # 5. --diff-file - consumes stdin exactly once as diff
+        piped_diff_stdin = MagicMock()
+        piped_diff_stdin.isatty.return_value = False
+        piped_diff_stdin.read.return_value = "diff --git a/y.py b/y.py\n+y = 2\n"
+        with patch.object(advisor_mod.sys, "argv", ["advisor.py", "--mode", "review_diff", "--diff-file", "-", "--engine", "mock"]), \
+             patch.object(advisor_mod.sys, "stdin", piped_diff_stdin), \
+             patch.object(advisor_mod, "query_advisor", return_value="VERDICT: APPROVED") as mock_dash_query, \
+             patch("builtins.print"):
+            advisor_mod.main()
+        piped_diff_stdin.read.assert_called_once()
+        self.assertEqual(mock_dash_query.call_args.args[0], "")
+        self.assertIn("+y = 2", mock_dash_query.call_args.kwargs["diff"])
+
 
 if __name__ == "__main__":
     unittest.main()
