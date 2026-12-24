@@ -84,8 +84,9 @@ Advisors are declared in [`triad/advisors.json`](triad/advisors.json) (schema v2
   - `TRIAD_HERMES_PATH`
   - `TRIAD_LLAMA_SERVER_PATH`
   - `TRIAD_OLLAMA_PATH`
-- **Display names are labels only.** No invocation passes a model flag, so each CLI runs its own default model.
+- **Display names are labels only.** Native routes use the CLI default unless configured otherwise. Alternate routes require an explicit model and model flag.
 - **Local changes.** To change advisors without editing the tracked file, add an `advisors.local.json` to `$TRIAD_STATE_DIR` (default `~/.triad`), `~/.agents/triad/`, or `~/.agents/`. Triad merges every one it finds. `TRIAD_NO_OVERLAY=1` ignores them.
+- **Alternate Claude hosts.** `auto` tries eligible hosts for the selected model family before switching families. A host name or `host:family` route ID selects one route; Python callers can use `requested_family` with `auto` to pin the family before fallback. The tracked `antigravity:claude` route is disabled. To opt in, use a local overlay entry under `advisors[name=antigravity].routes` with `route_id: "antigravity:claude"`, the verified `model` and `model_flag`, and a redacted `quota_pool` ID. Use the same ID for routes sharing a quota. Verify headless model selection, no tools or MCP, subscription-only billing, and permission for automation before setting `enabled`, `zero_payg_verified`, and `tos_automation_verified` to `true`. Alternate routes always strip global, host, and route denylisted environment variables, even if a native host override is set.
 
 ## Cost controls
 
@@ -174,12 +175,12 @@ Advisors are declared in [`triad/advisors.json`](triad/advisors.json) (schema v2
 ## Reliability
 
 - **Circuit breaker** (`triad/circuit.py`).
-  - A rate-limit failure trips the breaker immediately, with a 30-minute cooldown.
+  - Rate limits trip the route immediately for 5 minutes. Session and weekly limits trip the route and all routes sharing its quota pool for 30 minutes and 6 hours respectively, unless the host reports a future reset (capped at 7 days).
   - Errors, timeouts, and empty replies trip it on the second failure, with cooldowns of 45, 90, and 45 seconds.
-  - Repeated trips back off by up to ×8.
-  - State is kept in `$TRIAD_STATE_DIR/circuit_state.json`.
+  - Repeated transient failures back off by up to ×8. Shorter cooldowns cannot shorten an open breaker.
+  - State is kept in `$TRIAD_STATE_DIR/circuit_state.json`; legacy entries are migrated on read and persisted on the next mutation.
   - `triad doctor --reset-circuits` clears it, and `TRIAD_CIRCUIT=0` disables it.
-- **Limit detection.** Triad scans the first five non-empty lines of stdout and stderr for "session limit", "rate limit", "usage limit", or "weekly limit".
+- **Limit detection.** On a nonzero exit or explicit host error envelope, Triad scans up to 20 lines per output stream using host-specific rules. Successful review prose does not trip a quota breaker.
 - **Readiness.** An advisor is skipped if its readiness port is closed or its binary can't be found. The probes run in parallel with a 1.5-second deadline.
 - **Session cap.** At most two advisor sessions run at once.
 - **Response cache.**

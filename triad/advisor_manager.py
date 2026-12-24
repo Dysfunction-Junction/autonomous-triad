@@ -32,6 +32,7 @@ try:
     from triad.procutil import (
         kill_process_tree, is_failed_advisor_response, classify_advisor_response,
         is_port_open, strip_diff_bloat, is_approved_verdict,
+        AdvisorResponse, advisor_limit_class, explicit_host_error, scan_advisor_limit,
     )
     from triad.paths import (
         expand_path, PORT_OLLAMA, get_connector_path,
@@ -40,13 +41,14 @@ try:
     )
     from triad.circuit import (
         is_circuit_open, circuit_remaining, circuit_reason,
-        record_success, record_failure,
+        record_success, record_failure, is_pool_open, default_quota_pool, POOL_LIMIT_CLASSES,
     )
-    from triad.guard import check_advisor_zero_payg, strip_metered_env
+    from triad.guard import check_advisor_zero_payg, strip_metered_env, get_advisor_vendor
 except ImportError:  # flat install (~/.agents/triad) without the package prefix
     from procutil import (
         kill_process_tree, is_failed_advisor_response, classify_advisor_response,
         is_port_open, strip_diff_bloat, is_approved_verdict,
+        AdvisorResponse, advisor_limit_class, explicit_host_error, scan_advisor_limit,
     )
     from paths import (
         expand_path, PORT_OLLAMA, get_connector_path,
@@ -55,9 +57,9 @@ except ImportError:  # flat install (~/.agents/triad) without the package prefix
     )
     from circuit import (
         is_circuit_open, circuit_remaining, circuit_reason,
-        record_success, record_failure,
+        record_success, record_failure, is_pool_open, default_quota_pool, POOL_LIMIT_CLASSES,
     )
-    from guard import check_advisor_zero_payg, strip_metered_env
+    from guard import check_advisor_zero_payg, strip_metered_env, get_advisor_vendor
 
 # Ensure UTF-8 console output
 if hasattr(sys.stdout, "reconfigure"):
@@ -81,8 +83,8 @@ _LEGACY_CALL_LOGS = (
     Path.home() / _AGENTS_DIRNAME / "triad" / "logs" / _ADVISOR_CALLS_FILENAME,
 )
 
-LIMIT_MARKERS = ("session limit", "rate limit", "usage limit", "weekly limit")
 TEST_ROLES = frozenset({"test", "mock"})
+_ROUTE_FIELDS = ("route_id", "host", "host_vendor", "model_vendor", "model_family", "quota_pool")
 
 _STRENGTH_WARNED: set = set()
 
@@ -206,6 +208,9 @@ def _apply_role_override(advisor: Dict[str, Any], role: Optional[str]) -> Dict[s
 
 def effective_advisor(advisor: Dict[str, Any], role: Optional[str] = None) -> Dict[str, Any]:
     """Apply ``backend_overrides[local_backend()]`` and optional ``role_overrides[role]``."""
+    if advisor.get("_alternate_route"):
+        # Host overrides may redirect the invocation back to its native model.
+        return advisor
     overrides = advisor.get("backend_overrides")
     if not isinstance(overrides, dict):
         overrides = {}
@@ -223,6 +228,7 @@ def effective_advisor(advisor: Dict[str, Any], role: Optional[str] = None) -> Di
     }
     merged.update(block)
     merged["name"] = advisor.get("name")
+    merged["deny_env"] = _merge_deny_env(advisor.get("deny_env"), block.get("deny_env"))
     return _apply_role_override(merged, role)
 
 
@@ -281,7 +287,7 @@ def _record_circuit_outcome(advisor: Dict[str, Any], text: str, track_circuit: b
         return
     if is_test_advisor(advisor):
         return
-    name = str(advisor.get("name") or "")
+    name = str(advisor.get("route_id") or advisor.get("name") or "")
     if not name:
         return
     try:
@@ -289,7 +295,11 @@ def _record_circuit_outcome(advisor: Dict[str, Any], text: str, track_circuit: b
         if kind == "ok":
             record_success(name, track_circuit=True, call_start_time=call_start_time)
         elif kind in ("limit", "error", "empty", "timeout"):
-            record_failure(name, kind, track_circuit=True, call_start_time=call_start_time)
+            record_failure(
+                name, advisor_limit_class(text) or kind, track_circuit=True, call_start_time=call_start_time,
+                quota_pool=advisor.get("quota_pool"), reset_at=getattr(text, "reset_at", None),
+                classes=advisor.get("_cooldown_classes"),
+            )
     except Exception:
         pass
 
@@ -438,6 +448,10 @@ def _advisor_call_meta(
         "billing": advisor.get("billing") or "",
         "repo": _resolve_repo_name(worktree_dir),
     }
+    if advisor.get("route_id"):
+        meta.update({key: advisor.get(key) for key in _ROUTE_FIELDS})
+        meta.update(limit_class=None, failover_tier=advisor.get("_failover_tier", "primary"),
+                    skipped_pools=advisor.get("_skipped_pools", []))
     model = advisor.get("_routed_model") or advisor.get("model")
     if model:
         meta["model"] = model
@@ -489,6 +503,9 @@ def _build_telemetry_record(
         val = merged_meta.get(key)
         if val is not None and val != "":
             record[key] = val
+    for key in (*_ROUTE_FIELDS, "limit_class", "failover_tier", "skipped_pools"):
+        if key in merged_meta:
+            record[key] = merged_meta[key]
     return record
 
 
@@ -644,10 +661,120 @@ def _merge_existing_advisor(base: Dict[str, Any], adv: Dict[str, Any]) -> Dict[s
             merged["deny_env"] = _merge_deny_env(base.get("deny_env"), value)
         elif key == "role_overrides":
             merged["role_overrides"] = _merge_role_overrides(base.get("role_overrides"), value)
+        elif key == "routes":
+            merged["routes"] = _merge_routes(base, value)
         else:
             merged[key] = value
     merged["name"] = base.get("name")
     return merged
+
+
+def _route_rows(advisor: dict) -> List[dict]:
+    rows = advisor.get("routes")
+    if isinstance(rows, list):
+        return [route for route in rows if isinstance(route, dict)]
+    name = _adv_name(advisor)
+    family = str(advisor.get("model_family") or name).lower()
+    return [{"route_id": advisor.get("route_id") or f"{name}:{family}", "model_family": family}]
+
+
+def _merge_routes(base: dict, overlay: Any) -> List[dict]:
+    rows = {row["route_id"]: row for row in _route_rows(base) if isinstance(row.get("route_id"), str)}
+    for row in overlay if isinstance(overlay, list) else []:
+        if isinstance(row, dict) and isinstance(route_id := row.get("route_id"), str):
+            merged = _merge_existing_advisor(rows.get(route_id, {}), row)
+            merged.pop("name", None)
+            rows[route_id] = merged
+    return list(rows.values())
+
+
+def _normalize_host(host: dict) -> None:
+    name = _adv_name(host)
+    vendor = host.get("vendor") or ""
+    family = _native_family(host)
+    host.setdefault("host", name)
+    host.setdefault("host_vendor", vendor)
+    host.setdefault("model_vendor", vendor)
+    host.setdefault("model_family", family)
+    host.setdefault("quota_pool", default_quota_pool(name))
+    if "routes" not in host:
+        host["routes"] = [{
+            "route_id": f"{name}:{family}", "host": host["host"], "host_vendor": host["host_vendor"],
+            "model_vendor": host["model_vendor"], "model_family": family, "quota_pool": host["quota_pool"],
+        }]
+
+
+def _native_family(host: dict) -> str:
+    if host.get("model_family"):
+        return str(host["model_family"]).lower()
+    # Schema v4 permits a multi-model host to declare the native family only on
+    # its route. Infer it only when exactly one route matches the host vendor.
+    vendor = host.get("host_vendor") or host.get("vendor")
+    matches = [row["model_family"] for row in _route_rows(host)
+               if vendor and row.get("model_vendor") == vendor and isinstance(row.get("model_family"), str)]
+    return matches[0].lower() if len(matches) == 1 else _adv_name(host)
+
+
+def expand_advisor_routes(advisors: List[dict]) -> List[dict]:
+    """Expand hosts without allowing route priority to establish a primary host."""
+    primaries = {"claude": "claude"}
+    native_hosts: Dict[str, set[str]] = {}
+    for host in advisors:
+        name = _adv_name(host)
+        if not host.get("route_id"):
+            native_hosts.setdefault(_native_family(host), set()).add(name)
+    for family, names in native_hosts.items():
+        if family in names:
+            primaries.setdefault(family, family)
+        elif len(names) == 1:
+            primaries.setdefault(family, next(iter(names)))
+
+    routes: Dict[str, dict] = {}
+    for advisor in advisors:
+        name = _adv_name(advisor)
+        if not name:
+            continue
+        native_family = _native_family(advisor)
+        for row in _route_rows(advisor):
+            route_id = row.get("route_id")
+            family = str(row.get("model_family") or native_family).lower()
+            if route_id != f"{name}:{family}" or route_id in routes:
+                continue
+            flat = bool(advisor.get("route_id")) and "routes" not in advisor
+            native = advisor.get("_native_route", family == native_family) if flat else family == native_family
+            alternate = (advisor.get("_alternate_route", name != primaries.get(family, name)) if flat
+                         else name != primaries.get(family))
+            route = _merge_existing_advisor({k: v for k, v in advisor.items() if k != "routes"}, row)
+            model_vendor = row.get("model_vendor") or (get_advisor_vendor(advisor) if native or flat else "")
+            route.update(
+                host=advisor.get("host") or name,
+                host_vendor=advisor.get("host_vendor") or advisor.get("vendor") or "",
+                model_vendor=model_vendor,
+                model_family=family,
+                quota_pool=row.get("quota_pool") or (advisor.get("quota_pool") if native or flat else None)
+                or (default_quota_pool(name) if not alternate else None),
+                enabled=bool(advisor.get("enabled", True) and row.get("enabled", native)),
+                _native_route=native,
+                _alternate_route=alternate,
+            )
+            if alternate:
+                for field in ("zero_payg_verified", "tos_automation_verified", "model", "model_flag"):
+                    route[field] = (advisor if flat else row).get(field)
+                route["model_vendor"] = (advisor if flat else row).get("model_vendor")
+                # Never inherit a native lane's model selection on an alternate.
+                route.pop("lanes", None)
+            patterns = advisor.get("_limit_patterns_table") or {}
+            ref = route.get("limit_patterns_ref") or route["host"]
+            profile = patterns.get(ref) or patterns.get("default") or advisor.get("_limit_patterns")
+            route["_limit_patterns"] = profile if isinstance(profile, dict) else None
+            routes[route_id] = route
+    return list(routes.values())
+
+
+def advisor_circuit_args(advisor: dict) -> tuple:
+    if advisor.get("route_id"):
+        return (advisor["route_id"], advisor.get("quota_pool"))
+    return (str(advisor.get("name") or "unknown"),)
 
 
 def _merge_overlay_entries(data: Dict[str, Any], o_data: Any, alias_to_canon: Dict[str, str], index_by_canon: Dict[str, int]) -> None:
@@ -720,10 +847,6 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
         raise ValueError(f"Invalid advisor configuration JSON in {path}: expected root object")
     data["advisors"] = _adv_list(data)
 
-    if not use_overlay:
-        _CONFIG_CACHE[cache_key] = copy.deepcopy(data)
-        return data
-
     alias_to_canon, index_by_canon = _index_base_advisors(data["advisors"])
 
     for o in dict.fromkeys(c.resolve() for c in overlay_candidates if c.exists()):
@@ -734,6 +857,9 @@ def load_config(config_path: Optional[Union[str, Path]] = None, include_overlay:
         except (OSError, ValueError):
             continue
         _merge_overlay_entries(data, o_data, alias_to_canon, index_by_canon)
+    for host in data["advisors"]:
+        if _adv_name(host):
+            _normalize_host(host)
     _CONFIG_CACHE[cache_key] = copy.deepcopy(data)
     return data
 
@@ -759,12 +885,17 @@ def get_advisors(
     rubber-stamp a gate with ``VERDICT: APPROVED`` from the mock engine.
     """
     data = load_config(config_path)
-    advisors = data.get("advisors", [])
+    advisors = [
+        {**host,
+         "_limit_patterns_table": data["limit_patterns"] if isinstance(data.get("limit_patterns"), dict) else {},
+         "_cooldown_classes": data["cooldown_classes"] if isinstance(data.get("cooldown_classes"), dict) else {}}
+        for host in data["advisors"] if _adv_name(host)
+    ]
     if enabled_only:
         advisors = [adv for adv in advisors if adv.get("enabled", True)]
     if production_only:
         advisors = [adv for adv in advisors if not is_test_advisor(adv) and not is_interactive_advisor(adv)]
-    return sorted(advisors, key=lambda x: x.get("priority", 999))
+    return sorted(advisors, key=_safe_priority)
 
 
 def get_active_advisor(name: Optional[str] = None, config_path: Optional[Union[str, Path]] = None) -> Optional[Dict[str, Any]]:
@@ -772,21 +903,24 @@ def get_active_advisor(name: Optional[str] = None, config_path: Optional[Union[s
     Retrieve advisor configuration by name (case-insensitive).
     If name is None or 'auto', returns the highest priority active advisor available.
     """
-    advisors = get_advisors(config_path=config_path, enabled_only=True)
+    advisors = expand_advisor_routes(get_advisors(config_path=config_path))
+    advisors = [route for route in advisors if route.get("enabled")]
     if not advisors:
         return None
 
     if name and name.lower() not in ("auto", "none"):
         target = "claude" if name.lower() == "bare_single" else name.lower()
+        if ":" in target:
+            return next((adv for adv in advisors if adv["route_id"] == target), None)
         for adv in advisors:
             canon = str(adv.get("name") or "").lower()
             aliases = [str(alias).lower() for alias in (adv.get("aliases") or [])]
-            if target == canon or target in aliases:
+            if adv.get("_native_route") and (target == canon or target in aliases):
                 return adv
         return None
 
     # 'auto' or None: return highest-priority enabled advisor
-    return advisors[0]
+    return next((adv for adv in advisors if adv.get("_native_route")), None)
 
 
 def _resolve_one(candidate: str) -> Optional[str]:
@@ -931,6 +1065,8 @@ def _execute_openai_http_advisor(
     diff: Optional[str],
     mode: str,
     timeout: int,
+    *,
+    call_meta: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Query llama-server over /v1/chat/completions. Loopback only, no system proxy."""
     allowed, guard_err, _ = check_advisor_zero_payg(advisor)
@@ -944,7 +1080,7 @@ def _execute_openai_http_advisor(
         max_tokens = int(advisor.get("max_tokens") or 1024)
     except (TypeError, ValueError):
         max_tokens = 1024
-    meta = _advisor_call_meta(advisor)
+    meta = call_meta if call_meta is not None else _advisor_call_meta(advisor)
     try:
         url = llama_cpp_url() + "/v1/chat/completions"
     except ValueError as exc:
@@ -972,7 +1108,7 @@ def _execute_openai_http_advisor(
         text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
         call_meta = {**meta, **usage, "output_chars": len(text)}
         record_advisor_call(advisor_name, mode, time.monotonic() - started, "ok" if text else "empty", len(full_prompt), call_meta=call_meta)
-        return text
+        return AdvisorResponse(text, "ok" if text else "empty")
     except TimeoutError:
         record_advisor_call(advisor_name, mode, time.monotonic() - started, "timeout", len(full_prompt), call_meta=meta)
         return f"[Error: {display_name} timed out after {timeout}s]"
@@ -1112,10 +1248,10 @@ def _read_advisor_output(output_mode: str, temp_out_path: Optional[str], stdout:
     if output_mode == "file" and temp_out_path and os.path.exists(temp_out_path):
         try:
             with open(temp_out_path, "r", encoding="utf-8", errors="replace") as f:
-                output = f.read().strip()
+                output = f.read()
         except Exception:
             output = ""
-    return output or stdout.strip()
+    return output if output.strip() else stdout
 
 
 def _strip_codex_envelope(output: str) -> str:
@@ -1157,16 +1293,21 @@ def _format_nonzero_advisor_exit(
     full_prompt: str,
     started: float,
     call_meta: Optional[Dict[str, Any]] = None,
+    *,
+    limit_patterns: Optional[dict] = None,
+    host_error: bool = False,
+    stdout: str = "",
 ) -> str:
-    err_msg = stderr.strip() or output
-    err_lines = [l.strip().lower() for l in stderr.splitlines() if l.strip()][:5]
-    out_lines = [l.strip().lower() for l in output.splitlines() if l.strip()][:5]
-    is_limit = any(any(marker in line for marker in LIMIT_MARKERS) for line in err_lines + out_lines)
-    if is_limit:
-        record_advisor_call(advisor_name, mode, time.monotonic() - started, "limit", len(full_prompt), call_meta=call_meta)
-        return f"[{display_name} Session Limit]: {output or err_msg}"
+    err_msg = stderr.strip() or output.strip() or stdout.strip()
+    limit_class, reset_at = scan_advisor_limit(returncode, stderr, output, limit_patterns, host_error=host_error, stdout=stdout)
+    if limit_class:
+        record_advisor_call(advisor_name, mode, time.monotonic() - started, "limit", len(full_prompt),
+                            call_meta=call_meta, limit_class=limit_class)
+        label = limit_class.replace("_", " ").title()
+        return AdvisorResponse(f"[{display_name} {label}]: {err_msg}", "limit", limit_class, reset_at)
     record_advisor_call(advisor_name, mode, time.monotonic() - started, "error", len(full_prompt), call_meta=call_meta)
-    return f"[Error from {display_name} (exit code {returncode})]: {err_msg}"
+    reason = "host error envelope" if returncode == 0 else f"exit code {returncode}"
+    return AdvisorResponse(f"[Error from {display_name} ({reason})]: {err_msg}", "error")
 
 
 def _finalize_spawned_output(
@@ -1182,21 +1323,25 @@ def _finalize_spawned_output(
     full_prompt: str,
     started: float,
     call_meta: Optional[Dict[str, Any]],
+    limit_patterns: Optional[dict] = None,
 ) -> str:
     output = _read_advisor_output(output_mode, temp_out_path, stdout)
     usage = _extract_cli_reported_usage(output) or _extract_cli_reported_usage(stderr)
     final_meta = {**(call_meta or {}), **usage, "output_chars": len(output)}
-    if proc.returncode != 0:
+    host_error = proc.returncode == 0 and explicit_host_error(output, limit_patterns)
+    if proc.returncode != 0 or host_error:
         return _format_nonzero_advisor_exit(
-            proc.returncode, output, stderr, advisor_name, display_name, mode, full_prompt, started, call_meta=final_meta
+            proc.returncode, output, stderr, advisor_name, display_name, mode, full_prompt, started,
+            call_meta=final_meta, limit_patterns=limit_patterns, host_error=host_error,
+            stdout=stdout if stdout != output else "",
         )
-    output = _clean_advisor_output(advisor_name, output_mode, output)
+    output = _clean_advisor_output(advisor_name, output_mode, output.strip())
     final_meta["output_chars"] = len(output)
     status = "ok" if output else "empty"
     record_advisor_call(
         advisor_name, mode, time.monotonic() - started, status, len(full_prompt), call_meta=final_meta
     )
-    return output
+    return AdvisorResponse(output, status)
 
 
 def _spawn_and_wait_advisor(
@@ -1211,6 +1356,7 @@ def _spawn_and_wait_advisor(
     mode: str,
     timeout: int,
     call_meta: Optional[Dict[str, Any]] = None,
+    limit_patterns: Optional[dict] = None,
 ) -> str:
     started = time.monotonic()
     proc = None
@@ -1241,6 +1387,7 @@ def _spawn_and_wait_advisor(
             full_prompt=full_prompt,
             started=started,
             call_meta=call_meta,
+            limit_patterns=limit_patterns,
         )
     except subprocess.TimeoutExpired:
         if proc:
@@ -1279,8 +1426,10 @@ def _execute_single_advisor_raw(
     allowed, guard_err, _ = check_advisor_zero_payg(advisor)
     if not allowed:
         return f"[Error: {guard_err}]"
+    meta = _advisor_call_meta(advisor, task=task, role=role, worktree_dir=worktree_dir,
+                              parent_call_id=parent_call_id, attempt=attempt)
     if advisor.get("transport") == "openai_http":
-        return _execute_openai_http_advisor(advisor, prompt, context, diff, mode, timeout)
+        return _execute_openai_http_advisor(advisor, prompt, context, diff, mode, timeout, call_meta=meta)
     fallback_bin = advisor.get("fallback_binary")
     resolve_name = "ollama" if str(fallback_bin or "").lower() == "ollama" else advisor.get("name")
     bin_path = resolve_binary(advisor.get("binary_path", ""), fallback_bin, advisor_name=resolve_name)
@@ -1307,6 +1456,17 @@ def _execute_single_advisor_raw(
         )
         for f in advisor.get("execution_flags", [])
     ]
+    if advisor.get("model") and advisor.get("model_flag"):
+        flag = advisor["model_flag"]
+        if not isinstance(flag, str) or not re.fullmatch(r"--?[\w-]+", flag):
+            _unlink_if_exists(temp_out_path)
+            return "[Error: Invalid model flag]"
+        if flag in base_flags or any(f.startswith(flag + "=") for f in base_flags):
+            _unlink_if_exists(temp_out_path)
+            return "[Error: Route model flag already present in execution flags]"
+        # Insert before the delimiter (or trailing stdin operand), not after it.
+        insert_at = base_flags.index("--") if "--" in base_flags else len(base_flags) - int(base_flags[-1:] == ["-"])
+        base_flags[insert_at:insert_at] = [flag, advisor["model"]]
     resolved_bin = shutil.which(bin_path) or bin_path
     temp_prompt_path = _write_temp_prompt_file(full_prompt) if input_mode == "file" else None
 
@@ -1320,10 +1480,7 @@ def _execute_single_advisor_raw(
         env = _build_advisor_env(advisor, task)
         return _spawn_and_wait_advisor(
             cmd, env, input_mode, output_mode, full_prompt, temp_out_path, advisor_name, display_name, mode, timeout,
-            call_meta=_advisor_call_meta(
-                advisor, task=task, role=role, worktree_dir=worktree_dir,
-                parent_call_id=parent_call_id, attempt=attempt,
-            ),
+            call_meta=meta, limit_patterns=advisor.get("_limit_patterns"),
         )
     finally:
         _unlink_if_exists(temp_out_path)
@@ -1332,6 +1489,10 @@ def _execute_single_advisor_raw(
 
 class SessionSlotUnavailable(TimeoutError):
     """A live model session slot could not be acquired. This is not an advisor failure."""
+
+
+class RouteInCooldown(RuntimeError):
+    """The circuit opened after selection (possibly while waiting for a slot)."""
 
 
 class ModelSessionLimiter:
@@ -1486,6 +1647,8 @@ def _advisor_model_signature(advisor: Dict[str, Any]) -> str:
     return json.dumps(
         {
             "model": advisor.get("model") or "",
+            "model_flag": advisor.get("model_flag") or "",
+            "route_id": advisor.get("route_id") or "",
             "display_name": advisor.get("display_name") or "",
             "transport": advisor.get("transport") or "",
             "execution_flags": advisor.get("execution_flags") or [],
@@ -1556,6 +1719,8 @@ def _execute_single_advisor(
     *,
     task: Optional[str] = None,
     use_cache: bool = True,
+    role: Optional[str] = None,
+    respect_circuit: bool = False,
     parent_call_id: Optional[str] = None,
     attempt: Optional[int] = None,
 ) -> str:
@@ -1566,14 +1731,16 @@ def _execute_single_advisor(
         start_time = time.time()
         result = _execute_single_advisor_raw(
             advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout,
-            parent_call_id=parent_call_id, attempt=attempt,
+            parent_call_id=parent_call_id, attempt=attempt, role=role,
         )
     else:
+        if respect_circuit and is_circuit_open(*advisor_circuit_args(advisor)):
+            raise RouteInCooldown
         if use_cache:
             cache_key, cached = _lookup_cached_advisor_response(advisor, adv_name, mode, task, prompt, diff, context)
             if cached is not None:
                 hit_meta = {
-                    **_advisor_call_meta(advisor, task=task, parent_call_id=parent_call_id, attempt=attempt),
+                    **_advisor_call_meta(advisor, task=task, role=role, parent_call_id=parent_call_id, attempt=attempt),
                     "cache_hit": True,
                     "input_tokens": 0,
                     "output_tokens": 0,
@@ -1581,24 +1748,23 @@ def _execute_single_advisor(
                     "output_chars": len(cached),
                 }
                 record_advisor_call(adv_name, mode, 0.0, "ok", len(prompt or ""), call_meta=hit_meta)
-                return cached
+                return AdvisorResponse(cached, "ok")
         try:
             slot_budget = (2 * float(timeout)) + 30.0
         except (TypeError, ValueError):
             slot_budget = 270.0
         try:
             with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=slot_budget):
+                if respect_circuit and is_circuit_open(*advisor_circuit_args(advisor)):
+                    raise RouteInCooldown
                 start_time = time.time()
                 result = _execute_single_advisor_raw(
                     advisor, prompt, context=context, diff=diff, mode=mode, task=task, timeout=timeout,
-                    parent_call_id=parent_call_id, attempt=attempt,
+                    parent_call_id=parent_call_id, attempt=attempt, role=role,
                 )
+                _record_circuit_outcome(advisor, result, track_circuit=track_circuit, call_start_time=start_time)
         except SessionSlotUnavailable as exc:
             return f"[Error: session slot unavailable: {exc}]"
-    try:
-        _record_circuit_outcome(advisor, result, track_circuit=track_circuit, call_start_time=start_time)
-    except Exception:
-        pass
     if not _is_test:
         _store_cached_advisor_response(cache_key, result, adv_name, mode)
     return result
@@ -1607,26 +1773,23 @@ def _execute_single_advisor(
 def _probe_candidates_readiness(advisors: List[Dict[str, Any]]) -> Dict[str, Tuple[bool, str]]:
     candidates = [
         adv for adv in advisors
-        if dispatch_allowed(adv) and not is_circuit_open(str(adv.get("name") or "unknown"))
+        if dispatch_allowed(adv) and not is_circuit_open(*advisor_circuit_args(adv))
     ]
     ready_map: Dict[str, Tuple[bool, str]] = {}
-    if len(candidates) > 1:
+    if candidates:
         from concurrent.futures import ThreadPoolExecutor
         pool = ThreadPoolExecutor(max_workers=min(len(candidates), 6))
         try:
-            futs = {str(a.get("name") or "unknown"): pool.submit(advisor_is_ready, a) for a in candidates}
+            futs = {advisor_circuit_args(a)[0]: pool.submit(advisor_is_ready, a) for a in candidates}
             deadline = time.monotonic() + 1.5
             for cname, fut in futs.items():
-                rem = max(0.05, deadline - time.monotonic())
+                rem = max(0.0, deadline - time.monotonic())
                 try:
                     ready_map[cname] = fut.result(timeout=rem)
                 except Exception as exc:
                     ready_map[cname] = (False, f"readiness probe error: {exc}")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-    elif len(candidates) == 1:
-        cname = str(candidates[0].get("name") or "unknown")
-        ready_map[cname] = advisor_is_ready(candidates[0])
     return ready_map
 
 
@@ -1638,9 +1801,10 @@ def _effective_adv_timeout(advisor: Dict[str, Any], timeout: int) -> int:
 
 
 def _preflight_auto_advisor(
-    adv: Dict[str, Any], ready_map: Dict[str, Tuple[bool, str]], skipped: List[str]
+    adv: Dict[str, Any], ready_map: Dict[str, Tuple[bool, str]], skipped: List[str], skipped_pools: Dict[str, None],
 ) -> bool:
-    name = str(adv.get("name") or "unknown")
+    keys = advisor_circuit_args(adv)
+    name = keys[0]
     if not dispatch_allowed(adv):
         skipped.append(f"{name}: dispatch disabled")
         print(f"[Triad] Skipping {name} (dispatch disabled)", file=sys.stderr)
@@ -1650,13 +1814,18 @@ def _preflight_auto_advisor(
         skipped.append(f"{name}: {guard_err}")
         print(f"[Triad Guard] Skipping {name} ({guard_err})", file=sys.stderr)
         return False
-    if is_circuit_open(name):
-        rem = int(circuit_remaining(name))
-        reason = circuit_reason(name) or "cooldown"
+    pool = adv.get("quota_pool")
+    pool_skipped = bool(pool and (pool in skipped_pools or is_pool_open(pool)))
+    if pool_skipped or is_circuit_open(*keys):
+        rem = int(circuit_remaining(*keys))
+        reason = circuit_reason(*keys) or "cooldown"
+        if pool_skipped:
+            skipped_pools[pool] = None
+            reason = f"pool {pool}: {reason}"
         skipped.append(f"{name}: circuit open ({reason}, {rem}s left)")
         print(f"[Triad Circuit] Skipping {name} (open: {reason}, {rem}s remaining)", file=sys.stderr)
         return False
-    ready, why = ready_map.get(name) or advisor_is_ready(adv)
+    ready, why = ready_map.get(name, (False, "not probed"))
     if not ready:
         skipped.append(f"{name}: {why}")
         print(f"[Triad Ready] Skipping {name} ({why})", file=sys.stderr)
@@ -1674,27 +1843,52 @@ def _run_auto_failover_advisors(
     timeout: int,
     track_circuit: bool,
     task: Optional[str],
+    *,
+    target_family: Optional[str] = None,
+    role: Optional[str] = None,
+    skipped_pools: Optional[Dict[str, None]] = None,
 ) -> Tuple[Optional[str], List[str], List[str]]:
     fail_notes: List[str] = []
     skipped: List[str] = []
+    if skipped_pools is None:
+        skipped_pools = {}
     parent_call_id = uuid.uuid4().hex[:12]
     attempt_idx = 0
     for adv in advisors:
-        if not _preflight_auto_advisor(adv, ready_map, skipped):
+        if not _preflight_auto_advisor(adv, ready_map, skipped, skipped_pools):
+            continue
+        keys = advisor_circuit_args(adv)
+        name = keys[0]
+        if target_family and adv.get("model_family") != target_family:
+            tier = "tier2_cross_family"
+        else:
+            tier = "primary" if attempt_idx == 0 else "tier1_same_family"
+        adv_timeout = _effective_adv_timeout(adv, timeout)
+        try:
+            res = _execute_single_advisor(
+                {**adv, "_failover_tier": tier, "_skipped_pools": list(skipped_pools)},
+                prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout,
+                track_circuit=track_circuit, task=task, parent_call_id=parent_call_id, attempt=attempt_idx + 1,
+                role=role, respect_circuit=True,
+            )
+        except RouteInCooldown:
+            if (pool := adv.get("quota_pool")) and is_pool_open(pool):
+                skipped_pools[pool] = None
+            skipped.append(f"{name}: circuit opened before dispatch ({circuit_reason(*keys)}, {int(circuit_remaining(*keys))}s left)")
             continue
         attempt_idx += 1
-        name = str(adv.get("name") or "unknown")
-        adv_timeout = _effective_adv_timeout(adv, timeout)
-        res = _execute_single_advisor(
-            adv, prompt, context=context, diff=diff, mode=mode, timeout=adv_timeout,
-            track_circuit=track_circuit, task=task, parent_call_id=parent_call_id, attempt=attempt_idx,
-        )
         if not is_failed_advisor_response(res):
             if fail_notes or skipped:
                 prior = "; ".join(fail_notes + skipped)
-                return f"[Advisor Auto-Failover: Preceding advisors failed ({prior}). Active Advisor: {adv.get('display_name')}]\n\n{res}", fail_notes, skipped
+                wrapped = f"[Advisor Auto-Failover: Preceding advisors failed ({prior}). Active Advisor: {adv.get('display_name') or name}]\n\n{res}"
+                return AdvisorResponse(wrapped, "ok"), fail_notes, skipped
             return res, fail_notes, skipped
-        fail_notes.append(f"{name}: {' '.join(res.split())[:60]}")
+        limit_class = advisor_limit_class(res)
+        if limit_class in POOL_LIMIT_CLASSES and (pool := adv.get("quota_pool")):
+            # Also suppress the pool if persistence is disabled or contended.
+            skipped_pools[pool] = None
+        detail = f"{limit_class}, {int(circuit_remaining(*keys))}s left" if limit_class else " ".join(res.split())[:60]
+        fail_notes.append(f"{name}: {detail}")
     return None, fail_notes, skipped
 
 
@@ -1708,22 +1902,44 @@ def _probe_or_report_open_circuits(
     mode: str,
     timeout: int,
     track_circuit: bool,
+    *,
+    task: Optional[str] = None,
+    role: Optional[str] = None,
+    target_family: Optional[str] = None,
+    skipped_pools: Optional[Dict[str, None]] = None,
 ) -> Optional[str]:
-    circuit_skipped = [adv for adv in advisors if is_circuit_open(str(adv.get("name") or "")) and advisor_is_ready(adv)[0]]
-    if not (circuit_skipped and not fail_notes):
+    if fail_notes:
         return None
-    earliest_adv = min(circuit_skipped, key=lambda a: circuit_remaining(str(a.get("name") or "")))
-    name = str(earliest_adv.get("name") or "")
+    circuit_skipped = sorted((adv for adv in advisors if is_circuit_open(*advisor_circuit_args(adv))),
+                             key=lambda adv: (circuit_remaining(*advisor_circuit_args(adv)), advisor_circuit_args(adv)[0]))
+    if not circuit_skipped:
+        return None
+    earliest_adv = circuit_skipped[0]
+    keys = advisor_circuit_args(earliest_adv)
     if force_probe:
-        print(f"[Triad Circuit Fallback] Force-probing {name} (earliest cooldown)...", file=sys.stderr)
-        res = _execute_single_advisor(earliest_adv, prompt, context=context, diff=diff, mode=mode, timeout=timeout, track_circuit=track_circuit)
+        earliest_adv = next((adv for adv in circuit_skipped if advisor_is_ready(adv)[0]), None)
+        if earliest_adv is None:
+            return None
+        keys = advisor_circuit_args(earliest_adv)
+        print(f"[Triad Circuit Fallback] Force-probing {keys[0]} (earliest cooldown)...", file=sys.stderr)
+        tier = "tier2_cross_family" if earliest_adv.get("model_family") != target_family else "primary"
+        res = _execute_single_advisor(
+            {**earliest_adv, "_failover_tier": tier, "_skipped_pools": list(skipped_pools or {})},
+            prompt, context=context, diff=diff, mode=mode, timeout=_effective_adv_timeout(earliest_adv, timeout),
+            track_circuit=track_circuit, task=task, role=role, parent_call_id=uuid.uuid4().hex[:12], attempt=1,
+        )
         if not is_failed_advisor_response(res):
             return f"[Advisor Circuit Fallback: Preceding advisors in cooldown. Active Advisor: {earliest_adv.get('display_name')}]\n\n{res}"
-        fail_notes.append(f"{name} (fallback): {' '.join(res.split())[:60]}")
+        fail_notes.append(f"{keys[0]} (fallback): {' '.join(res.split())[:60]}")
         return None
-    rem = int(circuit_remaining(name))
-    reason = circuit_reason(name) or "cooldown"
-    return f"[Error: All ready advisors are in cooldown ({earliest_adv.get('name')}: {reason}, {rem}s remaining)]"
+    rem = int(circuit_remaining(*keys))
+    reason = circuit_reason(*keys) or "cooldown"
+    return f"[Advisor Auto-Failover Exhausted]: All ready advisors are in cooldown ({keys[0]}: {reason}, {rem}s remaining)"
+
+
+def _independent_model(advisor: dict, role: Optional[str], builder_vendor: Optional[str]) -> bool:
+    vendor = (builder_vendor or "").strip().lower()
+    return not vendor or role not in ("reviewer", "judge") or get_advisor_vendor(advisor) not in ("", vendor)
 
 
 def query_configured_advisor(
@@ -1738,30 +1954,41 @@ def query_configured_advisor(
     force_probe: bool = False,
     *,
     task: Optional[str] = None,
+    requested_family: Optional[str] = None,
+    role: Optional[str] = None,
+    builder_vendor: Optional[str] = None,
 ) -> str:
     """
     Query an advisor defined in advisors.json by name.
-    If advisor_name is 'auto', attempts advisors in task-optimized priority order with zero-downtime failover.
+    'auto' resolves a family by lane, or pins it with requested_family. A host name
+    or full route ID without requested_family still explicitly selects one connector.
     """
-    if advisor_name.lower() == "auto":
-        advisors = get_advisors(
-            config_path=config_path,
-            enabled_only=True,
-            production_only=not test_advisors_allowed(),
-        )
+    role = role.strip().lower() if role else None
+    if advisor_name.lower() == "auto" or requested_family:
+        advisors = expand_advisor_routes(get_advisors(config_path=config_path))
+        advisors = [adv for adv in advisors if adv.get("enabled") and dispatch_allowed(adv)
+                    and not is_interactive_advisor(adv) and (test_advisors_allowed() or not is_test_advisor(adv))
+                    and _independent_model(adv, role, builder_vendor)
+                    and check_advisor_zero_payg(effective_advisor(adv, role=role))[0]]
         if not advisors:
             return "[Error: No enabled advisors found in configuration]"
 
-        advisors = [adv for adv in rank_advisors_for_task(advisors, task=task) if not is_interactive_advisor(adv)]
-        ready_map = _probe_candidates_readiness(advisors)
+        ranked = rank_advisors_for_task(sorted(advisors, key=lambda a: a["route_id"]), task=task)
+        target = requested_family.strip().lower() if requested_family else (ranked[0]["model_family"] if ranked else None)
+        same_family = sorted((a for a in advisors if a["model_family"] == target), key=lambda a: (_safe_priority(a), a["route_id"]))
+        advisors = same_family + [a for a in ranked if a["model_family"] != target]
+        skipped_pools = {a["quota_pool"]: None for a in advisors if is_pool_open(a["quota_pool"])}
+        ready_map = _probe_candidates_readiness([a for a in advisors if a["quota_pool"] not in skipped_pools])
         answer, fail_notes, skipped = _run_auto_failover_advisors(
-            advisors, ready_map, prompt, context, diff, mode, timeout, track_circuit, task
+            advisors, ready_map, prompt, context, diff, mode, timeout, track_circuit, task,
+            target_family=target, role=role, skipped_pools=skipped_pools,
         )
         if answer is not None:
             return answer
 
         circuit_resp = _probe_or_report_open_circuits(
-            advisors, fail_notes, force_probe, prompt, context, diff, mode, timeout, track_circuit
+            advisors, fail_notes, force_probe, prompt, context, diff, mode, timeout, track_circuit,
+            task=task, role=role, target_family=target, skipped_pools=skipped_pools,
         )
         if circuit_resp is not None:
             return circuit_resp
@@ -1775,9 +2002,19 @@ def query_configured_advisor(
         return f"[Error: Advisor '{advisor_name}' not found in configuration]"
     if not dispatch_allowed(advisor):
         return f"[Error: {advisor_name} dispatch disabled (TRIAD_GROK=0)]"
+    if not _independent_model(advisor, role, builder_vendor):
+        return f"[Error: {advisor_name} does not provide an independent review model vendor]"
+    allowed, reason, _ = check_advisor_zero_payg(effective_advisor(advisor, role=role))
+    if not allowed:
+        return f"[Error: {reason}]"
 
     named_timeout = _effective_adv_timeout(advisor, timeout)
-    return _execute_single_advisor(advisor, prompt, context=context, diff=diff, mode=mode, timeout=named_timeout, track_circuit=track_circuit, task=task)
+    try:
+        return _execute_single_advisor(advisor, prompt, context=context, diff=diff, mode=mode, timeout=named_timeout,
+                                       track_circuit=track_circuit, task=task, role=role, respect_circuit=not force_probe)
+    except RouteInCooldown:
+        keys = advisor_circuit_args(advisor)
+        return f"[Triad Circuit Open]: {keys[0]}: {circuit_reason(*keys)}, {int(circuit_remaining(*keys))}s remaining"
 
 
 if __name__ == "__main__":

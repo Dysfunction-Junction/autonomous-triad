@@ -13,8 +13,9 @@ the ambient HTTP daemon.
 
 Disable with ``TRIAD_CIRCUIT=0``. Override the state file with
 ``TRIAD_CIRCUIT_PATH``. Cooldown lengths: ``TRIAD_CIRCUIT_LIMIT_SECONDS``
-(default 1800), ``TRIAD_CIRCUIT_ERROR_SECONDS`` (45),
-``TRIAD_CIRCUIT_TIMEOUT_SECONDS`` (90).
+(session, default 1800), ``TRIAD_CIRCUIT_RATE_LIMIT_SECONDS`` (300),
+``TRIAD_CIRCUIT_WEEKLY_LIMIT_SECONDS`` (21600), ``TRIAD_CIRCUIT_ERROR_SECONDS`` (45),
+and ``TRIAD_CIRCUIT_TIMEOUT_SECONDS`` (90).
 """
 
 # Tags: advisor, failover
@@ -90,26 +91,33 @@ def _interprocess_file_lock(timeout: float = 2.0):
     finally:
         _unlock_and_close_fd(lock_fd, acquired)
 
-_DEFAULT_COOLDOWNS = {
-    "limit": 1800,
-    "error": 45,
-    "timeout": 90,
-    "empty": 45,
+_COOLDOWN_DEFAULTS = {
+    "rate_limit": (300, 1, "TRIAD_CIRCUIT_RATE_LIMIT_SECONDS"),
+    "session_limit": (1800, 1, "TRIAD_CIRCUIT_LIMIT_SECONDS"),
+    "weekly_limit": (21600, 1, "TRIAD_CIRCUIT_WEEKLY_LIMIT_SECONDS"),
+    "error": (45, 2, "TRIAD_CIRCUIT_ERROR_SECONDS"),
+    "timeout": (90, 2, "TRIAD_CIRCUIT_TIMEOUT_SECONDS"),
+    "empty": (45, 2, "TRIAD_CIRCUIT_ERROR_SECONDS"),
 }
+POOL_LIMIT_CLASSES = frozenset({"session_limit", "weekly_limit"})
+LIMIT_CLASSES = POOL_LIMIT_CLASSES | {"rate_limit"}
+MAX_RESET_SECONDS = 604800
 
-_ENV_COOLDOWNS = {
-    "limit": "TRIAD_CIRCUIT_LIMIT_SECONDS",
-    "error": "TRIAD_CIRCUIT_ERROR_SECONDS",
-    "timeout": "TRIAD_CIRCUIT_TIMEOUT_SECONDS",
-    "empty": "TRIAD_CIRCUIT_ERROR_SECONDS",
-}
 
-TRIP_AFTER = {
-    "limit": 1,
-    "error": 2,
-    "timeout": 2,
-    "empty": 2,
-}
+def _canonical_kind(kind: str) -> str:
+    return "session_limit" if kind == "limit" else kind if kind in _COOLDOWN_DEFAULTS else "error"
+
+
+def default_route_id(name: str) -> str:
+    """Legacy advisor-name API refers to the native route, never all routes on a host."""
+    name = name.lower()
+    if ":" in name:
+        return name
+    return f"{name}:{'gemini' if name == 'antigravity' else name}"
+
+
+def default_quota_pool(name: str) -> str:
+    return f"pool_{name.lower()}_default"
 
 
 def circuits_enabled() -> bool:
@@ -153,12 +161,47 @@ def circuit_read_path() -> Path:
     )
 
 
-def cooldown_seconds(kind: str) -> int:
-    env_name = _ENV_COOLDOWNS.get(kind, "")
-    raw = os.environ.get(env_name, "").strip() if env_name else ""
+def _class_config(kind: str, classes: Optional[dict]) -> dict:
+    block = (classes or {}).get(_canonical_kind(kind))
+    return block if isinstance(block, dict) else {}
+
+
+def _config_int(block: dict, key: str, default: int, minimum: int = 0) -> int:
+    value = block.get(key)
+    return value if type(value) is int and value >= minimum else default
+
+
+def cooldown_seconds(kind: str, classes: Optional[dict] = None) -> int:
+    seconds, _, env_name = _COOLDOWN_DEFAULTS[_canonical_kind(kind)]
+    block = _class_config(kind, classes)
+    raw = os.environ.get(env_name, "").strip()
     if raw.isdigit():
-        return max(0, int(raw))
-    return _DEFAULT_COOLDOWNS.get(kind, 45)
+        return int(raw)
+    return _config_int(block, "seconds", seconds)
+
+
+def _empty_state() -> dict:
+    return {"schema_version": 2, "routes": {}, "pools": {}}
+
+
+def _as_v2(data: dict) -> dict:
+    state = _empty_state()
+    if data.get("schema_version") == 2:
+        for section in ("routes", "pools"):
+            entries = data.get(section)
+            if isinstance(entries, dict):
+                state[section] = {k: v for k, v in entries.items() if isinstance(v, dict)}
+        return state
+    for name, raw in data.items():
+        if not isinstance(raw, dict):
+            continue
+        route_id = default_route_id(name)
+        entry = dict(raw)
+        if entry.get("state") == "open" and entry.get("reason") == "limit":
+            entry.update(limit_class="session_limit", reset_at_source="default_cooldown")
+            state["pools"][default_quota_pool(name)] = {**entry, "reason": "session_limit", "tripped_by": route_id}
+        state["routes"][route_id] = entry
+    return state
 
 
 def _load_unlocked(path: Path) -> Dict[str, Any]:
@@ -167,10 +210,10 @@ def _load_unlocked(path: Path) -> Dict[str, Any]:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                return data
+                return _as_v2(data)
     except Exception:
         pass
-    return {}
+    return _empty_state()
 
 
 def _save_unlocked(path: Path, data: Dict[str, Any]) -> None:
@@ -221,51 +264,62 @@ def _entry_open(entry: Dict[str, Any], now: Optional[float] = None) -> bool:
         return False
 
 
-def is_circuit_open(advisor_name: str) -> bool:
-    """True when ``advisor_name`` should be skipped by auto-failover."""
-    if not circuits_enabled() or not advisor_name:
-        return False
-    entry = _load().get(advisor_name.lower())
-    if not isinstance(entry, dict):
-        return False
-    return _entry_open(entry)
-
-
-def circuit_remaining(advisor_name: str) -> float:
-    if not circuits_enabled() or not advisor_name:
-        return 0.0
-    entry = _load().get(advisor_name.lower())
-    if not isinstance(entry, dict):
-        return 0.0
+def _expiry(entry: dict) -> float:
     try:
-        return max(0.0, float(entry.get("until", 0) or 0) - time.time())
+        return float(entry.get("until") or 0)
     except (TypeError, ValueError):
         return 0.0
 
 
-def circuit_reason(advisor_name: str) -> str:
-    entry = _load().get((advisor_name or "").lower())
-    if not isinstance(entry, dict):
-        return ""
-    return str(entry.get("reason") or "")
+def _route_entry(state: dict, advisor_name: str, quota_pool: Optional[str]) -> dict:
+    route = state["routes"].get(default_route_id(advisor_name), {})
+    if quota_pool is None and ":" not in advisor_name:
+        quota_pool = default_quota_pool(advisor_name)
+    pool = state["pools"].get(quota_pool, {})
+    return pool if _entry_open(pool) and _expiry(pool) > _expiry(route) else route
+
+
+def is_pool_open(quota_pool: str) -> bool:
+    return bool(quota_pool and circuits_enabled() and _entry_open(_load()["pools"].get(quota_pool, {})))
+
+
+def is_circuit_open(advisor_name: str, quota_pool: Optional[str] = None) -> bool:
+    """True when the route or its quota pool is in cooldown."""
+    return bool(advisor_name and circuits_enabled() and _entry_open(_route_entry(_load(), advisor_name, quota_pool)))
+
+
+def circuit_remaining(advisor_name: str, quota_pool: Optional[str] = None) -> float:
+    if not circuits_enabled() or not advisor_name:
+        return 0.0
+    return max(0.0, _expiry(_route_entry(_load(), advisor_name, quota_pool)) - time.time())
+
+
+def circuit_reason(advisor_name: str, quota_pool: Optional[str] = None) -> str:
+    entry = _route_entry(_load(), advisor_name or "", quota_pool)
+    reason = entry.get("limit_class") if ":" in (advisor_name or "") else None
+    return str(reason or entry.get("reason") or "")
 
 
 def record_success(advisor_name: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
     """Close the circuit and reset the failure streak."""
     if not circuits_enabled() or not advisor_name or not track_circuit:
         return
-    key = advisor_name.lower()
+    key = default_route_id(advisor_name)
     path = circuit_state_path()
     with _CIRCUIT_LOCK, _interprocess_file_lock() as acquired:
         if not acquired:
             print(f"[Triad Circuit Warning] Could not acquire circuit lock to record success for {advisor_name}; skipping update", file=sys.stderr)
             return  # Skip best-effort update on contention; never mutate unlocked
         data = _load_unlocked(circuit_read_path())
-        prev = data.get(key) if isinstance(data.get(key), dict) else {}
+        routes = data["routes"]
+        prev = routes.get(key, {})
 
         now = time.time()
         call_start = call_start_time if call_start_time is not None else now
         prev_fail_start = float(prev.get("last_failure_start") or prev.get("last_failure") or 0)
+        prev_success_start = float(prev.get("last_success_start") or prev.get("last_success") or 0)
+        if call_start_time is not None and prev_success_start > call_start:
+            return
 
         # Stale completion protection:
         # A success is stale if a newer request that started AFTER this success has already failed.
@@ -273,27 +327,23 @@ def record_success(advisor_name: str, track_circuit: bool = True, call_start_tim
             call_start_time is not None
             and prev_fail_start > call_start
         )
-        if prev.get("state") == "open" and _entry_open(prev):
-            if is_stale_for_failure:
-                return  # Never close an open circuit with a stale completion
+        legacy_reset = ":" not in advisor_name and prev.get("reason") == "limit"
+        if _entry_open(prev, now) and (is_stale_for_failure or (prev.get("limit_class") in POOL_LIMIT_CLASSES and not legacy_reset)):
+            return  # A success cannot clear a quota reset deadline or a newer failure.
 
         # If this success started before the last failure, update last_success without clearing failures streak
         if is_stale_for_failure:
-            data[key] = {
-                "state": prev.get("state", "closed"),
-                "reason": prev.get("reason"),
-                "failures": prev.get("failures", 0),
-                "until": prev.get("until", 0),
+            routes[key] = {
+                **prev,
                 "last_success": now,
                 "last_success_start": call_start,
-                "last_failure": prev.get("last_failure"),
-                "last_failure_start": prev.get("last_failure_start"),
-                "last_call_start": call_start,
+                "last_call_start": max(call_start, float(prev.get("last_call_start") or 0)),
             }
         else:
-            data[key] = {
+            routes[key] = {
                 "state": "closed",
                 "reason": None,
+                "limit_class": None,
                 "failures": 0,
                 "until": 0,
                 "last_success": now,
@@ -302,25 +352,33 @@ def record_success(advisor_name: str, track_circuit: bool = True, call_start_tim
                 "last_failure_start": prev.get("last_failure_start"),
                 "last_call_start": call_start,
             }
+            if legacy_reset:
+                pool = default_quota_pool(advisor_name)
+                if data["pools"].get(pool, {}).get("tripped_by") == key:
+                    data["pools"].pop(pool)
         _save_unlocked(path, data)
 
 
-def _compute_open_cooldown(kind: str, failures: int, threshold: int, prev: dict, now: float) -> tuple[float, str]:
-    base = cooldown_seconds(kind)
-    if kind == "limit":
+def _compute_open_cooldown(kind: str, failures: int, threshold: int, prev: dict, now: float,
+                           reset_at: Optional[float], classes: Optional[dict]) -> tuple[float, str, str]:
+    canonical = _canonical_kind(kind)
+    base = cooldown_seconds(kind, classes)
+    source = "default_cooldown"
+    if canonical in LIMIT_CLASSES:
         delay = base
+        if canonical in POOL_LIMIT_CLASSES and reset_at is not None and reset_at > now:
+            cap = _config_int(_class_config(kind, classes), "max_reset_seconds", MAX_RESET_SECONDS, 1)
+            delay = min(reset_at - now, cap, MAX_RESET_SECONDS)
+            source = "parsed_reset_at"
     else:
         multiplier = 2 ** min(max(failures - threshold, 0), 3)
         delay = min(base * multiplier, 600)
     until = now + delay
-    effective_reason = kind
-    prev_until = float(prev.get("until") or 0)
+    prev_until = _expiry(prev)
     # Preserve longer existing cooldowns (e.g. rate limit of 1800s should not be shortened by 45s error)
-    if _entry_open(prev, now=now) and prev_until > until:
-        until = prev_until
-        if prev.get("reason") == "limit":
-            effective_reason = "limit"
-    return until, effective_reason
+    if _entry_open(prev, now=now) and prev_until >= until:
+        return prev_until, prev.get("reason") or kind, prev.get("reset_at_source") or "default_cooldown"
+    return until, kind, source
 
 
 def _build_failure_entry(
@@ -328,49 +386,60 @@ def _build_failure_entry(
     prev: dict,
     now: float,
     call_start: float,
+    reset_at: Optional[float],
+    classes: Optional[dict],
 ) -> dict:
     last_failure = float(prev.get("last_failure") or 0)
-    prev_cooldown = cooldown_seconds(prev.get("reason") or kind)
+    prev_cooldown = cooldown_seconds(prev.get("reason") or kind, classes)
     failures = 1 if (last_failure > 0 and (now - last_failure) > max(prev_cooldown, 300)) else int(prev.get("failures") or 0) + 1
-    threshold = TRIP_AFTER.get(kind, 2)
+    _, default_threshold, _ = _COOLDOWN_DEFAULTS[_canonical_kind(kind)]
+    threshold = _config_int(_class_config(kind, classes), "trip_after", default_threshold, 1)
     base_fields = {
         "failures": failures,
         "last_failure": now,
-        "last_failure_start": call_start,
+        "last_failure_start": max(call_start, float(prev.get("last_failure_start") or 0)),
         "last_success": prev.get("last_success"),
         "last_success_start": prev.get("last_success_start"),
+        "last_call_start": max(call_start, float(prev.get("last_call_start") or 0)),
     }
     if failures < threshold and not _entry_open(prev, now=now):
-        return {"state": "closed", "reason": None, "until": 0, **base_fields}
+        return {"state": "closed", "reason": None, "limit_class": None, "until": 0, **base_fields}
 
-    until, effective_reason = _compute_open_cooldown(kind, failures, threshold, prev, now)
+    until, effective_reason, source = _compute_open_cooldown(kind, failures, threshold, prev, now, reset_at, classes)
+    limit_class = _canonical_kind(effective_reason)
     return {
         "state": "open",
         "reason": effective_reason,
+        "limit_class": limit_class if limit_class in LIMIT_CLASSES else None,
+        "reset_at_source": source,
         "until": until,
         "until_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until)),
         **base_fields,
     }
 
 
-def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, call_start_time: Optional[float] = None) -> None:
+def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, call_start_time: Optional[float] = None,
+                   *, quota_pool: Optional[str] = None, reset_at: Optional[float] = None, classes: Optional[dict] = None) -> None:
     """
     Record an advisor failure. Opens the breaker on limits (1 failure) or after 2 consecutive
     transient errors/timeouts to prevent cold-starts and short timeouts from poisoning circuits.
     """
     if not circuits_enabled() or not advisor_name or not track_circuit:
         return
-    key = advisor_name.lower()
+    key = default_route_id(advisor_name)
     kind = (kind or "error").lower()
-    if kind not in _DEFAULT_COOLDOWNS:
-        kind = "error"
+    if kind != "limit":
+        kind = _canonical_kind(kind)
+    if quota_pool is None and ":" not in advisor_name:
+        quota_pool = default_quota_pool(advisor_name)
     path = circuit_state_path()
     with _CIRCUIT_LOCK, _interprocess_file_lock() as acquired:
         if not acquired:
             print(f"[Triad Circuit Warning] Could not acquire circuit lock to record failure for {advisor_name}; skipping update", file=sys.stderr)
             return  # Skip best-effort update on contention; never mutate unlocked
         data = _load_unlocked(circuit_read_path())
-        prev = data.get(key) if isinstance(data.get(key), dict) else {}
+        routes, pools = data["routes"], data["pools"]
+        prev = routes.get(key, {})
 
         now = time.time()
         call_start = call_start_time if call_start_time is not None else now
@@ -381,7 +450,12 @@ def record_failure(advisor_name: str, kind: str, track_circuit: bool = True, cal
         if call_start_time is not None and last_succ_start > call_start:
             return
 
-        data[key] = _build_failure_entry(kind, prev, now, call_start)
+        routes[key] = _build_failure_entry(kind, prev, now, call_start, reset_at, classes)
+        if quota_pool and _canonical_kind(kind) in POOL_LIMIT_CLASSES:
+            prior_pool = pools.get(quota_pool, {})
+            pool_entry = _build_failure_entry(_canonical_kind(kind), prior_pool, now, call_start, reset_at, classes)
+            tripped_by = prior_pool.get("tripped_by") if pool_entry["until"] == prior_pool.get("until") else key
+            pools[quota_pool] = {**pool_entry, "tripped_by": tripped_by or key}
         _save_unlocked(path, data)
 
 
@@ -393,7 +467,11 @@ def reset_circuit(advisor_name: Optional[str] = None) -> None:
             return
         if advisor_name:
             data = _load_unlocked(circuit_read_path())
-            data.pop(advisor_name.lower(), None)
+            key = default_route_id(advisor_name)
+            data["routes"].pop(key, None)
+            for pool, entry in list(data["pools"].items()):
+                if entry.get("tripped_by") == key:
+                    del data["pools"][pool]
             _save_unlocked(path, data)
             return
         try:
@@ -406,25 +484,29 @@ def reset_circuit(advisor_name: Optional[str] = None) -> None:
 def snapshot_circuits() -> Dict[str, Any]:
     """Structured view for ``triad doctor`` and ``GET /health``."""
     now = time.time()
-    out: Dict[str, Any] = {}
     if not circuits_enabled():
-        return {"enabled": False, "advisors": out}
-    for name, entry in _load().items():
-        if not isinstance(entry, dict):
+        return {**_empty_state(), "enabled": False, "advisors": {}}
+    state = _load()
+    advisors = {}
+    for key in state["routes"]:
+        name = key.split(":", 1)[0]
+        if default_route_id(name) != key:
             continue
+        entry = _route_entry(state, name, None)
         opened = _entry_open(entry, now)
-        try:
-            remaining = max(0, int(float(entry.get("until", 0) or 0) - now)) if opened else 0
-        except (TypeError, ValueError):
-            remaining = 0
-        out[name] = {
+        advisors[name] = {
             "state": "open" if opened else "closed",
             "reason": entry.get("reason"),
             "failures": int(entry.get("failures") or 0),
-            "remaining_seconds": remaining,
+            "remaining_seconds": max(0, int(_expiry(entry) - now)) if opened else 0,
             "until": entry.get("until_iso") or "",
         }
-    return {"enabled": True, "advisors": out, "path": str(circuit_state_path())}
+    for section in ("routes", "pools"):
+        for entry in state[section].values():
+            opened = _entry_open(entry, now)
+            entry["state"] = "open" if opened else "closed"
+            entry["remaining_seconds"] = max(0, int(_expiry(entry) - now)) if opened else 0
+    return {**state, "enabled": True, "advisors": advisors, "path": str(circuit_state_path())}
 
 
 __all__ = [
@@ -432,6 +514,7 @@ __all__ = [
     "circuit_state_path",
     "cooldown_seconds",
     "is_circuit_open",
+    "is_pool_open",
     "circuit_remaining",
     "circuit_reason",
     "record_success",

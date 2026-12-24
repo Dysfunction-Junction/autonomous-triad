@@ -98,8 +98,10 @@ class TestCircuitBreaker(CircuitIsolationMixin, unittest.TestCase):
         record_failure("claude", "limit")
         with open(self._path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        self.assertIn("claude", data)
-        self.assertEqual(data["claude"]["reason"], "limit")
+        self.assertEqual(data["schema_version"], 2)
+        self.assertIn("claude:claude", data["routes"])
+        self.assertEqual(data["routes"]["claude:claude"]["reason"], "limit")
+        self.assertEqual(data["pools"]["pool_claude_default"]["tripped_by"], "claude:claude")
 
     def test_stale_failure_after_newer_success_dropped(self):
         import time
@@ -229,7 +231,7 @@ class TestCircuitBreaker(CircuitIsolationMixin, unittest.TestCase):
         record_success("codex", call_start_time=100.0)
         record_failure("codex", "error", call_start_time=90.0)
         from triad.circuit import _load
-        codex_data = _load().get("codex", {})
+        codex_data = _load()["routes"]["codex:codex"]
         self.assertEqual(codex_data.get("failures", 0), 0)
 
     def test_streak_decay_resets_streak(self):
@@ -240,7 +242,7 @@ class TestCircuitBreaker(CircuitIsolationMixin, unittest.TestCase):
         # Mutate last_failure to be 1000s in the past
         from triad.circuit import _load, _save
         data = _load()
-        data["test_adv"]["last_failure"] = time.time() - 1000
+        data["routes"]["test_adv:test_adv"]["last_failure"] = time.time() - 1000
         _save(data)
 
         # Second failure now should NOT trip because previous failure decayed

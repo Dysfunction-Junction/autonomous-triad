@@ -1,8 +1,50 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
+  "cooldown_classes": {
+    "rate_limit": {"seconds": 300, "trip_after": 1, "scope": "route", "env_override": "TRIAD_CIRCUIT_RATE_LIMIT_SECONDS"},
+    "session_limit": {"seconds": 1800, "trip_after": 1, "scope": "pool", "env_override": "TRIAD_CIRCUIT_LIMIT_SECONDS"},
+    "weekly_limit": {"seconds": 21600, "trip_after": 1, "scope": "pool", "env_override": "TRIAD_CIRCUIT_WEEKLY_LIMIT_SECONDS", "max_reset_seconds": 604800},
+    "error": {"seconds": 45, "trip_after": 2, "scope": "route", "env_override": "TRIAD_CIRCUIT_ERROR_SECONDS"},
+    "timeout": {"seconds": 90, "trip_after": 2, "scope": "route", "env_override": "TRIAD_CIRCUIT_TIMEOUT_SECONDS"},
+    "empty": {"seconds": 45, "trip_after": 2, "scope": "route", "env_override": "TRIAD_CIRCUIT_ERROR_SECONDS"}
+  },
+  "limit_patterns": {
+    "claude-cli": {
+      "scan_lines": 20,
+      "rules": [
+        {"class": "weekly_limit", "contains": ["weekly limit"], "reset_at_regex": "(?:resets|try again)\\s+(?:(?:at|on)\\s+)?([^\\r\\n\"]+)"},
+        {"class": "session_limit", "contains": ["session limit", "usage limit", "you've hit your limit"], "reset_at_regex": "(?:resets|try again)\\s+(?:(?:at|on)\\s+)?([^\\r\\n\"]+)"},
+        {"class": "rate_limit", "contains": ["rate limit", "429", "too many requests"]}
+      ]
+    },
+    "agy-cli": {
+      "scan_lines": 20,
+      "rules": [
+        {"class": "weekly_limit", "contains": ["weekly quota", "weekly limit", "monthly quota", "credits exhausted"], "reset_at_regex": "(?:resets|try again)\\s+(?:(?:at|on)\\s+)?([^\\r\\n\"]+)"},
+        {"class": "session_limit", "contains": ["quota exceeded", "resource_exhausted", "session limit", "usage limit"]},
+        {"class": "rate_limit", "contains": ["rate limit", "429", "too many requests"]}
+      ]
+    },
+    "default": {
+      "scan_lines": 20,
+      "rules": [
+        {"class": "weekly_limit", "contains": ["weekly limit"]},
+        {"class": "session_limit", "contains": ["session limit", "usage limit", "quota exceeded"]},
+        {"class": "rate_limit", "contains": ["rate limit", "429", "too many requests"]}
+      ]
+    }
+  },
   "advisors": [
     {
       "name": "claude",
+      "host": "claude-cli",
+      "host_vendor": "anthropic",
+      "model_vendor": "anthropic",
+      "model_family": "claude",
+      "quota_pool": "pool_claude_default",
+      "zero_payg_verified": true,
+      "tos_automation_verified": true,
+      "limit_patterns_ref": "claude-cli",
       "vendor": "anthropic",
       "billing": "subscription",
       "roles": ["advisor", "reviewer"],
@@ -147,6 +189,39 @@
     },
     {
       "name": "antigravity",
+      "host": "agy-cli",
+      "host_vendor": "google",
+      "model_vendor": "google",
+      "model_family": "gemini",
+      "quota_pool": "pool_antigravity_default",
+      "limit_patterns_ref": "agy-cli",
+      "routes": [
+        {
+          "route_id": "antigravity:gemini",
+          "model_family": "gemini",
+          "model_vendor": "google",
+          "quota_pool": "pool_antigravity_default",
+          "model": null,
+          "priority": 3,
+          "zero_payg_verified": true,
+          "tos_automation_verified": true,
+          "enabled": true
+        },
+        {
+          "route_id": "antigravity:claude",
+          "display_name": "Claude via Google Antigravity",
+          "model_family": "claude",
+          "model_vendor": "anthropic",
+          "quota_pool": "pool_antigravity_claude_unverified",
+          "model": null,
+          "priority": 2,
+          "deny_env": ["ANTHROPIC_API_KEY"],
+          "zero_payg_verified": false,
+          "tos_automation_verified": false,
+          "enabled": false,
+          "notes": "Configure only in the local overlay after verifying billing, headless model selection, quota pool, and ToS."
+        }
+      ],
       "vendor": "google",
       "billing": "subscription",
       "roles": ["advisor", "reviewer"],

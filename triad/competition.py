@@ -21,15 +21,17 @@ from typing import Dict, Any, Tuple, List, Optional
 try:
     from triad.advisor_manager import (
         query_configured_advisor, get_advisors, is_test_advisor, advisor_is_ready,
-        dispatch_allowed, rank_advisors_for_task,
+        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args,
     )
+    from triad.guard import get_advisor_vendor, check_advisor_zero_payg
     from triad.procutil import is_failed_advisor_response, strip_diff_bloat, prepare_synthesis_evidence, is_approved_verdict
     from triad.circuit import is_circuit_open
 except ImportError:
     from advisor_manager import (
         query_configured_advisor, get_advisors, is_test_advisor, advisor_is_ready,
-        dispatch_allowed, rank_advisors_for_task,
+        dispatch_allowed, rank_advisors_for_task, expand_advisor_routes, advisor_circuit_args,
     )
+    from guard import get_advisor_vendor, check_advisor_zero_payg
     from procutil import is_failed_advisor_response, strip_diff_bloat, prepare_synthesis_evidence, is_approved_verdict
     from circuit import is_circuit_open
 
@@ -130,100 +132,83 @@ def hash_content(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:12]
 
 
-def _ready_production_names() -> List[str]:
-    names: List[str] = []
-    for a in get_advisors(enabled_only=True, production_only=True):
-        name = str(a.get("name") or "")
-        if not name or is_circuit_open(name):
-            continue
-        if not dispatch_allowed(a):
-            continue
-        ok, _ = advisor_is_ready(a)
-        if ok:
-            names.append(name)
-    return names
+def _route_selector(advisor: dict) -> str:
+    return advisor["name"] if advisor.get("_native_route") else advisor["route_id"]
 
 
-def _select_by_lane(task: Optional[str], ready_names: List[str]) -> Tuple[Tuple[str, str], bool]:
-    lane = (task or "coding").strip().lower()
-    if lane in ("", "auto", "general"):
-        lane = "coding"
-    pool = [
-        a for a in get_advisors(enabled_only=True, production_only=True)
-        if str(a.get("name") or "") in ready_names
-    ]
-    ranked = rank_advisors_for_task(pool, lane)
-    names = [str(a.get("name") or "") for a in ranked if a.get("name")]
-    if len(names) >= 2:
-        return (names[0], names[1]), True
-    return DEFAULT_ADVISOR_PAIR, False
+def _competition_routes() -> List[dict]:
+    return expand_advisor_routes(get_advisors(production_only=True))
 
 
-def _select_by_requested(requested: Tuple[str, str], ready_names: List[str]) -> Tuple[Tuple[str, str], bool]:
-    pair: List[str] = []
-    for name in requested:
-        if name in ready_names and name not in pair:
-            pair.append(name)
-    for name in ready_names:
-        if len(pair) >= 2:
-            break
-        if name not in pair:
-            pair.append(name)
-    return (pair[0], pair[1]) if len(pair) >= 2 else DEFAULT_ADVISOR_PAIR, len(pair) >= 2
+def _eligible_routes(routes: List[dict], excluded_vendors: set[str], excluded_ids: Optional[set[str]] = None) -> List[dict]:
+    return [adv for adv in routes
+            if adv.get("enabled") and adv["route_id"] not in (excluded_ids or ())
+            and get_advisor_vendor(adv) not in excluded_vendors
+            and (not excluded_vendors or get_advisor_vendor(adv))
+            and not is_test_advisor(adv) and dispatch_allowed(adv) and check_advisor_zero_payg(adv)[0]
+            and not is_circuit_open(*advisor_circuit_args(adv)) and advisor_is_ready(adv)[0]]
+
+
+def _by_selector(routes: List[dict]) -> Dict[str, dict]:
+    lookup = {adv["route_id"]: adv for adv in routes}
+    for adv in routes:
+        if adv.get("_native_route"):
+            for key in [adv["name"], *(adv.get("aliases") or [])]:
+                lookup.setdefault(str(key).lower(), adv)
+    return lookup
 
 
 def select_competition_pair(
     requested: Optional[Tuple[str, str]] = DEFAULT_ADVISOR_PAIR,
     *,
     task: Optional[str] = None,
+    builder_vendor: Optional[str] = None,
 ) -> Tuple[Tuple[str, str], bool]:
-    """
-    Resolve which two advisors should compete.
-
-    Explicit ``requested`` pairs keep today's backfill algorithm (still filtered by
-    ``dispatch_allowed``). ``requested is None`` ranks by lane strengths for ``task``.
-    """
-    if requested is not None and "mock" in requested:
+    """Resolve two ready model vendors, honoring requested route order when possible."""
+    if requested == ("mock", "mock") and not builder_vendor:
         return requested, True
-
-    enabled = [a for a in get_advisors(enabled_only=True) if not is_test_advisor(a)]
-    if len(enabled) < 2:
-        return (requested or DEFAULT_ADVISOR_PAIR), False
-
-    ready_names = _ready_production_names()
+    builder = (builder_vendor or "").strip().lower()
+    vendors = {builder} if builder else set()
+    ready = _eligible_routes(_competition_routes(), vendors)
     if requested is None:
-        return _select_by_lane(task, ready_names)
+        lane = (task or "coding").strip().lower()
+        candidates = rank_advisors_for_task(ready, "coding" if lane in ("", "auto", "general") else lane)
+    else:
+        by_selector = _by_selector(ready)
+        candidates = [by_selector[key] for name in requested if (key := name.lower()) in by_selector] + ready
+    selected: List[str] = []
+    selected_ids: set[str] = set()
+    for adv in candidates:
+        vendor = get_advisor_vendor(adv)
+        if adv["route_id"] in selected_ids or (vendor and vendor in vendors):
+            continue
+        selected.append(_route_selector(adv))
+        selected_ids.add(adv["route_id"])
+        if vendor:
+            vendors.add(vendor)
+        if len(selected) == 2:
+            return (selected[0], selected[1]), True
+    return (selected[0] if selected else "", ""), False
 
-    pair_tuple, ok = _select_by_requested(requested, ready_names)
-    if ok:
-        return pair_tuple, True
-    return requested, False
 
-
-def select_judge(pair: Tuple[str, str], task: Optional[str] = "judge") -> Optional[str]:
+def select_judge(pair: Tuple[str, str], task: Optional[str] = "judge", *, builder_vendor: Optional[str] = None) -> Optional[str]:
     """Best ready judge outside the competing pair. Strength 0 is excluded by the ranker."""
     lane = (task or "judge").strip().lower() or "judge"
-    exclude = {pair[0], pair[1]}
-    pool = [
-        a for a in get_advisors(enabled_only=True, production_only=True)
-        if str(a.get("name") or "") not in exclude
-        and str(a.get("name") or "") in _ready_production_names()
-    ]
+    routes = _competition_routes()
+    peers = _by_selector(routes)
+    peer_routes = [peers[name.lower()] for name in pair if name.lower() in peers]
+    vendors = {get_advisor_vendor(adv) for adv in peer_routes} | {(builder_vendor or "").strip().lower()}
+    vendors.discard("")
+    pool = _eligible_routes(routes, vendors, {adv["route_id"] for adv in peer_routes})
     ranked = rank_advisors_for_task(pool, lane)
-    for adv in ranked:
-        name = str(adv.get("name") or "")
-        if name:
-            return name
-    return None
+    return _route_selector(ranked[0]) if ranked else None
 
 
 def _label_for(name: str) -> str:
     if name in DEFAULT_LABELS:
         return DEFAULT_LABELS[name]
-    for a in get_advisors():
-        if a.get("name") == name:
-            return a.get("display_name", name)
-    return name
+    route = _by_selector(_competition_routes()).get(name.lower(), {})
+    return route.get("display_name", name)
 
 
 def _fence(t: str) -> str:
@@ -426,15 +411,18 @@ def _run_quorum_fallback(
     start_time: float,
     adversarial: bool,
     pair_task: str,
+    builder_vendor: Optional[str] = None,
 ) -> Dict[str, Any]:
-    ready_names = _ready_production_names()
+    vendor = (builder_vendor or "").strip().lower()
+    ready_names = [_route_selector(adv) for adv in _eligible_routes(_competition_routes(), {vendor} if vendor else set())]
     print(f"[Triad Competition Mode Warning] Fewer than 2 ready non-mock advisors ({len(ready_names)} ready). Falling back to single advisor.")
     single_name = ready_names[0] if ready_names else "auto"
     rem_single = _remaining_budget(deadline)
     if rem_single <= 0:
         single_resp = "[Error: Timeout budget exhausted before execution]"
     else:
-        single_resp = query_configured_advisor(single_name, prompt, context=context, diff=diff, mode=mode, timeout=rem_single)
+        single_resp = query_configured_advisor(single_name, prompt, context=context, diff=diff, mode=mode,
+                                               timeout=rem_single, role="reviewer", builder_vendor=builder_vendor)
     is_fail = is_failed_advisor_response(single_resp)
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -551,41 +539,25 @@ def _pick_synth_engine_and_prompt(
     adv2_name: str,
     resp1: str,
     resp2: str,
-    failed1: bool,
-    failed2: bool,
     prompt: str,
     context: Optional[str],
     diff: str,
     adversarial: bool,
-) -> Tuple[str, str]:
+    builder_vendor: Optional[str] = None,
+) -> Tuple[Optional[str], str]:
+    synth_engine = "mock" if adv1_name == adv2_name == "mock" else select_judge((adv1_name, adv2_name), builder_vendor=builder_vendor)
     if adversarial:
-        if adv1_name == adv2_name == "mock":
-            synth_engine = "mock"
-        else:
-            synth_engine = select_judge((adv1_name, adv2_name)) or (adv2_name if not failed2 else adv1_name)
         synth_prompt = build_adversarial_synthesis_prompt(
             prompt, resp1, resp2, context=context, diff=diff,
             blue_label=f"Blue Team ({_label_for(adv1_name)})",
             red_label=f"Red Team ({_label_for(adv2_name)})",
         )
         return synth_engine, synth_prompt
-    synth_engine = select_judge((adv1_name, adv2_name))
-    if not synth_engine:
-        synth_engine = adv2_name if failed1 and not failed2 else adv1_name
     synth_prompt = build_synthesis_prompt(
         prompt, resp1, resp2, context=context, diff=diff,
         adv1_label=_label_for(adv1_name), adv2_label=_label_for(adv2_name),
     )
     return synth_engine, synth_prompt
-
-
-def _pick_retry_synthesizer(adv1_name: str, adv2_name: str, synth_engine: str, failed1: bool, failed2: bool) -> Optional[str]:
-    if not failed1 and adv1_name != synth_engine:
-        return adv1_name
-    if not failed2 and adv2_name != synth_engine:
-        return adv2_name
-    other = adv2_name if adv1_name == synth_engine else adv1_name
-    return other if other != synth_engine else None
 
 
 def _synthesize_competition_result(
@@ -601,6 +573,7 @@ def _synthesize_competition_result(
     adversarial: bool,
     timeout: int,
     deadline: float,
+    builder_vendor: Optional[str] = None,
 ) -> Tuple[str, Optional[str]]:
     if failed1 and failed2:
         return (
@@ -614,15 +587,18 @@ def _synthesize_competition_result(
     rem_synth = _remaining_budget(deadline)
     synth_timeout = max(min(rem_synth if rem_synth > 0 else timeout, 90), 30)
     synth_engine, synth_prompt = _pick_synth_engine_and_prompt(
-        adv1_name, adv2_name, resp1, resp2, failed1, failed2, prompt, context, diff, adversarial
+        adv1_name, adv2_name, resp1, resp2, prompt, context, diff, adversarial, builder_vendor
     )
+    if synth_engine is None:
+        return "[Competition Error] No independent judge available; skipping synthesis.", None
     synthesis = query_configured_advisor(synth_engine, synth_prompt, mode="general", timeout=synth_timeout)
-    if is_failed_advisor_response(synthesis):
-        other = _pick_retry_synthesizer(adv1_name, adv2_name, synth_engine, failed1, failed2)
-        if other:
-            synthesis = query_configured_advisor(other, synth_prompt, mode="general", timeout=synth_timeout)
     if not is_failed_advisor_response(synthesis) and not (adv1_name == adv2_name == "mock"):
-        synthesis = _maybe_nous_tiebreaker(synthesis, diff, synth_engine, _remaining_budget(deadline))
+        lookup = _by_selector(_competition_routes())
+        excluded = {get_advisor_vendor(lookup.get(name.lower(), {})) for name in (adv1_name, adv2_name, synth_engine)}
+        excluded.add((builder_vendor or "").strip().lower())
+        nous = lookup.get("nous", {})
+        if nous and get_advisor_vendor(nous) not in excluded:
+            synthesis = _maybe_nous_tiebreaker(synthesis, diff, synth_engine, _remaining_budget(deadline))
     return synthesis, synth_engine
 
 
@@ -716,6 +692,8 @@ def query_competition_council(
     advisor_names: Optional[Tuple[str, str]] = ("claude", "codex"),
     adversarial: bool = False,
     task: Optional[str] = None,
+    *,
+    builder_vendor: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes two advisors and synthesizes their assessments.
@@ -730,10 +708,10 @@ def query_competition_council(
     diff = strip_diff_bloat("\n".join(diff) if isinstance(diff, list) else str(diff or ""))
 
     requested = None if advisor_names is None else tuple(advisor_names)
-    (adv1_name, adv2_name), quorum_met = select_competition_pair(requested, task=task)
+    (adv1_name, adv2_name), quorum_met = select_competition_pair(requested, task=task, builder_vendor=builder_vendor)
     pair_task = task or "coding"
     if not quorum_met:
-        return _run_quorum_fallback(prompt, context, diff, mode, deadline, start_time, adversarial, pair_task)
+        return _run_quorum_fallback(prompt, context, diff, mode, deadline, start_time, adversarial, pair_task, builder_vendor)
 
     if requested is not None and (adv1_name, adv2_name) != requested:
         print(f"[Triad Competition Mode] Requested pair {requested} not fully enabled; competing with ({adv1_name}, {adv2_name}).")
@@ -745,7 +723,7 @@ def query_competition_council(
     synthesis, synth_engine = _synthesize_competition_result(
         adv1_name, adv2_name, resp1, resp2,
         is_failed_advisor_response(resp1), is_failed_advisor_response(resp2),
-        prompt, context, diff, adversarial, timeout, deadline,
+        prompt, context, diff, adversarial, timeout, deadline, builder_vendor,
     )
     session_data = _build_competition_session(
         mode, prompt, diff, adv1_name, adv2_name, resp1, resp2,
