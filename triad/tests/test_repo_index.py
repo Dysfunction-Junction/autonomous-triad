@@ -308,3 +308,103 @@ def test_backfill_drains_each_registered_repo_before_exit(repo, tmp_path, monkey
     for root in (repo, second):
         result = original(root, state).status(check_fresh=True)
         assert result["fresh"] and result["pending"] == 0
+
+
+def test_backfill_skips_deleted_and_non_git_repos_without_looping(repo, tmp_path, monkeypatch):
+    import triad.repo_index as module
+
+    write(repo, "one.py", "def hello():\n    return 1\n")
+    missing = tmp_path / "does-not-exist"
+    non_git = tmp_path / "empty-stub"
+    non_git.mkdir()
+    state = tmp_path / "backfill-missing-state"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(missing), str(non_git), str(repo)]}), encoding="utf8")
+    original = module.RepoIndex
+    monkeypatch.setattr(module, "RepoIndex", lambda *args, **kwargs: original(*args, **kwargs, embedder=lambda texts: [[1.0, 0.5] for _ in texts]))
+    assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 0
+    result = original(repo, state).status(check_fresh=True)
+    assert result["fresh"] and result["pending"] == 0
+    records = [json.loads(line) for line in (state / "backfill.log").read_text(encoding="utf8").splitlines() if line.strip()]
+    skipped = {r["repo"] for r in records if r.get("skipped") is True}
+    assert skipped == {str(missing), str(non_git)}
+
+
+def test_backfill_returns_nonzero_when_all_repos_missing(tmp_path):
+    import triad.repo_index as module
+
+    state = tmp_path / "backfill-all-missing"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(tmp_path / "gone")]}), encoding="utf8")
+    assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 1
+
+
+def test_backfill_transient_error_on_valid_repo_never_exits_zero(repo, tmp_path, monkeypatch):
+    import triad.repo_index as module
+
+    state = tmp_path / "backfill-transient-state"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(repo)]}), encoding="utf8")
+    # Simulates missing git binary or transient FileNotFoundError on a real checkout.
+    monkeypatch.setattr(module, "RepoIndex", lambda *args, **kwargs: (_ for _ in ()).throw(FileNotFoundError("git not found")))
+    assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 1
+
+
+def test_backfill_stops_after_bounded_stalled_passes_when_embedder_offline(repo, tmp_path, monkeypatch):
+    import triad.repo_index as module
+
+    write(repo, "one.py", "def hello():\n    return 1\n")
+    state = tmp_path / "backfill-stalled-state"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(repo)]}), encoding="utf8")
+    original = module.RepoIndex
+    monkeypatch.setattr(module, "RepoIndex", lambda *args, **kwargs: original(*args, **kwargs, embedder=lambda texts: None))
+    rc = module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"])
+    assert rc == 2
+    assert '"stopped": "stalled"' in (state / "backfill.log").read_text(encoding="utf8")
+
+
+def test_backfill_recovers_when_embedder_comes_online_on_retry(repo, tmp_path, monkeypatch):
+    import triad.repo_index as module
+
+    write(repo, "one.py", "def hello():\n    return 1\n")
+    state = tmp_path / "backfill-recover-state"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(repo)]}), encoding="utf8")
+    original = module.RepoIndex
+    attempts = {"n": 0}
+
+    def flaky_embed(texts):
+        attempts["n"] += 1
+        return None if attempts["n"] == 1 else [[1.0, 0.5] for _ in texts]
+
+    monkeypatch.setattr(module, "RepoIndex", lambda *args, **kwargs: original(*args, **kwargs, embedder=flaky_embed))
+    assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 0
+    assert attempts["n"] >= 2
+    assert original(repo, state).status(check_fresh=True)["pending"] == 0
+
+
+def test_backfill_singleton_lock_skips_duplicate_then_runs_after_release(repo, tmp_path, monkeypatch):
+    import triad.repo_index as module
+
+    write(repo, "one.py", "def hello():\n    return 1\n")
+    state = tmp_path / "backfill-lock-state"
+    state.mkdir()
+    config = state / "config.json"
+    config.write_text(json.dumps({"repos": [str(repo)]}), encoding="utf8")
+    original = module.RepoIndex
+    monkeypatch.setattr(module, "RepoIndex", lambda *args, **kwargs: original(*args, **kwargs, embedder=lambda texts: [[1.0, 0.5] for _ in texts]))
+    lock_path = state / "backfill.lock"
+    with lock_path.open("a+b") as held:
+        module._acquire_watch_lock(held)
+        assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 0
+        # Duplicate worker exited before touching log or indexing.
+        assert not (state / "backfill.log").exists()
+    # Once lock is released, backfill runs normally and indexes the repo.
+    assert module.main(["backfill", "--config", str(config), "--state-dir", str(state), "--interval", "0"]) == 0
+    assert original(repo, state).status(check_fresh=True)["pending"] == 0

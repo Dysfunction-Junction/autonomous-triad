@@ -444,28 +444,97 @@ def make_parser():
     return parser
 
 
+def _is_permanent_repo_error(repo, exc):
+    path = Path(repo)
+    if not path.is_dir() or not (path / ".git").exists():
+        return True
+    if isinstance(exc, ValueError) and "checkout root" in str(exc):
+        return True
+    return False
+
+
+def _is_lock_contention(exc):
+    if isinstance(exc, (BlockingIOError, PermissionError)):
+        return True
+    return getattr(exc, "errno", None) in {11, 13, 35}  # EAGAIN / EACCES / EWOULDBLOCK
+
+
 def _run_backfill(args, parser):
     if not args.config:
         parser.error("backfill needs --config")
     args.state_dir.mkdir(parents=True, exist_ok=True)
-    log = logging.getLogger("repo-knowledge-backfill")
-    log.setLevel(logging.INFO)
-    log.addHandler(RotatingFileHandler(args.state_dir / "backfill.log", maxBytes=2_000_000, backupCount=2, encoding="utf8"))
-    while True:
-        config = json.loads(args.config.read_text(encoding="utf-8-sig"))
-        pending = False
-        for repo in config["repos"]:
-            try:
-                index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model))
-                result = index.sync(max_chunks=64)
-                pending = pending or result["pending"] > 0
-                log.info(json.dumps(result))
-            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
-                pending = True
-                log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__}))
-        if not pending:
-            return 0
-        time.sleep(2)
+    lock_path = args.state_dir / "backfill.lock"
+    with lock_path.open("a+b") as lock:
+        try:
+            _acquire_watch_lock(lock)
+        except OSError as exc:
+            if _is_lock_contention(exc):
+                return 0
+            raise
+        log = logging.getLogger("repo-knowledge-backfill")
+        log.setLevel(logging.INFO)
+        handler = RotatingFileHandler(args.state_dir / "backfill.log", maxBytes=2_000_000, backupCount=2, encoding="utf8")
+        log.addHandler(handler)
+        try:
+            stalled_passes = 0
+            prev_total_pending = None
+            while True:
+                try:
+                    config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+                    repos = list(config["repos"])
+                except (OSError, ValueError, KeyError) as exc:
+                    log.error(json.dumps({"config": str(args.config), "error": type(exc).__name__}))
+                    stalled_passes += 1
+                    if stalled_passes >= 6:
+                        log.warning(json.dumps({"stopped": "stalled", "pending": False, "transient_error": True}))
+                        return 1
+                    if args.interval > 0:
+                        time.sleep(args.interval)
+                    continue
+                pending = False
+                progressed = False
+                transient_error = False
+                synced_any = False
+                skipped_count = 0
+                total_pending = 0
+                for repo in repos:
+                    try:
+                        index = RepoIndex(repo, args.state_dir, config.get("embed_url", args.embed_url), config.get("model", args.model))
+                        result = index.sync(max_chunks=64)
+                        synced_any = True
+                        total_pending += result["pending"]
+                        pending = pending or result["pending"] > 0
+                        progressed = progressed or result["embedded"] > 0
+                        log.info(json.dumps(result))
+                    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+                        permanent = _is_permanent_repo_error(repo, exc)
+                        if permanent:
+                            skipped_count += 1
+                        else:
+                            transient_error = True
+                        log.error(json.dumps({"repo": str(repo), "error": type(exc).__name__, "skipped": permanent}))
+                if prev_total_pending is not None and total_pending < prev_total_pending:
+                    progressed = True
+                prev_total_pending = total_pending
+                if not pending and not transient_error:
+                    if repos and not synced_any and skipped_count:
+                        log.warning(json.dumps({"stopped": "all_repos_skipped", "skipped": skipped_count}))
+                        return 1
+                    return 0
+                if progressed:
+                    stalled_passes = 0
+                    sleep_for = min(max(args.interval, 0.0), 2.0)
+                else:
+                    stalled_passes += 1
+                    if stalled_passes >= 6:
+                        log.warning(json.dumps({"stopped": "stalled", "pending": pending, "transient_error": transient_error, "skipped": skipped_count}))
+                        return 2 if pending else 1
+                    sleep_for = max(args.interval, 0.0)
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+        finally:
+            log.removeHandler(handler)
+            handler.close()
 
 
 def _acquire_watch_lock(lock):
