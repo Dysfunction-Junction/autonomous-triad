@@ -352,7 +352,12 @@ def _load_diff_arg(diff_file: str, parser: argparse.ArgumentParser) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="Query Claude or OpenAI Codex as an autonomous advisor.")
-    parser.add_argument("prompt", nargs="?", default="", help="The question or task prompt")
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        default="",
+        help="The question or task prompt (pass explicitly when combining with --diff-file; stdin prompt piping applies only when --diff-file is omitted)",
+    )
     parser.add_argument("--mode", choices=["general", "review_diff", "architect", "debug"], default="general")
     parser.add_argument("--engine", default="auto", help="Advisor engine: auto (priority failover), competition, or any advisors.json name (claude, codex, nous, ollama, mock)")
     parser.add_argument("--competition", action="store_true", help="Execute Claude Code & OpenAI Codex concurrently with structured synthesis")
@@ -364,7 +369,8 @@ def main():
     diff_content = _load_diff_arg(args.diff_file, parser)
 
     prompt = args.prompt
-    if not prompt and not sys.stdin.isatty() and args.diff_file != "-":
+    # Do not block on non-TTY stdin when --diff-file is supplied (background shells keep stdin open).
+    if not prompt and not args.diff_file and not sys.stdin.isatty():
         prompt = sys.stdin.read().strip()
 
     if not prompt and not diff_content:
