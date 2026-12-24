@@ -210,8 +210,10 @@ def _judge_candidates(pair: Tuple[str, str], routes: List[dict], task: Optional[
     peer_vendors = {get_advisor_vendor(adv) for adv in peer_routes} - {""}
     excluded = peer_vendors | ({builder} if builder else set())
     independent = _eligible_routes(routes, excluded, {adv["route_id"] for adv in peer_routes}, require_ready=False)
+    # Match the legacy name-only roster when no vendor exclusions are known.
+    # A known peer or builder vendor still requires a known, distinct judge vendor.
     eligible_judges = [adv for adv in _eligible_routes(independent, excluded)
-                       if get_advisor_vendor(effective_advisor(adv, role="judge")) not in excluded | {""}]
+                       if not excluded or get_advisor_vendor(effective_advisor(adv, role="judge")) not in excluded | {""}]
     ranked = rank_advisors_for_task(eligible_judges, lane)
     if ranked:
         return [_route_selector(adv) for adv in ranked], False
