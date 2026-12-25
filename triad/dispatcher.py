@@ -177,30 +177,6 @@ def _has_scoped_cli_write_sandbox(flags: Sequence[Any]) -> bool:
     return has_ws_sandbox or has_scoped_tools
 
 
-def _resolve_containment_backend(
-    name: str,
-    mode: str,
-    *,
-    has_profile: bool,
-    has_sandbox: bool,
-    docker_ok: bool,
-    docker_reason: str,
-) -> Tuple[bool, str, str]:
-    if mode == "docker":
-        if not has_profile:
-            return False, "", f"Builder '{name}' has no docker_profile"
-        return (True, "docker", _MSG_DOCKER_READY) if docker_ok else (False, "", docker_reason)
-    if mode == "sandbox":
-        if has_sandbox:
-            return True, "sandbox", _MSG_SANDBOX_READY
-        return False, "", "Builder lacks scoped workspace-write sandbox flags ({worktree_dir} + -s workspace-write or --allowedTools)"
-    if has_profile and docker_ok:
-        return True, "docker", _MSG_DOCKER_READY
-    if has_sandbox:
-        return True, "sandbox", _MSG_SANDBOX_READY
-    return False, "", f"Builder '{name}' has no scoped write sandbox or docker_profile ({docker_reason})"
-
-
 def validate_builder_containment(
     advisor: Dict[str, Any],
     *,
@@ -227,18 +203,29 @@ def validate_builder_containment(
     if banned:
         return False, "", f"Banned unrestricted builder flag detected: {banned}"
 
-    has_profile = bool(str(eff.get("docker_profile") or "").strip())
     has_sandbox = _has_scoped_cli_write_sandbox(eff.get("execution_flags") or [])
-    runner = docker_runner or DockerRunner()
-    docker_ok, docker_reason = runner.available()
-    return _resolve_containment_backend(
-        name,
-        mode,
-        has_profile=has_profile,
-        has_sandbox=has_sandbox,
-        docker_ok=docker_ok,
-        docker_reason=docker_reason,
-    )
+    if mode == "sandbox":
+        if has_sandbox:
+            return True, "sandbox", _MSG_SANDBOX_READY
+        return False, "", "Builder lacks scoped workspace-write sandbox flags ({worktree_dir} + -s workspace-write or --allowedTools)"
+
+    profile = str(eff.get("docker_profile") or "").strip()
+    docker_reason = f"Builder '{name}' has no docker_profile"
+    if profile:
+        # Advisor config only names a profile; it does not supply trusted container argv.
+        runner = docker_runner if docker_runner is not None else DockerRunner({})
+        if runner.has_profile(profile):
+            docker_ok, docker_reason = runner.available()
+            if docker_ok:
+                return True, "docker", _MSG_DOCKER_READY
+        else:
+            docker_reason = f"Builder '{name}' docker_profile {profile!r} is not registered"
+
+    if mode == "docker":
+        return False, "", docker_reason
+    if has_sandbox:
+        return True, "sandbox", _MSG_SANDBOX_READY
+    return False, "", f"Builder '{name}' has no scoped write sandbox and Docker containment is unavailable ({docker_reason})"
 
 
 def extract_worktree_diff(worktree_path: Path, *, env: Optional[Dict[str, str]] = None) -> str:
@@ -327,12 +314,14 @@ def _run_docker_builder(
     profile = str(eff.get("docker_profile") or "").strip()
     if not profile:
         return f"[Error: docker builder '{builder.get('name')}' lacks docker_profile]"
+    if docker_runner is None or not docker_runner.has_profile(profile):
+        return f"[Error: docker builder '{builder.get('name')}' docker_profile {profile!r} is not registered]"
 
     prompt_file = wt_path / _PROMPT_SIDECAR_NAME
     try:
         prompt_file.write_text(builder_prompt, encoding="utf-8")
         started = time.monotonic()
-        res = (docker_runner or DockerRunner()).run(workspace=wt_path, profile=profile, timeout=timeout)
+        res = docker_runner.run(workspace=wt_path, profile=profile, timeout=timeout)
         name = str(eff.get("name") or "unknown")
         meta = _advisor_call_meta(eff, role="builder", task=lane, worktree_dir=wt_path)
         if res.returncode == 0:
