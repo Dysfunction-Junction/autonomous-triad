@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `feat/multi-host-claude-routing` · commit `94beb19` · 152 tracked files.
+> Source: `git ls-files` · branch `docs/engineering-standard` · commit `e272c9e` · 153 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 151 / 152 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 152 / 153 files carry a tag header (99.3%). 1 untagged.
 
 ## How to read this
 
@@ -43,9 +43,10 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `GLOSSARY.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/triad_engine.py`<br>`triad/guard.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
 | `docs/archive/GC_F9_RETIRED_METRICS.md` | `ops-runbook`<br>`tooling` | `triad/cli/doctor.py` |
 | `docs/BLUEPRINT.md` | `advisor`<br>`review`<br>`failover`<br>`cost` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` |
+| `docs/ENGINEERING_STANDARD.md` | `ops-runbook`<br>`verification`<br>`worktree` | `docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`AGENTS.md` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` |
 | `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `verification`<br>`triage` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` |
-| `docs/OPERATING_PARAMETERS.md` | `cost`<br>`routing`<br>`verification`<br>`ops-runbook`<br>`advisor` | `AGENTS.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` |
+| `docs/OPERATING_PARAMETERS.md` | `cost`<br>`routing`<br>`verification`<br>`ops-runbook`<br>`advisor` | `AGENTS.md`<br>`docs/ENGINEERING_STANDARD.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` |
 | `docs/REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` |
 | `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `advisor`<br>`cost`<br>`review`<br>`routing`<br>`ledger`<br>`verification` | `GLOSSARY.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` |
@@ -200,7 +201,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `morphogenetic` | 7 | [tags/morphogenetic.md](tags/morphogenetic.md) |
 | `notify` | 3 | [tags/notify.md](tags/notify.md) |
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
-| `ops-runbook` | 38 | [tags/ops-runbook.md](tags/ops-runbook.md) |
+| `ops-runbook` | 39 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 18 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 26 | [tags/review.md](tags/review.md) |
@@ -211,8 +212,8 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `test-fixture` | 33 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 46 | [tags/verification.md](tags/verification.md) |
-| `worktree` | 11 | [tags/worktree.md](tags/worktree.md) |
+| `verification` | 47 | [tags/verification.md](tags/verification.md) |
+| `worktree` | 12 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog
 

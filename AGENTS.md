@@ -31,6 +31,7 @@ Mesh launch id `autonomous-triad`, port 8789, runner `python`, script `triad.ser
 |---|---|
 | [`README.md`](README.md) | overview and CLI. Confirm advisor names and flags in code before repeating them. |
 | [`docs/OPERATING_PARAMETERS.md`](docs/OPERATING_PARAMETERS.md) | operating rules (cost, routing, verification, push governance, communication) |
+| [`docs/ENGINEERING_STANDARD.md`](docs/ENGINEERING_STANDARD.md) | what every repository and every change must have |
 | [`GLOSSARY.md`](GLOSSARY.md) | canonical domain vocabulary (Provider, Roles, Records, Verdicts) |
 | [`docs/adr/`](docs/adr/) | accepted and proposed architectural decisions (see directory) |
 | [`triad/protected_paths.txt`](triad/protected_paths.txt) | SH-0 safety paths forbidden to self-healing edits |
