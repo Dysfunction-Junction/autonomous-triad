@@ -133,7 +133,8 @@ def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claud
     }
     if probe_advisors and claude["present"] and claude["enabled"]:
         resp = query_configured_advisor("claude", "Respond with OK", mode="general", timeout=claude_probe_timeout,
-                                         track_circuit=False, config_path=config_path)
+                                         track_circuit=False, config_path=config_path,
+                                         use_cache=False, respect_circuit=False)
         kind = classify_advisor_response(resp)
         if resp.lstrip().startswith("[Triad Circuit Open]"):
             claude["probe"] = "circuit_open"

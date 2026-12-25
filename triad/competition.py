@@ -591,6 +591,7 @@ def _synthesize_competition_result(
     diff: str,
     adversarial: bool,
     deadline: float,
+    timeout: int,
     builder_vendor: Optional[str] = None,
     allow_degraded_peer_judge: bool = False,
 ) -> Tuple[str, Optional[str], bool]:
@@ -615,14 +616,13 @@ def _synthesize_competition_result(
         return "[Competition Error] No independent judge available; skipping synthesis.", None, False
     synth_prompt = _build_competition_synth_prompt(adv1_name, adv2_name, resp1, resp2, prompt, context, diff, adversarial)
     failures = []
-    for index, judge in enumerate(judges):
+    for judge in judges:
         remaining = _remaining_budget(deadline)
-        if remaining <= 0:
-            failures.append("timeout budget exhausted")
-            break
+        # A slow peer or failed judge must not leave synthesis without time.
+        judge_timeout = max(min(remaining or timeout, 90), 30)
         try:
             synthesis = query_configured_advisor(judge, synth_prompt, mode="general",
-                                                 timeout=min(90, max(1, remaining // (len(judges) - index))),
+                                                 timeout=judge_timeout,
                                                  role="judge", builder_vendor=builder_vendor)
         except Exception as exc:
             synthesis = f"[Error from {judge}: {exc}]"
@@ -769,7 +769,7 @@ def query_competition_council(
     synthesis, synth_engine, degraded_peer_judge = _synthesize_competition_result(
         adv1_name, adv2_name, resp1, resp2,
         is_failed_advisor_response(resp1), is_failed_advisor_response(resp2),
-        prompt, context, diff, adversarial, deadline, builder_vendor,
+        prompt, context, diff, adversarial, deadline, timeout, builder_vendor,
         allow_degraded_peer_judge or os.environ.get("TRIAD_COMPETITION_DEGRADED_PEER_JUDGE") == "1",
     )
     session_data = _build_competition_session(

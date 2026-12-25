@@ -772,7 +772,8 @@ def expand_advisor_routes(advisors: List[dict]) -> List[dict]:
                 route["model_vendor"] = (advisor if flat else row).get("model_vendor")
                 # Never inherit a native lane's model selection on an alternate.
                 route.pop("lanes", None)
-                if not flat and "strengths" not in row:
+                # A native route may keep its own host's scores, including zeros.
+                if not flat and "strengths" not in row and (not native or "strengths" not in advisor):
                     route.pop("strengths", None)
                     alternate_strengths.add(route_id)
             patterns = advisor.get("_limit_patterns_table") or {}
@@ -2010,6 +2011,8 @@ def query_configured_advisor(
     track_circuit: bool = True,
     force_probe: bool = False,
     *,
+    use_cache: bool = True,
+    respect_circuit: bool = True,
     task: Optional[str] = None,
     requested_family: Optional[str] = None,
     role: Optional[str] = None,
@@ -2019,6 +2022,9 @@ def query_configured_advisor(
     Query an advisor defined in advisors.json by name.
     'auto' resolves a family by lane, or pins it with requested_family. A host name
     or full route ID without requested_family still explicitly selects one connector.
+    For a directly selected connector, force_probe bypasses the response cache and
+    open breaker. The two checks can also be disabled independently. track_circuit
+    controls breaker updates, not reads.
     """
     role = role.strip().lower() if role else None
     if advisor_name.lower() == "auto" or requested_family:
@@ -2070,8 +2076,8 @@ def query_configured_advisor(
     try:
         return _execute_single_advisor(advisor, prompt, context=context, diff=diff, mode=mode, timeout=named_timeout,
                                        track_circuit=track_circuit, task=task, role=role,
-                                       respect_circuit=track_circuit and not force_probe, force_probe=force_probe,
-                                       use_cache=track_circuit)
+                                       respect_circuit=respect_circuit and not force_probe, force_probe=force_probe,
+                                       use_cache=use_cache and not force_probe)
     except RouteInCooldown:
         keys = advisor_circuit_args(advisor)
         reason = circuit_reason(*keys)

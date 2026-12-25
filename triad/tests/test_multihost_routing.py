@@ -468,6 +468,19 @@ def test_f2_alternate_uses_explicit_strengths_or_neutral_without_native_family()
     assert am._advisor_lane_strength(explicit, "long_context") == 0.7
 
 
+def test_same_family_overlay_keeps_host_judge_exclusion(env):
+    _config(env)
+    env[1].write_text(json.dumps({"advisors": [{
+        "name": "gemini-cli", "vendor": "google", "model_family": "gemini",
+        "billing": "local", "strengths": {"judge": 0},
+    }]}), encoding="utf-8")
+
+    route = am.get_active_advisor("gemini-cli:gemini", env[0])
+    assert route["_alternate_route"] and route["_native_route"]
+    assert route["strengths"] == {"judge": 0}
+    assert not am.advisor_can_judge(route)
+
+
 @pytest.mark.parametrize("failure", ["returned", "raised"])
 def test_f3_competition_tries_next_independent_judge(env, monkeypatch, failure):
     _config(env)
@@ -497,6 +510,59 @@ def test_f3_competition_tries_next_independent_judge(env, monkeypatch, failure):
     assert attempts == ["top", "antigravity"]
     assert (result["judge"], result["status"], result["quorum_met"]) == ("antigravity", "ok", True)
     assert result["synthesis"] == "Independent adjudication"
+
+
+def test_competition_still_synthesizes_when_one_peer_times_out_at_deadline(env, monkeypatch):
+    _config(env)
+    monkeypatch.setattr(competition, "get_advisors", lambda **_: am.get_advisors(env[0]))
+    monkeypatch.setattr(competition, "advisor_is_ready", lambda _: (True, ""))
+    budgets = iter((120, 120, 0))  # Brief, concurrent pair, then judge.
+    monkeypatch.setattr(competition, "_remaining_budget", lambda _: next(budgets))
+    attempts = []
+
+    def query(name, prompt, *, role=None, timeout, **_):
+        if role == "judge":
+            attempts.append((name, timeout, prompt))
+            return "Synthesis from the surviving peer"
+        if name == "codex":
+            raise TimeoutError("peer timed out")
+        return "Claude's surviving review"
+
+    monkeypatch.setattr(competition, "query_configured_advisor", query)
+    result = competition.query_competition_council("fixture")
+    (judge, timeout, prompt), = attempts
+    assert judge == result["judge"] == "antigravity"
+    assert 30 <= timeout <= 90
+    assert "Claude's surviving review" in prompt
+    assert "peer timed out" in result["responses"]["codex"]
+    assert result["synthesis"] == "Synthesis from the surviving peer"
+    assert result["status"] == "degraded"
+
+
+def test_competition_gives_top_judge_full_remainder_before_retry(env, monkeypatch):
+    _config(env)
+    hosts = am.get_advisors(env[0]) + [
+        {"name": name, "vendor": name, "billing": "local", "strengths": {"judge": strength}}
+        for name, strength in (("top", 1.0), ("second", 0.9))
+    ]
+    monkeypatch.setattr(competition, "get_advisors", lambda **_: hosts)
+    monkeypatch.setattr(competition, "advisor_is_ready", lambda _: (True, ""))
+    budgets = iter((120, 120, 60, 12))  # Brief, pair, first judge, retry.
+    monkeypatch.setattr(competition, "_remaining_budget", lambda _: next(budgets))
+    attempts = []
+
+    def query(name, _prompt, *, role=None, timeout, **_):
+        if role != "judge":
+            return f"{name} review"
+        attempts.append((name, timeout))
+        return "[Error: judge unavailable]" if name == "top" else "Independent adjudication"
+
+    monkeypatch.setattr(competition, "query_configured_advisor", query)
+    result = competition.query_competition_council("fixture")
+    judges, _ = competition._judge_candidates(("claude", "codex"), competition._competition_routes())
+    assert judges == ["top", "second", "antigravity"]
+    assert attempts == [("top", 60), ("second", 30)]
+    assert (result["judge"], result["status"]) == ("second", "ok")
 
 
 def test_f3_peer_override_defaults_off_stays_degraded_and_excludes_builder(env, monkeypatch):
@@ -547,6 +613,35 @@ def test_f4_read_only_doctor_and_tracked_force_probe_bypass_circuit_and_cache(en
     assert len(_rows(env)) == 2
 
 
+def test_read_only_llama_triage_checks_breaker_and_cache_unless_probing(env, monkeypatch):
+    cfg = _config(env)
+    cfg["advisors"].append(next(a for a in _tracked()["advisors"] if a["name"] == "llama"))
+    env[0].write_text(json.dumps(cfg), encoding="utf-8")
+    lookups = []
+    live_calls = []
+
+    def cached(*_):
+        lookups.append(True)
+        return None, "cached triage"
+
+    def live(*_, **__):
+        live_calls.append(True)
+        return "fresh triage"
+
+    monkeypatch.setattr(am, "_lookup_cached_advisor_response", cached)
+    monkeypatch.setattr(am, "_execute_single_advisor_raw", live)
+    assert _query(env, "llama", mode="passthrough", track_circuit=False) == "cached triage"
+    circuit.record_failure("llama", "weekly_limit")
+    before = circuit.circuit_state_path().read_bytes()
+    blocked = _query(env, "llama", mode="passthrough", track_circuit=False)
+    assert blocked.startswith("[Triad Circuit Open]")
+    assert lookups == [True] and not live_calls
+    assert _query(env, "llama", track_circuit=False, use_cache=False, respect_circuit=False) == "fresh triage"
+    assert _query(env, "llama", track_circuit=False, force_probe=True) == "fresh triage"
+    assert lookups == [True] and len(live_calls) == 2
+    assert circuit.circuit_state_path().read_bytes() == before
+
+
 def test_f4_pool_probe_keeps_newer_failure_and_ignores_older_sibling_completion(env, monkeypatch):
     now = 1_800_000_000
     monkeypatch.setattr(circuit.time, "time", lambda: now)
@@ -561,6 +656,21 @@ def test_f4_pool_probe_keeps_newer_failure_and_ignores_older_sibling_completion(
     circuit.record_success(route, call_start_time=now, quota_pool=pool, force_probe=True)
     circuit.record_failure("late:claude", "weekly_limit", call_start_time=now - 1, quota_pool=pool)
     assert not circuit.is_circuit_open(route, pool) and not circuit.is_circuit_open("late:claude")
+
+
+@pytest.mark.parametrize(("message", "valid"), [
+    ("resets at 2027-01-05 09:00 PST", False),
+    ("resets at 2027-01-05 at 9pm", False),
+    ("resets at 2027-01-05 09:00 (PST)", False),
+    ("resets at 2027-01-05T00:00:00Z (UTC)", True),
+    ("resets at 2027-01-05T01:00:00+01:00", True),
+    ("resets at 2027-01-05 (GMT).", True),
+    ("resets at 2027-01-05 UTC", True),
+    ("resets at 2027-01-05, retry later", True),
+])
+def test_reset_time_validates_naive_suffix(message, valid):
+    expected = datetime(2027, 1, 5, tzinfo=timezone.utc).timestamp() if valid else None
+    assert scan_advisor_limit(1, f"weekly limit; {message}", "") == ("weekly_limit", expected)
 
 
 def test_f4_auto_force_probe_uses_live_call_when_all_routes_are_open(env, monkeypatch):

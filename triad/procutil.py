@@ -165,13 +165,15 @@ def advisor_limit_class(text: Optional[str]) -> Optional[str]:
 
 _RESET_TOKEN = re.compile(
     r"^(?P<token>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
-    r"|\d{13}|\d{10}(?:\.\d+)?)(?=$|[\s.,;\)\]\"])", re.IGNORECASE,
+    r"|\d{13}|\d{10}(?:\.\d+)?)(?=$|[\s.,;!?)\]}\"])", re.IGNORECASE,
 )
+_NAIVE_RESET_SUFFIX = re.compile(r'\s*(?:(?:UTC|GMT|\((?:UTC|GMT)\))\s*)?(?:$|[.,;!?)\]}"])', re.IGNORECASE)
 
 
 def _parse_reset_at(value: str) -> Optional[float]:
-    """Parse an explicit epoch or ISO-8601 reset (naive timestamps are UTC)."""
-    match = _RESET_TOKEN.match(value.strip())
+    """Parse an epoch or ISO-8601 reset; reject ambiguous naive time suffixes."""
+    text = value.strip()
+    match = _RESET_TOKEN.match(text)
     if not match:
         return None
     value = match["token"].upper()
@@ -183,7 +185,11 @@ def _parse_reset_at(value: str) -> Optional[float]:
         if not re.match(r"\d{4}-\d\d-\d\d", value):
             return None
         parsed = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
-        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
+        if parsed.tzinfo is None:
+            if not _NAIVE_RESET_SUFFIX.match(text, match.end()):
+                return None
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
     except (ValueError, OverflowError, OSError):
         return None
 
