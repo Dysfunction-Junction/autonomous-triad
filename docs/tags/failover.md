@@ -1,6 +1,6 @@
 # Tag: `failover`
 
-[← index](../REPO_TAGS.md) · 10 files
+[← index](../REPO_TAGS.md) · 11 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -14,3 +14,4 @@
 | `triad/strikes.py` | `triad/dispatcher.py`<br>`triad/decision_log.py`<br>`triad/paths.py` | `how are builder task strikes tracked`<br>`when does strike 2 write to decision log` |
 | `triad/tests/test_advisor_manager.py` | `triad/advisor_manager.py` | `what does the advisor manager guarantee`<br>`which failover paths are covered` |
 | `triad/tests/test_circuit.py` | `triad/circuit.py` | `when does the breaker open and close`<br>`what is skipped while open` |
+| `triad/tests/test_multihost_routing.py` | `triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/competition.py`<br>`triad/guard.py` | `where are multi-host routing acceptance tests` |

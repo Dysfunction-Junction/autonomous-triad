@@ -12,11 +12,13 @@ implementation.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
 import socket
 import subprocess
+from datetime import datetime, timezone
 from typing import List, Optional
 
 _DIFF_GIT_PREFIX = "diff --git "
@@ -126,6 +128,120 @@ def _is_error_tag(tag: str) -> bool:
     return bool(re.search(r"\b(?:error|failure|failed)\s*:", tag) or re.search(r"\b(?:error|failure|failed)$", tag))
 
 
+class AdvisorResponse(str):
+    """String-compatible response with transport outcome, not a guess from the prose."""
+
+    def __new__(cls, text: str, status: str, limit_class: Optional[str] = None, reset_at: Optional[float] = None):
+        obj = super().__new__(cls, text)
+        obj.status = status
+        obj.limit_class = limit_class
+        obj.reset_at = reset_at
+        return obj
+
+    def __getnewargs__(self) -> tuple:
+        return (str(self), self.status, self.limit_class, self.reset_at)
+
+
+_LIMIT_TAGS = {
+    "weekly_limit": ("weekly limit",),
+    "session_limit": ("session limit", "usage limit"),
+    "rate_limit": ("rate limit",),
+}
+_DEFAULT_LIMIT_RULES = [
+    {"class": "weekly_limit", "contains": _LIMIT_TAGS["weekly_limit"]},
+    {"class": "session_limit", "contains": (*_LIMIT_TAGS["session_limit"], "quota exceeded")},
+    {"class": "rate_limit", "contains": (*_LIMIT_TAGS["rate_limit"], "429", "too many requests")},
+]
+
+
+def advisor_limit_class(text: Optional[str]) -> Optional[str]:
+    if isinstance(text, AdvisorResponse):
+        return text.limit_class
+    tag = (text or "").lstrip().partition("]")
+    if tag[1] and tag[0].startswith("[") and not tag[0].lower().startswith("[advisor auto-failover"):
+        return next((kind for kind, markers in _LIMIT_TAGS.items() if any(m in tag[0].lower() for m in markers)), None)
+    return None
+
+
+_RESET_TOKEN = re.compile(
+    r"^(?P<token>\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{13}|\d{10}(?:\.\d+)?)(?=$|[\s.,;!?)\]}\"])", re.IGNORECASE,
+)
+_NAIVE_RESET_SUFFIX = re.compile(r'\s*(?:(?:UTC|GMT|\((?:UTC|GMT)\))\s*)?(?:$|[.,;!?)\]}"])', re.IGNORECASE)
+
+
+def _parse_reset_at(value: str) -> Optional[float]:
+    """Parse an epoch or ISO-8601 reset; reject ambiguous naive time suffixes."""
+    text = value.strip()
+    match = _RESET_TOKEN.match(text)
+    if not match:
+        return None
+    value = match["token"].upper()
+    try:
+        if re.fullmatch(r"\d{10}(?:\.\d+)?", value):
+            return float(value)
+        if re.fullmatch(r"\d{13}", value):
+            return int(value) / 1000
+        if not re.match(r"\d{4}-\d\d-\d\d", value):
+            return None
+        parsed = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+        if parsed.tzinfo is None:
+            if not _NAIVE_RESET_SUFFIX.match(text, match.end()):
+                return None
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def explicit_host_error(output: str, patterns: Optional[dict]) -> bool:
+    """Only allow an opted-in structured host envelope to override rc=0."""
+    if (patterns or {}).get("error_envelope") != "claude_json_result" or not output.lstrip().startswith("{"):
+        return False
+    try:
+        envelope = json.loads(output)
+    except ValueError:
+        return False
+    return isinstance(envelope, dict) and envelope.get("type") == "result" and envelope.get("is_error") is True
+
+
+def scan_advisor_limit(returncode: int, stderr: str, output: str, patterns: Optional[dict] = None,
+                       *, host_error: bool = False, stdout: str = "") -> tuple[Optional[str], Optional[float]]:
+    if returncode == 0 and not host_error:
+        return None, None
+    patterns = patterns or {}
+    count = patterns.get("scan_lines", 20)
+    count = min(count, 20) if type(count) is int and count > 0 else 20
+    # Each stream has its own line budget; a long stderr banner cannot hide stdout.
+    lines = [line for stream in (stderr, output, stdout) for line in stream.split("\n", count)[:count]]
+    lowered = [line.lower() for line in lines]
+    rules = patterns.get("rules", _DEFAULT_LIMIT_RULES)
+    if not isinstance(rules, list):
+        rules = _DEFAULT_LIMIT_RULES
+    for kind in _LIMIT_TAGS:  # Most severe matching class wins across both streams.
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("class") != kind:
+                continue
+            markers = rule.get("contains") or ()
+            if not isinstance(markers, (list, tuple)):
+                continue
+            if not any((re.search(r"\b429\b", line) if m == "429" else m.lower() in line)
+                       for line in lowered for m in markers if isinstance(m, str) and m):
+                continue
+            reset_at = None
+            default_reset = r'(?:resets|try again)\s+(?:(?:at|on)\s+)?([^\r\n"]+)' if kind != "rate_limit" else None
+            regex = rule.get("reset_at_regex", default_reset)
+            if isinstance(regex, str):
+                try:
+                    for match in re.finditer(regex, "\n".join(lines), re.IGNORECASE):
+                        if match.lastindex and (reset_at := _parse_reset_at(match[1] or "")) is not None:
+                            break
+                except re.error:
+                    pass
+            return kind, reset_at
+    return None, None
+
+
 def classify_advisor_response(text: Optional[str]) -> str:
     """
     Classify a raw advisor response string into one of:
@@ -138,6 +254,8 @@ def classify_advisor_response(text: Optional[str]) -> str:
     so an otherwise-valid review that merely mentions the word "limit" in its body is
     never misclassified as a failure.
     """
+    if isinstance(text, AdvisorResponse):
+        return text.status
     s = (text or "").strip()
     if not s:
         return "empty"
@@ -149,10 +267,10 @@ def classify_advisor_response(text: Optional[str]) -> str:
     tag = s[1:close].lower()
     if tag.startswith("advisor auto-failover"):
         return "error" if "exhausted" in tag else "ok"
-    if any(k in tag for k in ("session limit", "rate limit", "usage limit", "weekly limit")):
+    if advisor_limit_class(s):
         return "limit"
     if "triad circuit" in tag:
-        return "limit" if any(k in tag for k in ("cooldown", "limit", "open")) else "error"
+        return "error"  # Untyped breaker notices do not imply a quota failure.
     if "timed out" in tag:
         return "timeout"
     return "error" if _is_error_tag(tag) else "ok"

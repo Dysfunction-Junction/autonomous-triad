@@ -22,7 +22,7 @@ try:
     from triad.circuit import snapshot_circuits, is_circuit_open, reset_circuit
     from triad.advisor_manager import (
         query_configured_advisor, get_advisors, advisor_is_ready,
-        _build_advisor_env, effective_advisor, is_test_advisor,
+        _build_advisor_env, advisor_circuit_args, effective_advisor, is_test_advisor,
     )
     from triad.guard import (
         GLOBAL_DENY_ENV, extract_advisor_models, find_present_denied_env,
@@ -39,7 +39,7 @@ except ImportError:
     from circuit import snapshot_circuits, is_circuit_open, reset_circuit
     from advisor_manager import (
         query_configured_advisor, get_advisors, advisor_is_ready,
-        _build_advisor_env, effective_advisor, is_test_advisor,
+        _build_advisor_env, advisor_circuit_args, effective_advisor, is_test_advisor,
     )
     from guard import (
         GLOBAL_DENY_ENV, extract_advisor_models, find_present_denied_env,
@@ -118,7 +118,8 @@ def _decode_codex_auth(auth_path: Path) -> Dict[str, Any]:
     return info
 
 
-def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claude_probe_timeout: int) -> Dict[str, Any]:
+def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claude_probe_timeout: int,
+                            *, config_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     claude_cfg = by_name.get("claude", {})
     claude_enabled = bool(claude_cfg.get("enabled", False))
     claude_path = get_connector_path("CLAUDE_PATH")
@@ -131,9 +132,13 @@ def _collect_claude_section(by_name: Dict[str, Any], probe_advisors: bool, claud
         "probe_detail": "",
     }
     if probe_advisors and claude["present"] and claude["enabled"]:
-        resp = query_configured_advisor("claude", "Respond with OK", mode="general", timeout=claude_probe_timeout, track_circuit=False)
+        resp = query_configured_advisor("claude", "Respond with OK", mode="general", timeout=claude_probe_timeout,
+                                         track_circuit=False, config_path=config_path,
+                                         use_cache=False, respect_circuit=False)
         kind = classify_advisor_response(resp)
-        if kind == "limit":
+        if resp.lstrip().startswith("[Triad Circuit Open]"):
+            claude["probe"] = "circuit_open"
+        elif kind == "limit":
             claude["probe"] = "limit"
         elif kind == "ok" and "OK" in resp:
             claude["probe"] = "online"
@@ -202,12 +207,15 @@ def _collect_hermes_section(by_name: Dict[str, Any]) -> Dict[str, Any]:
 
 def _advisor_is_usable(adv: Dict[str, Any], open_circuits: set, claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any]) -> bool:
     name = str(adv.get("name") or "")
-    if not name or name in open_circuits or is_circuit_open(name):
+    if not name:
+        return False
+    circuit_keys = advisor_circuit_args(adv)
+    if (len(circuit_keys) == 1 and name in open_circuits) or is_circuit_open(*circuit_keys):
         return False
     ready, _ = advisor_is_ready(adv)
     if not ready:
         return False
-    if name == "claude" and claude["probe"] in ("error", "limit", "missing"):
+    if name == "claude" and claude["probe"] in ("error", "limit", "missing", "circuit_open"):
         return False
     if name == "codex" and codex["status"] in ("expired", "missing", "disabled"):
         return False
@@ -236,16 +244,17 @@ def _collect_codex_warnings(codex: Dict[str, Any]) -> List[str]:
 
 def _collect_doctor_warnings(claude: Dict[str, Any], codex: Dict[str, Any], hermes: Dict[str, Any], circuits: Dict[str, Any]) -> List[str]:
     warnings: List[str] = []
-    if claude["probe"] == "limit" or is_circuit_open("claude"):
-        warnings.append("Claude Code is at its session limit; failover to the next advisor is armed.")
-    if claude["probe"] == "error":
+    if claude["probe"] == "limit":
+        warnings.append("Claude Code reported a usage or rate limit; failover to the next advisor is armed.")
+    if claude["probe"] in ("error", "circuit_open"):
         warnings.append(f"Claude Code probe failed: {claude['probe_detail']}")
     warnings.extend(_collect_codex_warnings(codex))
     if hermes["nous_enabled"] and not hermes["nous_authed"]:
         warnings.append("Nous advisor is enabled but no NOUS_API_KEY / Hermes auth.json token was found.")
-    for name, entry in (circuits.get("advisors") or {}).items():
-        if isinstance(entry, dict) and entry.get("state") == "open":
-            warnings.append(f"Advisor '{name}' circuit is open ({entry.get('reason')}, {entry.get('remaining_seconds', 0)}s remaining).")
+    for section, label in (("routes", "Advisor route"), ("pools", "Quota pool")):
+        for name, entry in (circuits.get(section) or {}).items():
+            if isinstance(entry, dict) and entry.get("state") == "open":
+                warnings.append(f"{label} '{name}' circuit is open ({entry.get('reason')}, {entry.get('remaining_seconds', 0)}s remaining).")
     return warnings
 
 
@@ -377,7 +386,7 @@ def collect_doctor_report(
     by_name = {a.get("name"): a for a in advisors}
     agy_path = get_connector_path("AGY_PATH")
     agy = {"binary": str(agy_path), "present": agy_path.exists()}
-    claude = _collect_claude_section(by_name, probe_advisors, claude_probe_timeout)
+    claude = _collect_claude_section(by_name, probe_advisors, claude_probe_timeout, config_path=config_path)
     codex = _collect_codex_section(by_name)
     hermes = _collect_hermes_section(by_name)
 
@@ -553,7 +562,8 @@ def _render_doctor_report(report: Dict[str, Any]) -> None:
     print(f"    - Subscription: Claude Pro (Flat-rate, $0 extra API cost) | advisors.json enabled={c['enabled']}")
     probe_text = {
         "online": "ONLINE & READY",
-        "limit": "PAUSED [Session Limit Hit] -> Auto-Failover armed",
+        "limit": f"PAUSED ({c['probe_detail']}) -> Auto-Failover armed",
+        "circuit_open": f"NOT PROBED ({c['probe_detail']})",
         "error": f"ERROR ({c['probe_detail']})",
         "skipped": "NOT PROBED (--quick)",
         "missing": "BINARY NOT FOUND",

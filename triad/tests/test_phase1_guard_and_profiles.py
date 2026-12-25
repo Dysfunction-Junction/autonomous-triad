@@ -38,15 +38,15 @@ from triad.profiles import profile_path, sync_profiles
 from triad.sync_manager import run_full_sync
 
 
-class TestSchemaV3(unittest.TestCase):
+class TestAdvisorSchema(unittest.TestCase):
     def setUp(self):
         clear_config_cache()
         clear_guard_warnings()
 
-    def test_tracked_advisors_json_is_schema_v3_with_expected_fields(self):
+    def test_tracked_advisors_json_is_schema_v4_with_expected_fields(self):
         with patch.dict(os.environ, {"TRIAD_NO_OVERLAY": "1"}):
             cfg = load_config()
-        self.assertEqual(cfg.get("schema_version"), 3)
+        self.assertEqual(cfg.get("schema_version"), 4)
         by_name = {a["name"]: a for a in cfg["advisors"]}
 
         expected_billing = {

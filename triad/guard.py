@@ -1,8 +1,8 @@
-"""Zero-PAYG guard and schema v3 validation helpers (`triad/guard.py`).
+"""Zero-PAYG guard and advisor schema validation helpers (`triad/guard.py`).
 
 Enforces deny-by-default environment stripping for metered API keys and base-URL
 overrides, validates advisor billing classes and model slugs, and provides
-schema v3 field accessors without any eager filesystem, network, or subprocess
+schema field accessors without any eager filesystem, network, or subprocess
 probing at import time.
 """
 
@@ -17,7 +17,7 @@ import re
 import sys
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
-SCHEMA_VERSION_CURRENT = 3
+SCHEMA_VERSION_CURRENT = 4
 
 VALID_BILLING_CLASSES: FrozenSet[str] = frozenset({"subscription", "free_tier", "local"})
 VALID_ADVISOR_ROLES: FrozenSet[str] = frozenset({"advisor", "builder", "reviewer"})
@@ -98,7 +98,7 @@ def is_base_url_override_enabled(advisor_name: str, environ: Optional[Mapping[st
 
 def get_advisor_vendor(advisor: Mapping[str, Any]) -> str:
     """Return normalized vendor identifier for an advisor."""
-    raw = advisor.get("vendor")
+    raw = advisor.get("model_vendor") or advisor.get("vendor")
     if isinstance(raw, str) and raw.strip():
         return raw.strip().lower()
     return ""
@@ -227,6 +227,14 @@ def check_advisor_zero_payg(
 
     Returns ``(allowed, error_message, warning_message)``.
     """
+    if advisor.get("_alternate_route"):
+        if advisor.get("zero_payg_verified") is not True or advisor.get("tos_automation_verified") is not True:
+            return (False, "Alternate route requires explicit zero-PAYG and ToS verification.", None)
+        if not all(isinstance(advisor.get(k), str) and advisor[k].strip() for k in ("model", "model_flag", "model_vendor", "quota_pool")):
+            return (False, "Alternate route requires explicit model, model flag, model vendor and quota pool.", None)
+        if not re.fullmatch(r"--?[\w-]+", advisor["model_flag"]) or advisor["model"].lstrip().startswith("-"):
+            return (False, "Invalid alternate route model or flag.", None)
+
     for candidate in (model, advisor.get("model")):
         if isinstance(candidate, str) and candidate.strip():
             err = validate_model_slug(candidate)
@@ -235,6 +243,8 @@ def check_advisor_zero_payg(
 
     status, msg = validate_billing(advisor)
     if status == "unknown":
+        return (False, msg, None)
+    if status == "missing" and advisor.get("_alternate_route"):
         return (False, msg, None)
     if status == "missing":
         return _check_missing_billing(advisor, msg, enforce_missing_billing, warn_stream)
@@ -268,6 +278,9 @@ def strip_metered_env(
     """Return a copy of *env* with all metered API keys and base-URL overrides stripped."""
     source_env = os.environ if host_environ is None else host_environ
     deny_upper = {k.upper() for k in get_advisor_deny_env(advisor)}
+    if advisor.get("_alternate_route"):
+        # Host-level exceptions must never enable metered fallback on another model.
+        return {k: v for k, v in env.items() if k.upper() not in deny_upper}
     exempt = _exempt_api_keys(advisor, source_env)
     name = str(advisor.get("name") or "").strip().lower()
     if is_base_url_override_enabled(name, source_env):
