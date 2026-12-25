@@ -402,6 +402,9 @@ def test_f1_f7_f9_f10_builder_weekly_limit_uses_native_route_pool_and_reset(env,
         yield env[0].parent
 
     class FixtureDockerRunner(dispatcher.DockerRunner):
+        def has_profile(self, profile: str) -> bool:
+            return profile == "fixture"
+
         def run(self, *, workspace, profile, timeout):
             assert workspace == env[0].parent and profile == "fixture" and timeout == 10
             return subprocess.CompletedProcess(["fixture"], 1, stdout=message, stderr="  benign warning  ")

@@ -120,6 +120,9 @@ class _FakeDockerRunner:
     def available(self):
         return self._ok, self._reason
 
+    def has_profile(self, profile):
+        return profile == "codex-builder"
+
     def run(self, *, workspace, profile, timeout):
         if self._fail_run:
             raise IsolationUnavailable("daemon dropped")
@@ -180,6 +183,10 @@ class TestBuilderContainment(unittest.TestCase):
         ok_dk, backend_dk, _ = validate_builder_containment(adv, containment="docker", docker_runner=_FakeDockerRunner(ok=True))
         self.assertTrue(ok_dk)
         self.assertEqual(backend_dk, "docker")
+
+        unavailable = _FakeDockerRunner(ok=False)
+        self.assertEqual(validate_builder_containment(adv, containment="auto", docker_runner=unavailable)[:2], (True, "sandbox"))
+        self.assertEqual(validate_builder_containment(adv, containment="docker", docker_runner=unavailable), (False, "", "docker disabled in test"))
 
         with tempfile.TemporaryDirectory() as td:
             wt = Path(td)
@@ -506,6 +513,60 @@ class TestStrikesAndDispatcherFlow(unittest.TestCase):
             ))
         self.assertTrue(mock_run.called)
         self.assertEqual(json.loads(buf.getvalue())["status"], "verified")
+
+
+@pytest.mark.parametrize("containment", ["sandbox", "auto", "docker"])
+def test_cli_execute_containment_with_no_registered_docker_profile(tmp_path, monkeypatch, capsys, containment):
+    repo = _init_temp_git_repo(tmp_path / "repo")
+    cfg = _write_test_advisors_config(tmp_path / "advisors.json")
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    data["advisors"][0]["role_overrides"]["builder"]["docker_profile"] = "unregistered-builder"
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TRIAD_NO_OVERLAY", "1")
+    monkeypatch.setenv("TRIAD_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TRIAD_CIRCUIT_PATH", str(tmp_path / "circuit.json"))
+    clear_config_cache()
+
+    def edit_worktree(advisor, prompt, *, role, worktree_dir, **kwargs):
+        assert advisor["name"] == "codex"
+        assert role == "builder"
+        assert worktree_dir != repo
+        (worktree_dir / "app.py").write_text("def greet():\n    return 'world'\n", encoding="utf-8")
+        return "Edited app.py"
+
+    args = SimpleNamespace(prompt=["Fix", "app.py"], execute=True, json=True, lane="coding", config=cfg, containment=containment)
+    with patch("triad.router.advisor_is_ready", return_value=(True, "")), \
+         patch("triad.dispatcher.GLOBAL_MODEL_SESSION_LIMITER.acquire", side_effect=lambda **kw: nullcontext()), \
+         patch("triad.dispatcher._execute_single_advisor_raw", side_effect=edit_worktree) as sandbox, \
+         patch("triad.dispatcher._run_worktree_gate", return_value=(True, "")), \
+         patch("triad.dispatcher.run_blind_review", return_value={"advisor_failure": False, "approved": True}), \
+         patch("triad.dispatcher.DockerRunner.available", return_value=(True, "ok")) as docker_probe:
+        if containment == "sandbox":
+            with patch("triad.dispatcher.DockerRunner", side_effect=AssertionError("sandbox touched Docker")) as runner:
+                cmd_dispatch(args)
+                runner.assert_not_called()
+        elif containment == "docker":
+            with pytest.raises(SystemExit) as exc:
+                cmd_dispatch(args)
+            assert exc.value.code == 1
+        else:
+            cmd_dispatch(args)
+
+        result = json.loads(capsys.readouterr().out)
+        docker_probe.assert_not_called()
+        assert result["strikes"] == 0
+        assert result["applied"] is False
+        if containment == "docker":
+            sandbox.assert_not_called()
+            assert result["ok"] is False
+            assert result["status"] == "no_contained_builder"
+            assert "unregistered-builder" in result["summary"]
+        else:
+            sandbox.assert_called_once()
+            assert result["ok"] is True
+            assert result["status"] == "verified"
+            assert result["containment"] == "sandbox"
 
 
 if __name__ == "__main__":

@@ -185,6 +185,10 @@ class DockerRunner:
 
     # -- runtime checks -------------------------------------------------------------------------
 
+    def has_profile(self, profile: str) -> bool:
+        """Return whether the profile is registered, without probing Docker."""
+        return profile in self._profiles
+
     def available(self, refresh: bool = False) -> Tuple[bool, str]:
         """(ok, reason). Cheap daemon ping; cached after the first success."""
         if self._checked and self._checked[0] and not refresh:
