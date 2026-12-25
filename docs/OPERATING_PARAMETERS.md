@@ -1,7 +1,7 @@
 # Agent Operating Parameters
 
 **Tags:** cost, routing, verification, ops-runbook, advisor
-**Links:** AGENTS.md, GLOSSARY.md, docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md, docs/adr/0001-split-decision-run-usage-records.md, triad/guard.py, triad/advisors.json, triad/decision_log.py
+**Links:** AGENTS.md, docs/ENGINEERING_STANDARD.md, GLOSSARY.md, docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md, docs/adr/0001-split-decision-run-usage-records.md, triad/guard.py, triad/advisors.json, triad/decision_log.py
 **Queries:** "what are the agent operating parameters", "how should an agent conserve tokens and route work", "when must an agent ask before acting"
 
 **Adopted:** 2026-12-08
@@ -63,6 +63,8 @@ These are the rules from this repository and the shared `C:\Users\micha\AGENTS.m
 3. **Criticize constructively.** No condescension, dismissive phrasing, or adversarial framing. Pair each concern with a practical next step.
 4. **Stay honest.** No empty praise and no automatic agreement; disagree when the facts warrant it.
 5. **Explain plainly.** Assume capability, not familiarity. Define unfamiliar terms instead of assuming the reader knows them.
+
+What a repository and a change must look like when the work is done: `docs/ENGINEERING_STANDARD.md`.
 
 ---
 
