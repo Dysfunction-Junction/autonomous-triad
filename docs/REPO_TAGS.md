@@ -1,7 +1,7 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `docs/engineering-standard` · commit `e272c9e` · 153 tracked files.
+> Source: `git ls-files` · branch `docs/approval-service-home` · commit `71b0439` · 153 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
@@ -42,6 +42,9 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/adr/0005-hybrid-compaction-checkpoints.md` | `agent`<br>`cost`<br>`verification`<br>`ops-runbook` | `GLOSSARY.md`<br>`triad/agent/runtime.py`<br>`docs/OPERATING_PARAMETERS.md` |
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `GLOSSARY.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/triad_engine.py`<br>`triad/guard.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
 | `docs/archive/GC_F9_RETIRED_METRICS.md` | `ops-runbook`<br>`tooling` | `triad/cli/doctor.py` |
+| `docs/archive/HERMES_HANDOFF_2026-10-02.md` | `ops-runbook`<br>`failover`<br>`bench` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` |
+| `docs/archive/HERMES_HANDOFF_2026-10-03.md` | `ops-runbook`<br>`sync` | `triad/paths.py`<br>`docs/ARCHITECTURE.md` |
+| `docs/archive/HERMES_HANDOFF_2026-10-27.md` | `ops-runbook`<br>`agent`<br>`routing`<br>`local-llm` | `triad/agent/router.py`<br>`triad/agent/runtime.py`<br>`docs/ARCHITECTURE.md` |
 | `docs/BLUEPRINT.md` | `advisor`<br>`review`<br>`failover`<br>`cost` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` |
 | `docs/ENGINEERING_STANDARD.md` | `ops-runbook`<br>`verification`<br>`worktree` | `docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`AGENTS.md` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` |
@@ -55,9 +58,6 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/TRIAD_V34_UNIFICATION_SPEC.md` | `sync`<br>`engine`<br>`verification`<br>`review` | `docs/TRIAD_UPGRADE_SPEC.md`<br>`scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_MERGE_MAP.md` |
 | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md` | `routing`<br>`cost`<br>`advisor`<br>`review`<br>`ledger` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/cli/doctor.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` |
 | `GLOSSARY.md` | `advisor`<br>`routing`<br>`review`<br>`ledger`<br>`protocol-contract` | `AGENTS.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md` |
-| `HERMES_HANDOFF_2026-10-02.md` | `ops-runbook`<br>`failover`<br>`bench` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` |
-| `HERMES_HANDOFF_2026-10-03.md` | `ops-runbook`<br>`sync` | `triad/paths.py`<br>`docs/ARCHITECTURE.md` |
-| `HERMES_HANDOFF_2026-10-27.md` | `ops-runbook`<br>`agent`<br>`routing`<br>`local-llm` | `triad/agent/router.py`<br>`triad/agent/runtime.py`<br>`docs/ARCHITECTURE.md` |
 | `pyproject.toml` | `cli`<br>`ops-runbook` | `triad/triad_engine.py`<br>`bin/triad` |
 | `README.md` | `engine`<br>`advisor`<br>`cli`<br>`routing`<br>`ops-runbook` | `triad/triad_engine.py`<br>`triad/advisors.json`<br>`docs/ARCHITECTURE.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`bin/triad` |
 | `scripts/download_swebench.py` | `bench`<br>`tooling` | `triad/bench/swebench_instances.json`<br>`triad/bench/swebench_runner.py` |
