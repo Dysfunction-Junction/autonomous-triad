@@ -45,11 +45,12 @@ These are the rules from this repository and the shared `C:\Users\micha\AGENTS.m
 3. **Verify against disk.** Check real paths, signatures, and schemas before writing integration code. No speculative edits.
 4. **Failures stop the work.** Exhausted retries, a non-`RESILIENT` adversarial verdict, or a missing daemon token are hard stops, not warnings.
 5. **Red-team findings become tests.** A finding that cannot be reproduced is a hypothesis, not a defect.
+6. **Keep the exit code.** A pipe such as `| tail` can hide a failure. Check the real exit code before you call a command successful.
 
 ## 5. Workflow and safety
 
 1. **Commit without asking.** Push a feature branch of the owner's own repository without asking.
-2. **Ask before:** pushing to `main`/`master`, deleting data, force-pushing, deploying to production, spending money, or publishing outside this machine.
+2. **Ask before:** pushing to `main`/`master`, deleting data, force-pushing, deploying to production, spending money, or publishing outside this machine. A yes covers only the step it names: a yes to merge is not a yes to deploy or to restart a service.
 3. **Leave other repos alone** unless named, even on a "commit everything" request.
 4. **Commit first, then append the Decision Record.** Commit on the feature branch, then append a Decision Record block (`intent`, `reasoning`, `touches`, `verification`, `commit` SHA) to `decision_log.py` without amending.
 5. **Claim paths before substantive work**, release when done, and respect other agents' live claims.
@@ -64,7 +65,7 @@ These are the rules from this repository and the shared `C:\Users\micha\AGENTS.m
 4. **Stay honest.** No empty praise and no automatic agreement; disagree when the facts warrant it.
 5. **Explain plainly.** Assume capability, not familiarity. Define unfamiliar terms instead of assuming the reader knows them.
 
-What a repository and a change must look like when the work is done: `docs/ENGINEERING_STANDARD.md`.
+What a repository and a change must look like when the work is done: `docs/ENGINEERING_STANDARD.md`. It is the default for all work, together with this file.
 
 ---
 
