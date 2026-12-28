@@ -6,12 +6,16 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 try:
     from triad.advisor_manager import (
         GLOBAL_MODEL_SESSION_LIMITER,
+        advisor_circuit_args,
+        expand_advisor_routes,
+        _record_circuit_outcome,
         _advisor_lane_strength,
         _execute_single_advisor_raw,
         _safe_priority,
@@ -38,6 +42,9 @@ try:
 except ImportError:
     from advisor_manager import (  # type: ignore
         GLOBAL_MODEL_SESSION_LIMITER,
+        advisor_circuit_args,
+        expand_advisor_routes,
+        _record_circuit_outcome,
         _advisor_lane_strength,
         _execute_single_advisor_raw,
         _safe_priority,
@@ -100,7 +107,7 @@ def _evaluate_reviewer_candidate(
     allowed, guard_err, _ = check_advisor_zero_payg(eff)
     if not allowed:
         return None, f"{name}: {guard_err or 'blocked by zero-PAYG guard'}"
-    if is_circuit_open(name):
+    if is_circuit_open(*advisor_circuit_args(eff)):
         return None, f"{name}: circuit open"
 
     score = _reviewer_score(eff, lane)
@@ -137,7 +144,7 @@ def select_blind_reviewers(
 
     scored: List[Tuple[float, int, str, Dict[str, Any]]] = []
     notes: List[str] = []
-    for adv in pool:
+    for adv in expand_advisor_routes(pool):
         row, skip_reason = _evaluate_reviewer_candidate(adv, builder_vendor, lane, check_ready)
         if row is not None:
             scored.append(row)
@@ -198,13 +205,18 @@ def _execute_single_blind_reviewer(
     with GLOBAL_MODEL_SESSION_LIMITER.acquire(timeout=timeout):
         if executor_fn is not None:
             return executor_fn(reviewer, review_prompt, role="reviewer", timeout=timeout)
-        return _execute_single_advisor_raw(
+        if is_circuit_open(*advisor_circuit_args(reviewer)):
+            return "[Triad Circuit Open]: Reviewer entered cooldown while waiting for a session slot."
+        started = time.time()
+        result = _execute_single_advisor_raw(
             reviewer,
             review_prompt,
             mode="passthrough",
             timeout=timeout,
             role="reviewer",
         )
+        _record_circuit_outcome(reviewer, result, call_start_time=started)
+        return result
 
 
 def _persist_blind_verdict(
@@ -294,6 +306,7 @@ def run_blind_review(
         approved_item = kind == "ok" and is_approved_verdict(raw_resp)
         reviews.append({
             "reviewer": str(rev.get("name") or ""),
+            "route_id": rev.get("route_id"),
             "vendor": get_advisor_vendor(rev),
             "kind": kind,
             "approved": approved_item,

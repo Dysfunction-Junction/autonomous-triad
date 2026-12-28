@@ -1,6 +1,6 @@
 # Tag: `test-fixture`
 
-[← index](../REPO_TAGS.md) · 32 files
+[← index](../REPO_TAGS.md) · 33 files
 
 | File | Links | Queries |
 | --- | --- | --- |
@@ -23,6 +23,7 @@
 | `triad/tests/test_morpho_sh0.py` | `triad/morpho.py`<br>`triad/morphogenetic.py`<br>`triad/ts_verify/__init__.py` | `how are SH-0 gates and TypeScript verification tested` |
 | `triad/tests/test_morphogenetic_gates.py` | `triad/morphogenetic.py`<br>`triad/docker_runner.py` | `is the engine flag default off`<br>`what is the diff-size cap`<br>`is a reproduction test required` |
 | `triad/tests/test_morphogenetic.py` | `triad/morphogenetic.py` | `what does the engine rewrite`<br>`which gates are exercised` |
+| `triad/tests/test_multihost_routing.py` | `triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/competition.py`<br>`triad/guard.py` | `where are multi-host routing acceptance tests` |
 | `triad/tests/test_notifier.py` | `triad/notifier.py` | `what payload is sent to the phone`<br>`how is a failed delivery handled` |
 | `triad/tests/test_nous_bridge.py` | `triad/nous_bridge.py` | `which cascade order is asserted`<br>`what happens on timeout` |
 | `triad/tests/test_phase1_guard_and_profiles.py` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` | `are all metered API keys and base URLs stripped`<br>`does doctor --strict flag unknown billing`<br>`does profiles --check exit 2 on drift` |

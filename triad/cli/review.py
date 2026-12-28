@@ -235,7 +235,8 @@ def _run_competition_session(
             print(f"\n❌ [Competition Mode] Review evaluation failed with status: {session.get('status')}", file=sys.stderr)
             sys.exit(1)
         if session.get("status") == "degraded" or not session.get("quorum_met"):
-            print("\n⚠️ [Competition Mode Warning] Review ran in degraded mode (quorum not met; single-advisor fallback)", file=sys.stderr)
+            detail = "peer judge; no independent adjudication" if session.get("degraded_peer_judge") else "quorum not met"
+            print(f"\n⚠️ [Competition Mode Warning] Review ran in degraded mode ({detail})", file=sys.stderr)
 
 
 def cmd_review(args, env: Optional[Dict[str, str]] = None):

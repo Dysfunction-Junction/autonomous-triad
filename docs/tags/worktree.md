@@ -1,10 +1,11 @@
 # Tag: `worktree`
 
-[← index](../REPO_TAGS.md) · 11 files
+[← index](../REPO_TAGS.md) · 12 files
 
 | File | Links | Queries |
 | --- | --- | --- |
 | `docs/adr/0003-execution-sandbox-boundary.md` | `triad/worktree.py`<br>`triad/dispatcher.py`<br>`docs/adr/0004-proof-based-adversarial-council.md` | `why is a git worktree not a security sandbox`<br>`what is required before running challenger snippets` |
+| `docs/ENGINEERING_STANDARD.md` | `docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`AGENTS.md` | `what must every repository have`<br>`when is a change done`<br>`where do decisions and handoffs go`<br>`when do I delete a worktree` |
 | `triad/agent/tools.py` | `triad/agent/runtime.py` | `which workspace tools can the agent call`<br>`what does the shell tool refuse to do` |
 | `triad/cli/hook.py` | `triad/worktree.py`<br>`triad/cli/mesh.py` | `how do I install the pre-commit hook`<br>`what does the hook run`<br>`how does self-healing apply a fix` |
 | `triad/dispatcher.py` | `triad/router.py`<br>`triad/strikes.py`<br>`triad/blind_review.py`<br>`triad/worktree.py`<br>`triad/patching.py`<br>`triad/docker_runner.py` | `how does triad dispatch builders safely in isolated worktrees`<br>`how does apply-verified promote worktree diffs` |

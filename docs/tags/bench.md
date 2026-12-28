@@ -4,7 +4,7 @@
 
 | File | Links | Queries |
 | --- | --- | --- |
-| `HERMES_HANDOFF_2026-10-02.md` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` | `what shipped in the circuit breaker and bench env work`<br>`which branch landed it` |
+| `docs/archive/HERMES_HANDOFF_2026-10-02.md` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` | `what shipped in the circuit breaker and bench env work`<br>`which branch landed it` |
 | `scripts/download_swebench.py` | `triad/bench/swebench_instances.json`<br>`triad/bench/swebench_runner.py` | `how do I refresh the SWE-bench instance list`<br>`where does the benchmark data come from` |
 | `scripts/generate_cases_v2.py` | `scripts/generate_cases.py`<br>`triad/bench/cases/` | `what makes a hardened case`<br>`which negative cases exist` |
 | `scripts/generate_cases.py` | `scripts/generate_cases_v2.py`<br>`triad/bench/cases_v1/` | `how were the v1 bench cases generated`<br>`why are there two case generators` |

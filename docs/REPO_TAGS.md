@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `fix/unseen-files-never-approved` · commit `6b26b0b` · 151 tracked files.
+> Source: `git ls-files` · branch `docs/approval-service-home` · commit `71b0439` · 153 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 150 / 151 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 152 / 153 files carry a tag header (99.3%). 1 untagged.
 
 ## How to read this
 
@@ -42,10 +42,14 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/adr/0005-hybrid-compaction-checkpoints.md` | `agent`<br>`cost`<br>`verification`<br>`ops-runbook` | `GLOSSARY.md`<br>`triad/agent/runtime.py`<br>`docs/OPERATING_PARAMETERS.md` |
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `GLOSSARY.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/triad_engine.py`<br>`triad/guard.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
 | `docs/archive/GC_F9_RETIRED_METRICS.md` | `ops-runbook`<br>`tooling` | `triad/cli/doctor.py` |
+| `docs/archive/HERMES_HANDOFF_2026-10-02.md` | `ops-runbook`<br>`failover`<br>`bench` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` |
+| `docs/archive/HERMES_HANDOFF_2026-10-03.md` | `ops-runbook`<br>`sync` | `triad/paths.py`<br>`docs/ARCHITECTURE.md` |
+| `docs/archive/HERMES_HANDOFF_2026-10-27.md` | `ops-runbook`<br>`agent`<br>`routing`<br>`local-llm` | `triad/agent/router.py`<br>`triad/agent/runtime.py`<br>`docs/ARCHITECTURE.md` |
 | `docs/BLUEPRINT.md` | `advisor`<br>`review`<br>`failover`<br>`cost` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` |
+| `docs/ENGINEERING_STANDARD.md` | `ops-runbook`<br>`verification`<br>`worktree` | `docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`AGENTS.md` |
 | `docs/HERMES_HANDOFF_2026-11-23_REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `docs/REPO_KNOWLEDGE.md`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md`<br>`triad/repo_index.py` |
 | `docs/HERMES_HANDOFF_2026-12-04_SONARCLOUD.md` | `verification`<br>`triage` | `README.md`<br>`docs/REPO_KNOWLEDGE.md` |
-| `docs/OPERATING_PARAMETERS.md` | `cost`<br>`routing`<br>`verification`<br>`ops-runbook`<br>`advisor` | `AGENTS.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` |
+| `docs/OPERATING_PARAMETERS.md` | `cost`<br>`routing`<br>`verification`<br>`ops-runbook`<br>`advisor` | `AGENTS.md`<br>`docs/ENGINEERING_STANDARD.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` |
 | `docs/REPO_KNOWLEDGE.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/2026-11-23_REPO_KNOWLEDGE_RESEARCH.md` |
 | `docs/superpowers/specs/2026-11-23-repo-knowledge-design.md` | `tooling`<br>`local-llm`<br>`ops-runbook` | `triad/repo_index.py`<br>`scripts/setup-repo-knowledge.ps1`<br>`docs/REPO_KNOWLEDGE.md` |
 | `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `advisor`<br>`cost`<br>`review`<br>`routing`<br>`ledger`<br>`verification` | `GLOSSARY.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` |
@@ -54,9 +58,6 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/TRIAD_V34_UNIFICATION_SPEC.md` | `sync`<br>`engine`<br>`verification`<br>`review` | `docs/TRIAD_UPGRADE_SPEC.md`<br>`scripts/triad_unify_audit.py`<br>`docs/TRIAD_V34_MERGE_MAP.md` |
 | `docs/ZERO_PAYG_ROUTER_PROPOSAL.md` | `routing`<br>`cost`<br>`advisor`<br>`review`<br>`ledger` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/cli/doctor.py`<br>`docs/TRIAD_V34_UNIFICATION_SPEC.md` |
 | `GLOSSARY.md` | `advisor`<br>`routing`<br>`review`<br>`ledger`<br>`protocol-contract` | `AGENTS.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md` |
-| `HERMES_HANDOFF_2026-10-02.md` | `ops-runbook`<br>`failover`<br>`bench` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` |
-| `HERMES_HANDOFF_2026-10-03.md` | `ops-runbook`<br>`sync` | `triad/paths.py`<br>`docs/ARCHITECTURE.md` |
-| `HERMES_HANDOFF_2026-10-27.md` | `ops-runbook`<br>`agent`<br>`routing`<br>`local-llm` | `triad/agent/router.py`<br>`triad/agent/runtime.py`<br>`docs/ARCHITECTURE.md` |
 | `pyproject.toml` | `cli`<br>`ops-runbook` | `triad/triad_engine.py`<br>`bin/triad` |
 | `README.md` | `engine`<br>`advisor`<br>`cli`<br>`routing`<br>`ops-runbook` | `triad/triad_engine.py`<br>`triad/advisors.json`<br>`docs/ARCHITECTURE.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`bin/triad` |
 | `scripts/download_swebench.py` | `bench`<br>`tooling` | `triad/bench/swebench_instances.json`<br>`triad/bench/swebench_runner.py` |
@@ -154,6 +155,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `triad/tests/test_morpho_sh0.py` | `morphogenetic`<br>`verification`<br>`test-fixture` | `triad/morpho.py`<br>`triad/morphogenetic.py`<br>`triad/ts_verify/__init__.py` |
 | `triad/tests/test_morphogenetic_gates.py` | `morphogenetic`<br>`docker`<br>`verification`<br>`test-fixture` | `triad/morphogenetic.py`<br>`triad/docker_runner.py` |
 | `triad/tests/test_morphogenetic.py` | `morphogenetic`<br>`test-fixture` | `triad/morphogenetic.py` |
+| `triad/tests/test_multihost_routing.py` | `advisor`<br>`failover`<br>`test-fixture` | `triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/competition.py`<br>`triad/guard.py` |
 | `triad/tests/test_notifier.py` | `notify`<br>`test-fixture` | `triad/notifier.py` |
 | `triad/tests/test_nous_bridge.py` | `nous`<br>`test-fixture` | `triad/nous_bridge.py` |
 | `triad/tests/test_phase1_guard_and_profiles.py` | `advisor`<br>`cost`<br>`sync`<br>`verification`<br>`test-fixture` | `triad/guard.py`<br>`triad/profiles.py`<br>`triad/cli/doctor.py`<br>`triad/cli/profiles.py`<br>`triad/advisor_manager.py` |
@@ -181,7 +183,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 31 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 32 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 11 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 5 | [tags/cache.md](tags/cache.md) |
@@ -191,7 +193,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docker` | 11 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
-| `failover` | 10 | [tags/failover.md](tags/failover.md) |
+| `failover` | 11 | [tags/failover.md](tags/failover.md) |
 | `intent` | 7 | [tags/intent.md](tags/intent.md) |
 | `ledger` | 13 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
@@ -199,7 +201,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `morphogenetic` | 7 | [tags/morphogenetic.md](tags/morphogenetic.md) |
 | `notify` | 3 | [tags/notify.md](tags/notify.md) |
 | `nous` | 2 | [tags/nous.md](tags/nous.md) |
-| `ops-runbook` | 38 | [tags/ops-runbook.md](tags/ops-runbook.md) |
+| `ops-runbook` | 39 | [tags/ops-runbook.md](tags/ops-runbook.md) |
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 18 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 26 | [tags/review.md](tags/review.md) |
@@ -207,11 +209,11 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
-| `test-fixture` | 32 | [tags/test-fixture.md](tags/test-fixture.md) |
+| `test-fixture` | 33 | [tags/test-fixture.md](tags/test-fixture.md) |
 | `tooling` | 20 | [tags/tooling.md](tags/tooling.md) |
 | `triage` | 4 | [tags/triage.md](tags/triage.md) |
-| `verification` | 46 | [tags/verification.md](tags/verification.md) |
-| `worktree` | 11 | [tags/worktree.md](tags/worktree.md) |
+| `verification` | 47 | [tags/verification.md](tags/verification.md) |
+| `worktree` | 12 | [tags/worktree.md](tags/worktree.md) |
 
 ## Backfill backlog
 

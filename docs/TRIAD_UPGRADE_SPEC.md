@@ -82,7 +82,7 @@ Delete the `ollama` entry and add:
 - `skills/claude-advisor/advisor.py` (305, 335) and `SKILL.md`: rename.
 - `README.md`: update the mermaid node `O["llama.cpp qwen3 :8080"]`, the zero-cost list, the role table and the Ollama text in §3.5.
 - `docs/BLUEPRINT.md`: same rename.
-- `HERMES_HANDOFF_2026-10-27.md` is a historical record. Leave it unchanged and add a note pointing to this spec.
+- `docs/archive/HERMES_HANDOFF_2026-10-27.md` is a historical record. Leave it unchanged and add a note pointing to this spec.
 
 ### 1.9 Tests
 - `test_advisor_manager.py` (5 hits) and `test_intent_engine.py` (1 hit): rename the expectations.

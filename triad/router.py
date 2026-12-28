@@ -23,6 +23,7 @@ try:
     from triad.advisor_manager import (
         _advisor_lane_strength,
         _safe_priority,
+        advisor_circuit_args,
         advisor_is_ready,
         dispatch_allowed,
         effective_advisor,
@@ -39,6 +40,7 @@ except ImportError:
     from advisor_manager import (
         _advisor_lane_strength,
         _safe_priority,
+        advisor_circuit_args,
         advisor_is_ready,
         dispatch_allowed,
         effective_advisor,
@@ -211,7 +213,6 @@ def _evaluate_candidate(
     role: str,
     est_chars: int,
 ) -> Tuple[Optional[Tuple[float, int, Dict[str, Any]]], Optional[str]]:
-    name = str(adv.get("name") or "unknown")
     if not adv.get("enabled", True):
         return None, "disabled"
     if not dispatch_allowed(adv):
@@ -231,7 +232,7 @@ def _evaluate_candidate(
     allowed, guard_err, _ = check_advisor_zero_payg(eff)
     if not allowed:
         return None, guard_err or "blocked by zero-PAYG guard"
-    if is_circuit_open(name):
+    if is_circuit_open(*advisor_circuit_args(eff)):
         return None, "circuit open"
     if _is_windows() and est_chars > WINDOWS_ARGV_CHAR_LIMIT and eff.get("input_mode") == "arg":
         return None, f"argv input_mode exceeds {WINDOWS_ARGV_CHAR_LIMIT}-char Windows limit"
