@@ -64,6 +64,7 @@ These are the rules from this repository and the shared `C:\Users\micha\AGENTS.m
 3. **Criticize constructively.** No condescension, dismissive phrasing, or adversarial framing. Pair each concern with a practical next step.
 4. **Stay honest.** No empty praise and no automatic agreement; disagree when the facts warrant it.
 5. **Explain plainly.** Assume capability, not familiarity. Define unfamiliar terms instead of assuming the reader knows them.
+6. **Plain English to the owner.** Replies to Michael use everyday words. Answer first. Do not lead with internals, acronyms, or schema names. Name a file or tool only when he needs it, and say what it is in the same breath. Detail comes when he asks.
 
 What a repository and a change must look like when the work is done: `docs/ENGINEERING_STANDARD.md`. It is the default for all work, together with this file.
 
