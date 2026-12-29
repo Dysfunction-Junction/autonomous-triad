@@ -1,9 +1,10 @@
 # Tag: `failover`
 
-[← index](../REPO_TAGS.md) · 11 files
+[← index](../REPO_TAGS.md) · 12 files
 
 | File | Links | Queries |
 | --- | --- | --- |
+| `docs/archive/2026-12-21-multi-host-claude-routing-note.md` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/guard.py`<br>`triad/competition.py`<br>`triad/procutil.py`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`skills/claude-advisor/advisor.py` | `how to route Claude across multiple subscription hosts before cross-family failover`<br>`how to separate model family from host CLI seat`<br>`why multi-host Claude routing still fails on shared quota pools or breaker granularity`<br>`why advisor.py hangs on --diff-file in non-TTY shell` |
 | `docs/archive/HERMES_HANDOFF_2026-10-02.md` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` | `what shipped in the circuit breaker and bench env work`<br>`which branch landed it` |
 | `docs/BLUEPRINT.md` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` | `what is the zero-token marginal cost design`<br>`how does dual-advisor consensus work`<br>`what is an ephemeral execution` |
 | `skills/claude-advisor/advisor.py` | `triad/advisor_manager.py`<br>`triad/competition.py`<br>`skills/claude-advisor/SKILL.md` | `how does the bridge pick claude or codex`<br>`what happens at the claude session limit`<br>`how is the failover made free` |

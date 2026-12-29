@@ -1,12 +1,13 @@
 # Tag: `advisor`
 
-[← index](../REPO_TAGS.md) · 32 files
+[← index](../REPO_TAGS.md) · 33 files
 
 | File | Links | Queries |
 | --- | --- | --- |
 | `AGENTS.md` | `README.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`GLOSSARY.md`<br>`docs/ARCHITECTURE.md`<br>`triad/advisors.json` | `which checkout is canonical for triad`<br>`how does packages/triad relate to this repo`<br>`which port does triad listen on` |
 | `docs/adr/0004-proof-based-adversarial-council.md` | `GLOSSARY.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`docs/adr/0003-execution-sandbox-boundary.md` | `how does the challenger and judge proof loop work`<br>`when is a defect proven` |
 | `docs/ARCHITECTURE.md` | `GLOSSARY.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/triad_engine.py`<br>`triad/guard.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` | `how do the advisors talk to each other`<br>`what are the invariant rules`<br>`how is a prompt classified` |
+| `docs/archive/2026-12-21-multi-host-claude-routing-note.md` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/guard.py`<br>`triad/competition.py`<br>`triad/procutil.py`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`skills/claude-advisor/advisor.py` | `how to route Claude across multiple subscription hosts before cross-family failover`<br>`how to separate model family from host CLI seat`<br>`why multi-host Claude routing still fails on shared quota pools or breaker granularity`<br>`why advisor.py hangs on --diff-file in non-TTY shell` |
 | `docs/BLUEPRINT.md` | `docs/ARCHITECTURE.md`<br>`triad/competition.py`<br>`triad/circuit.py` | `what is the zero-token marginal cost design`<br>`how does dual-advisor consensus work`<br>`what is an ephemeral execution` |
 | `docs/OPERATING_PARAMETERS.md` | `AGENTS.md`<br>`docs/ENGINEERING_STANDARD.md`<br>`GLOSSARY.md`<br>`docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/guard.py`<br>`triad/advisors.json`<br>`triad/decision_log.py` | `what are the agent operating parameters`<br>`how should an agent conserve tokens and route work`<br>`when must an agent ask before acting` |
 | `docs/TRIAD_HARNESS_ASSESSMENT_2026-12-08.md` | `GLOSSARY.md`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`docs/ARCHITECTURE.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`triad/procutil.py`<br>`triad/advisor_manager.py`<br>`triad/agent/runtime.py`<br>`triad/decision_log.py`<br>`triad/guard.py` | `what would make triad competitive`<br>`how are tokens measured and estimated`<br>`what are the known limits of context compaction` |
