@@ -1,12 +1,12 @@
 # Repository tag index
 
 > Generated view — do not edit. Regenerate with `node scripts/repo-tags.mjs`.
-> Source: `git ls-files` · branch `docs/approval-service-home` · commit `71b0439` · 153 tracked files.
+> Source: `git ls-files` · branch `docs/archive-routing-note` · commit `3ca29ad` · 154 tracked files.
 >
 > `Tags/Links/Queries` is the header written at the top of each file. This file is the map;
 > the headers are the body. Both move together in the same commit.
 
-**Coverage:** 152 / 153 files carry a tag header (99.3%). 1 untagged.
+**Coverage:** 153 / 154 files carry a tag header (99.4%). 1 untagged.
 
 ## How to read this
 
@@ -41,6 +41,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `docs/adr/0004-proof-based-adversarial-council.md` | `review`<br>`verification`<br>`advisor`<br>`routing` | `GLOSSARY.md`<br>`docs/adr/0002-deterministic-risk-and-coverage-verdicts.md`<br>`docs/adr/0003-execution-sandbox-boundary.md` |
 | `docs/adr/0005-hybrid-compaction-checkpoints.md` | `agent`<br>`cost`<br>`verification`<br>`ops-runbook` | `GLOSSARY.md`<br>`triad/agent/runtime.py`<br>`docs/OPERATING_PARAMETERS.md` |
 | `docs/ARCHITECTURE.md` | `engine`<br>`advisor`<br>`protocol-contract`<br>`review` | `GLOSSARY.md`<br>`docs/OPERATING_PARAMETERS.md`<br>`docs/adr/0001-split-decision-run-usage-records.md`<br>`triad/triad_engine.py`<br>`triad/guard.py`<br>`triad/server.py`<br>`docs/BLUEPRINT.md` |
+| `docs/archive/2026-12-21-multi-host-claude-routing-note.md` | `routing`<br>`advisor`<br>`cost`<br>`failover` | `triad/advisors.json`<br>`triad/advisor_manager.py`<br>`triad/circuit.py`<br>`triad/guard.py`<br>`triad/competition.py`<br>`triad/procutil.py`<br>`docs/ZERO_PAYG_ROUTER_PROPOSAL.md`<br>`skills/claude-advisor/advisor.py` |
 | `docs/archive/GC_F9_RETIRED_METRICS.md` | `ops-runbook`<br>`tooling` | `triad/cli/doctor.py` |
 | `docs/archive/HERMES_HANDOFF_2026-10-02.md` | `ops-runbook`<br>`failover`<br>`bench` | `triad/circuit.py`<br>`docs/ARCHITECTURE.md` |
 | `docs/archive/HERMES_HANDOFF_2026-10-03.md` | `ops-runbook`<br>`sync` | `triad/paths.py`<br>`docs/ARCHITECTURE.md` |
@@ -183,17 +184,17 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 
 | Tag | Files | Page |
 | --- | --- | --- |
-| `advisor` | 32 | [tags/advisor.md](tags/advisor.md) |
+| `advisor` | 33 | [tags/advisor.md](tags/advisor.md) |
 | `agent` | 11 | [tags/agent.md](tags/agent.md) |
 | `bench` | 10 | [tags/bench.md](tags/bench.md) |
 | `cache` | 5 | [tags/cache.md](tags/cache.md) |
 | `claims` | 2 | [tags/claims.md](tags/claims.md) |
 | `cli` | 31 | [tags/cli.md](tags/cli.md) |
-| `cost` | 29 | [tags/cost.md](tags/cost.md) |
+| `cost` | 30 | [tags/cost.md](tags/cost.md) |
 | `docker` | 11 | [tags/docker.md](tags/docker.md) |
 | `egress` | 2 | [tags/egress.md](tags/egress.md) |
 | `engine` | 11 | [tags/engine.md](tags/engine.md) |
-| `failover` | 11 | [tags/failover.md](tags/failover.md) |
+| `failover` | 12 | [tags/failover.md](tags/failover.md) |
 | `intent` | 7 | [tags/intent.md](tags/intent.md) |
 | `ledger` | 13 | [tags/ledger.md](tags/ledger.md) |
 | `local-llm` | 12 | [tags/local-llm.md](tags/local-llm.md) |
@@ -205,7 +206,7 @@ flow downstream on the next `scripts/update-triad.ps1` sync, so tag here and nev
 | `patching` | 7 | [tags/patching.md](tags/patching.md) |
 | `protocol-contract` | 18 | [tags/protocol-contract.md](tags/protocol-contract.md) |
 | `review` | 26 | [tags/review.md](tags/review.md) |
-| `routing` | 30 | [tags/routing.md](tags/routing.md) |
+| `routing` | 31 | [tags/routing.md](tags/routing.md) |
 | `server` | 9 | [tags/server.md](tags/server.md) |
 | `skills` | 2 | [tags/skills.md](tags/skills.md) |
 | `sync` | 12 | [tags/sync.md](tags/sync.md) |
