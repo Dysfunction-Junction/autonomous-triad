@@ -66,6 +66,13 @@ These are the rules from this repository and the shared `C:\Users\micha\AGENTS.m
 5. **Explain plainly.** Assume capability, not familiarity. Define unfamiliar terms instead of assuming the reader knows them.
 6. **Plain English to the owner.** Replies to Michael use everyday words. Answer first. Do not lead with internals, acronyms, or schema names. Name a file or tool only when he needs it, and say what it is in the same breath. Detail comes when he asks.
 
+## 7. Ingest and parsing (owner, 2026-12-29)
+
+1. **Do not skimp.** Keep all useful detail from a feed (phone, screen, texts, git, browser, logs). Do not throw it away because the first slot is too small, the first filter says skip, or the first path looks blocked.
+2. **Do not shortchange what is possible.** If you cannot see the way, that does not mean there is no path. Step back. Look for a friend who has a map, or a neighbor with a key to the back door: another field already on the event, another file on disk, another tool in the house.
+3. **Empty output is a failure of looking**, not proof the data was never there.
+4. **Privacy still wins.** Mask first. Secret, child, and clinical never leave the PC.
+
 What a repository and a change must look like when the work is done: `docs/ENGINEERING_STANDARD.md`. It is the default for all work, together with this file.
 
 ---
